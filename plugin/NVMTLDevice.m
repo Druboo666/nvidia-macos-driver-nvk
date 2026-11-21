@@ -543,6 +543,47 @@ static bool nvmtl_can_register_decoder(const char *me)
     return (nvmtl_is_chromium_gpu_process() || nvmtl_is_gecko_decoder_process())
         && nvmtl_sandbox_decoder_bridge_available(me);
 }
+static bool nvmtl_read_pci_value(io_service_t device, CFStringRef key, uint32_t *value)
+{
+    CFTypeRef data = IORegistryEntryCreateCFProperty(device, key, kCFAllocatorDefault, 0);
+    bool ok = data && CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) >= sizeof(*value);
+    if (ok) CFDataGetBytes(data, CFRangeMake(0, sizeof(*value)), (UInt8 *)value);
+    if (data) CFRelease(data);
+    return ok;
+}
+static bool nvmtl_only_ampere_display_gpu(void)
+{
+    // Check PCI display controllers, including an iGPU without a Metal driver.
+    // A second display GPU or an incomplete inventory retains the system route.
+    io_iterator_t devices = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &devices) != KERN_SUCCESS)
+        return false;
+    bool found = false, valid = true;
+    for (io_service_t device; valid && (device = IOIteratorNext(devices)); IOObjectRelease(device)) {
+        uint32_t deviceClass;
+        valid = nvmtl_read_pci_value(device, CFSTR("class-code"), &deviceClass);
+        if (!valid || (deviceClass >> 16) != 0x03) continue;
+        uint32_t vendor, model;
+        valid = !found && nvmtl_read_pci_value(device, CFSTR("vendor-id"), &vendor) &&
+                nvmtl_read_pci_value(device, CFSTR("device-id"), &model) &&
+                vendor == 0x10de && model >= 0x2200 && model <= 0x25ff;
+        found = valid;
+    }
+    valid = valid && IOIteratorIsValid(devices);
+    IOObjectRelease(devices);
+    return valid && found;
+}
+static bool nvmtl_nvencvt_can_register_decoder(const char *me)
+{
+    if (nvmtl_can_register_decoder(me)) return true;
+    if (!me || strcmp(me, "QuickTime Player")) return false;
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef identifier = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (!identifier || !CFEqual(identifier, CFSTR("com.apple.QuickTimePlayerX"))) return false;
+    // NVEncVT on GA10x checks the C7B0 decoder itself and uses the client's
+    // pixel-buffer requirements. Keep the exception away from the built-in factories.
+    return nvmtl_only_ampere_display_gpu() && nvmtl_sandbox_decoder_bridge_available(me);
+}
 static void nvmtl_nvdec_register(void)
 {
     static dispatch_once_t once;
@@ -642,7 +683,7 @@ static void nvmtl_nvencvt_register(void)
             if (!named) return;
         }
         if (!nvmtl_video_has_codecs()) return;
-        unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_can_register_decoder(me));
+        unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_nvencvt_can_register_decoder(me));
         if (!scope) return;
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
