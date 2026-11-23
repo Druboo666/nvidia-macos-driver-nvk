@@ -88,7 +88,7 @@ typedef struct {
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
     uint8_t *tmp; size_t tmpCap;    // a non-contiguous sample, flattened
     // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
-    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
+    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usUntile, usEmit; } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
 } DState;
 typedef struct OutJob OutJob;
@@ -573,7 +573,8 @@ static void out_copy(DState *s, OutJob *j, bool parallel)
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
     if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
-    else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy, parallel);
+    else if (s->codec == kCMVideoCodecType_HEVC)
+        j->usUntile = hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy, parallel);
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
@@ -601,26 +602,41 @@ static void out_emit(DState *s, OutJob *j)
     j->pb = NULL; j->usEmit = (unsigned)((nowms() - te) * 1000);
 }
 
+// Nearly the whole frame interval at 240 fps. Only a measured serial untile can trigger a retry.
+enum { MAIN10_UNTILE_BUDGET_US = 4000, MAIN10_PARALLEL_RETRY_FRAMES = 8 };
+
 static void *out_thread(void *arg)
 {
     DState *s = arg;
     pthread_mutex_lock(&s->lock);
     unsigned parallelFrames = 0;
+    unsigned serialCount = 0, parallelCount = 0, prefetchedCount = 0, retryCount = 0;
+    unsigned serialMaxUs = 0;
     for (;;) {
         while (s->qh == s->qt && !s->stop) pthread_cond_wait(&s->cv, &s->lock);
         if (s->qh == s->qt) break;
         OutJob j = s->q[s->qh % 4];
-        const bool parallel = s->qt - s->qh > 1 || parallelFrames != 0;
+        const bool parallel = parallelFrames != 0;
+        const bool prefetched = gDLog && s->qt - s->qh > 1;
         pthread_mutex_unlock(&s->lock);
         const bool copied = j.pb && j.surf >= 0 && !j.res;
         out_copy(s, &j, parallel);
-        // A slow 4K Main10 copy or queued output calls for parallel copies during the next few frames.
-        if (parallelFrames != 0) parallelFrames--;
-        if (s->codec == kCMVideoCodecType_HEVC && j.w == 3840 && j.h == 2160 &&
-            copied && j.usCopy > 4000)
-            parallelFrames = 8;
         out_emit(s, &j);
         pthread_mutex_lock(&s->lock);
+        // The queue includes this frame until release. A second entry is ordinary prefetch.
+        // Use two workers briefly only if serial untile exceeded its budget and a successor is waiting.
+        const bool retry = !parallel && j.usUntile > MAIN10_UNTILE_BUDGET_US && s->qt - s->qh > 1;
+        if (parallel)
+            parallelFrames--;
+        else if (retry)
+            parallelFrames = MAIN10_PARALLEL_RETRY_FRAMES;
+        if (gDLog && j.usUntile) {
+            serialCount += !parallel;
+            parallelCount += parallel;
+            prefetchedCount += prefetched;
+            retryCount += retry;
+            if (!parallel && j.usUntile > serialMaxUs) serialMaxUs = j.usUntile;
+        }
         out_release(s, &j);
         if (copied) s->tCopy += j.usCopy / 1000.0;
         s->tEmit += j.usEmit / 1000.0;
@@ -628,6 +644,9 @@ static void *out_thread(void *arg)
         pthread_cond_broadcast(&s->cv);
     }
     pthread_mutex_unlock(&s->lock);
+    if (serialCount || parallelCount)
+        DLOG("Main10 untile session %p: serial=%u parallel=%u prefetched=%u retries=%u serial_max_us=%u",
+             (void *)s, serialCount, parallelCount, prefetchedCount, retryCount, serialMaxUs);
     return NULL;
 }
 
