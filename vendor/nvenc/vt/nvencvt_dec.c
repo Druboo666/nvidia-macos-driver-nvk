@@ -90,6 +90,7 @@ typedef struct {
     // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
     struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usUntile, usEmit; } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
+    double producerBlockedMs;   // first full-queue wait for the current output head, lock held
 } DState;
 typedef struct OutJob OutJob;
 
@@ -611,7 +612,7 @@ static void *out_thread(void *arg)
     pthread_mutex_lock(&s->lock);
     unsigned parallelFrames = 0;
     unsigned serialCount = 0, parallelCount = 0, prefetchedCount = 0, retryCount = 0;
-    unsigned serialMaxUs = 0;
+    unsigned serialMaxUs = 0, serialOverBudget = 0;
     for (;;) {
         while (s->qh == s->qt && !s->stop) pthread_cond_wait(&s->cv, &s->lock);
         if (s->qh == s->qt) break;
@@ -621,11 +622,15 @@ static void *out_thread(void *arg)
         pthread_mutex_unlock(&s->lock);
         const bool copied = j.pb && j.surf >= 0 && !j.res;
         out_copy(s, &j, parallel);
+        const bool slowSerial = !parallel && j.usUntile > MAIN10_UNTILE_BUDGET_US;
+        const double copiedAt = slowSerial ? nowms() : 0;
         out_emit(s, &j);
         pthread_mutex_lock(&s->lock);
-        // The queue includes this frame until release. A second entry is ordinary prefetch.
-        // Use two workers briefly only if serial untile exceeded its budget and a successor is waiting.
-        const bool retry = !parallel && j.usUntile > MAIN10_UNTILE_BUDGET_US && s->qt - s->qh > 1;
+        // Two entries mean one in flight and one prefetched. Only a producer waiting
+        // long enough while the serial copy was still running indicates pressure here.
+        const bool retry = slowSerial && s->producerBlockedMs &&
+                           (copiedAt - s->producerBlockedMs) * 1000 >= MAIN10_UNTILE_BUDGET_US;
+        s->producerBlockedMs = 0;
         if (parallel)
             parallelFrames--;
         else if (retry)
@@ -635,6 +640,7 @@ static void *out_thread(void *arg)
             parallelCount += parallel;
             prefetchedCount += prefetched;
             retryCount += retry;
+            serialOverBudget += slowSerial;
             if (!parallel && j.usUntile > serialMaxUs) serialMaxUs = j.usUntile;
         }
         out_release(s, &j);
@@ -645,8 +651,8 @@ static void *out_thread(void *arg)
     }
     pthread_mutex_unlock(&s->lock);
     if (serialCount || parallelCount)
-        DLOG("Main10 untile session %p: serial=%u parallel=%u prefetched=%u retries=%u serial_max_us=%u",
-             (void *)s, serialCount, parallelCount, prefetchedCount, retryCount, serialMaxUs);
+        DLOG("Main10 untile session %p: serial=%u parallel=%u prefetched=%u retries=%u serial_max_us=%u serial_over_budget=%u",
+             (void *)s, serialCount, parallelCount, prefetchedCount, retryCount, serialMaxUs, serialOverBudget);
     return NULL;
 }
 
@@ -658,7 +664,12 @@ static void out_deliver(DState *s, OutJob *j)
     if (s->async) {
         if (!s->thrOn) { s->stop = false; s->thrOn = pthread_create(&s->thr, NULL, out_thread, s) == 0; }
         if (s->thrOn) {
-            while (s->qt - s->qh >= 2) pthread_cond_wait(&s->cv, &s->lock);   // at most two pictures waiting
+            while (s->qt - s->qh >= 2) {
+                if (!s->producerBlockedMs && s->codec == kCMVideoCodecType_HEVC && s->hevc->bit_depth == 10 &&
+                    s->hevc->chroma_format == 1 && j->w == 3840 && j->h == 2160 && !j->cx && !j->cy)
+                    s->producerBlockedMs = nowms();
+                pthread_cond_wait(&s->cv, &s->lock);
+            }
             s->q[s->qt % 4] = *j; s->qt++;
             pthread_cond_broadcast(&s->cv);
             return;
