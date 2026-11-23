@@ -563,7 +563,7 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
 // asynchronous decompression (kVTDecodeFrame_EnableAsynchronousDecompression: AVFoundation) get that from an output
 // thread while the engine decodes the next picture; synchronous ones (ffmpeg) inside decodeFrame. Every frame of an
 // asynchronous run goes through the queue (errors and dropped frames too), so they come out in decode order.
-static void out_copy(DState *s, OutJob *j)
+static void out_copy(DState *s, OutJob *j, bool parallel)
 {
     if (!j->pb || j->surf < 0 || j->res) return;
     const double tc = nowms();
@@ -573,7 +573,7 @@ static void out_copy(DState *s, OutJob *j)
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
     if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
-    else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy);
+    else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy, parallel);
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
@@ -605,13 +605,21 @@ static void *out_thread(void *arg)
 {
     DState *s = arg;
     pthread_mutex_lock(&s->lock);
+    unsigned parallelFrames = 0;
     for (;;) {
         while (s->qh == s->qt && !s->stop) pthread_cond_wait(&s->cv, &s->lock);
         if (s->qh == s->qt) break;
         OutJob j = s->q[s->qh % 4];
+        const bool parallel = s->qt - s->qh > 1 || parallelFrames != 0;
         pthread_mutex_unlock(&s->lock);
         const bool copied = j.pb && j.surf >= 0 && !j.res;
-        out_copy(s, &j); out_emit(s, &j);
+        out_copy(s, &j, parallel);
+        // A slow 4K Main10 copy or queued output calls for parallel copies during the next few frames.
+        if (parallelFrames != 0) parallelFrames--;
+        if (s->codec == kCMVideoCodecType_HEVC && j.w == 3840 && j.h == 2160 &&
+            copied && j.usCopy > 4000)
+            parallelFrames = 8;
+        out_emit(s, &j);
         pthread_mutex_lock(&s->lock);
         out_release(s, &j);
         if (copied) s->tCopy += j.usCopy / 1000.0;
@@ -639,7 +647,7 @@ static void out_deliver(DState *s, OutJob *j)
     }
     out_drain(s);
     const bool copied = j->pb && j->surf >= 0 && !j->res;
-    out_copy(s, j); out_release(s, j); out_emit(s, j);
+    out_copy(s, j, true); out_release(s, j); out_emit(s, j);
     if (copied) s->tCopy += j->usCopy / 1000.0;
     s->tEmit += j->usEmit / 1000.0;
 }

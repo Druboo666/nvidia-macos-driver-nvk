@@ -91,11 +91,17 @@ static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int b
     return (unsigned)(p[o] | p[o + 1] << 8) >> shift;
 }
 
-void hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h, unsigned x0, unsigned y0)
+void hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h, unsigned x0, unsigned y0, bool parallel)
 {
     const size_t b = (size_t)d->bps, cp = d->chroma_format == 3 ? 2 * d->pitch : d->pitch;
     const unsigned cw = d->chroma_format == 3 ? w : (w + 1) / 2, ch = d->chroma_format == 3 ? h : (h + 1) / 2;
     if (!x0 && !y0) {
+        if (d->bit_depth == 10 && d->chroma_format == 1 && w == 3840 && h == 2160 &&
+            __builtin_cpu_supports("avx2")) {
+            nvenc_in_untile_420(y, ystride, d->luma[surf].cpu, uv, uvstride,
+                                d->chroma[surf].cpu, w * b, h, d->pitch, parallel);
+            return;
+        }
         nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
         nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, 2 * cw * b, ch, cp);
         return;
