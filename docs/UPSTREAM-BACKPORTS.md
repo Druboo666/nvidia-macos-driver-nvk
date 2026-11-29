@@ -24,8 +24,9 @@ This backport set was built with Mesa 26.3.0. [Current Mesa pin](NVK-BASE-AND-HE
   through NVKMS validation before publication. `nvfbvramwindow=1` opts into a
   bounded VRAM range.
 - Use `nvfbvrr=1` for VRR on a supported display and `nvrmfbddc=1` for
-  external-display DDC/CI. `nvfb10bit=1` enables the 30-bit scanout copy path
-  on non-DVI mode changes. `nvfbhdr=1` additionally advertises HDR10 to PQ
+  external-display DDC/CI. `nvfb10bit=1` offers each
+  mode a second time in 30-bit colour on non-DVI displays; the 30-bit scanout
+  copy path is used while such a mode is set. macOS does not pick one itself. `nvfbhdr=1` additionally advertises HDR10 to PQ
   displays and uses the PQ output mode when macOS selects an HDR10 timing.
   The copy path accepts BGRA and l10r. HDR metadata and half-float scanout
   require separate qualification. `nvfbbpc`, `nvfbformat` and `nvfbrange`
