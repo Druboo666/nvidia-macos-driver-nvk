@@ -17,6 +17,7 @@
 #define NVRM_VRAM_SCANOUT_REPORT_FRAME 0x2u // Report the first completed copy for HDR admission.
 #define NVRM_VRAM_SCANOUT_MANAGED_COPY 0x4u // Copy through NVRMFB to serialize scanout format changes.
 #define NVRM_VRAM_SCANOUT_COPY_ONLY 0x8u // Route the next frame through the copy path.
+#define NVRM_VRAM_SCANOUT_ASLEEP 0x10u // The mapping is valid but this display head is asleep.
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 

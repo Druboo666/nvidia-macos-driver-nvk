@@ -688,6 +688,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool inSurroundMode(IODisplayModeID mode) const
         { return surroundActive() && mode == (IODisplayModeID)fSurTiming.detailedTimingModeID; }
     static inline volatile SInt32 sFlipLatched[8] = {};
+    IOReturn presentFlipRequest(NVRMFlipRequest *f, bool pureRequest);
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut,
                       bool pure = false, UInt64 cookie = 0, bool waitForLatch = false);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
@@ -720,7 +721,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static void reflipFire(thread_call_param_t p0, thread_call_param_t);
     bool reflip();
     bool headOff();
-    bool fHeadSlept = false;
+    _Atomic(bool) fHeadSlept = false;  // RM power notifications and scanout queries can run outside the display gate.
     // System sleep: NVRM puts the GPU in standby (NVKMS turns every head off) and resumes it on wake, telling each
     // framebuffer through callPlatformFunction("NVRMGpuPower"). The head is lit again only once the GPU is back.
     bool fPowerOn = true;                 // this framebuffer's own power state (display sleep / system sleep)
@@ -817,6 +818,7 @@ public:
                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
     bool     vramGrant(struct NVRMVramRequest *r);
     bool     vramRelease(struct NVRMVramRequest *r);
+    IOReturn mapScanoutGpuVa(struct NVRMScanoutGpuVaRequest *r);
     uint32_t fVramGrantLogged = 0;
     uint32_t fVramGrants = 0;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
@@ -4853,11 +4855,45 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     return true;
 }
 
+IOReturn NVRMNVDAFramebuffer::mapScanoutGpuVa(struct NVRMScanoutGpuVaRequest *r)
+{
+    if (!r || r->map.version != NVRM_GPUVA_ABI_VERSION || !r->map.hVirt || !r->map.size)
+        return kIOReturnBadArgument;
+    NVRMDisplayGate gate;
+    if (!gate.valid()) return kIOReturnNoMemory;
+    if (OSAddAtomic(0, &fStopping) || !fMem || !fPhys || !fDev) return kIOReturnNotReady;
+    const NvU64 scanoutBytes = (NvU64)fPitch * fH;
+    if (r->map.kapiDevice != fDev || r->phys != fPhys || !scanoutBytes || r->bytes != scanoutBytes ||
+        r->map.size > fMemBytes)
+        return kIOReturnBadArgument;
+
+    IOService *rm = getProvider();
+    while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0) rm = rm->getProvider();
+    if (!rm) return kIOReturnNotAttached;
+    const OSSymbol *fn = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_MAP);
+    if (!fn) return kIOReturnNoMemory;
+
+    // Use the home allocation and its real memory kind while the display gate
+    // serializes changes to the scanout. RM also checks that power permits the map.
+    auto map = r->map;
+    map.kapiMemory = fMem;
+    map.hMemory = 0;
+    map.isVidmem = fScanoutBarBytes != 0;
+    const IOReturn ret = rm->callPlatformFunction(fn, false, &map, nullptr, nullptr, nullptr);
+    fn->release();
+    r->map.status = map.status;
+    r->map.hMemory = map.hMemory;
+    r->map.gpuva = map.gpuva;
+    return ret;
+}
+
 IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                                void *param1, void *param2, void *param3, void *param4)
 {
     bool isAlloc = functionName && functionName->isEqualTo(NVRM_VRAM_FN_ALLOC);
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
+    if (functionName && functionName->isEqualTo(NVRM_GPUVA_FN_MAP_SCANOUT))
+        return mapScanoutGpuVa(static_cast<struct NVRMScanoutGpuVaRequest *>(param1));
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
         invalidateDdc();
         const uintptr_t st = (uintptr_t)param1;
@@ -4893,7 +4929,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         r->actualSize = (unsigned long long)fPitch * fH;
         r->width = fW; r->height = fH; r->pitch = fPitch;
         r->handle = fMem;
-        r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;
+        r->flags = (fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0u) | (fHeadSlept ? NVRM_VRAM_SCANOUT_ASLEEP : 0u);
         if (managed && !fSurActive && !fHidden && !fConsoleAperture) {
             r->flags |= NVRM_VRAM_SCANOUT_MANAGED_COPY;
             if (fScan30 || fScanWant30) r->flags |= NVRM_VRAM_SCANOUT_COPY_ONLY;
@@ -4934,28 +4970,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         FBLOG("nvRmHandles -> kapiDevice %s", fDev ? "set" : "null");
         return kIOReturnSuccess;
     }
-    if (functionName && functionName->isEqualTo("nvFlipToSurfacePure")) {
-        struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
-        if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
-        int rc = -1;
-        const bool home = (f->flags & 1u) != 0;
-        const bool pureHome = home && fModeSet;
-        if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
-        bool ok = flipToMemory(home ? nullptr : (struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
-        f->flipResult = rc;
-        // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : kIOReturnIOError;
-    }
-    if (functionName && functionName->isEqualTo(NVRM_FLIP_FN)) {
-        struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
-        if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
-        int rc = -1;
-        bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
-        f->flipResult = rc;
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : kIOReturnIOError;
-    }
+    if (functionName && functionName->isEqualTo("nvFlipToSurfacePure"))
+        return presentFlipRequest(static_cast<NVRMFlipRequest *>(param1), true);
+    if (functionName && functionName->isEqualTo(NVRM_FLIP_FN))
+        return presentFlipRequest(static_cast<NVRMFlipRequest *>(param1), false);
     const char *name = functionName ? functionName->getCStringNoCopy() : "(null)";
     if (!isAlloc && !isFree)
         return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -5086,6 +5104,27 @@ void NVRMNVDAFramebuffer::restorePromotion()
     fScanDemoted = false;
 }
 
+IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRequest)
+{
+    if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
+    f->flipResult = -1;
+    NVRMDisplayGate gate;
+    if (!gate.valid()) return kIOReturnIOError;
+    if (fHeadSlept) return kIOReturnNotReady;
+
+    const bool home = pureRequest && (f->flags & 1u);
+    const bool pureHome = home && fModeSet;
+    if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
+    const bool ok = flipToMemory(home ? nullptr : static_cast<NvKmsKapiMemory *>(f->kapiMemory),
+                                 f->width, f->height, f->pitch, &f->flipResult,
+                                 pureRequest && (!home || pureHome), f->allocationCookie);
+    if (ok) return kIOReturnSuccess;
+    if (fHeadSlept) return kIOReturnNotReady;  // power may have changed while waiting for the head
+    if (f->flipResult == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS) return kIOReturnBusy;
+    // Query RM only on failure. An awake display's normal present needs no power-status round trip.
+    return rmGpuReady() ? kIOReturnIOError : kIOReturnNotReady;
+}
+
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie, bool waitForLatch)
 {
@@ -5094,6 +5133,8 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     NVRMCallReference callReference(this);
     NVRMHeadGate primary(startLock(), primaryGate(), !pure);
     if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden) return false;
+    // The head may have gone to sleep while this present waited for it. The console handoff (waitForLatch) still runs.
+    if (fHeadSlept && !waitForLatch) return false;
     if (mem) {
         // Shared zero-copy surfaces carry BGRA. A 30-bit mode uses the
         // accelerator's checked conversion into the home scanout.

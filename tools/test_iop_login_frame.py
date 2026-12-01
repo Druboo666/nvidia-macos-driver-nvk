@@ -183,6 +183,7 @@ struct NVAccel {
 NVAccel *NVAccel::gAccel;
 static bool ready = true, current = true, allowFlip = false, directDone = false;
 static int waits, copyChecks, homes, memcpyCalls;
+static IOReturn homeResult = kIOReturnSuccess;
 static bool nvSurfWaitReady(unsigned id) { assert(id == 77); ++waits; return ready; }
 static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
     assert(strict == (head == kNvrmGopSlot));
@@ -192,7 +193,7 @@ static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
 static bool nvAccelIopFlip(IOService *fb, unsigned, IOSurface *s, void *) {
     return allowFlip && !fb->intel && !fb->gop && s->fmt == NV_IOP_FMT_BGRA;
 }
-static void nvAccelIopHome(IOService *, unsigned) { ++homes; }
+static IOReturn nvAccelIopHome(IOService *, unsigned) { ++homes; return homeResult; }
 @@LEASE@@
 enum NVIntelCopyResult { kIntelNoCopy, kIntelCpuCopy, kIntelGpuCopy, kIntelHeld, kIntelUncertain };
 static NVIntelCopyResult nvAccelIntelDirect(NVAccel *, IOService *, unsigned, IOSurface *s, const NMIntelFBFrame &) {
@@ -273,6 +274,8 @@ int main(int argc, char **argv) {
         expected = kIOReturnBadArgument;
     }
     if (test == "missing-destination") { a.scanout.kva = nullptr; expected = kIOReturnNotReady; }
+    if (test == "scanout-asleep") { a.scanout.flags = NVRM_VRAM_SCANOUT_ASLEEP; copied = false; }
+    if (test == "home-not-ready") { homeResult = kIOReturnNotReady; copied = false; }
     if (test == "source-not-current") { current = false; copied = false; }
     if (test == "intel-not-ready") { ready = false; copied = false; }
     if (test == "gop-not-ready") { ready = false; copied = false; }
@@ -334,6 +337,7 @@ CASES = (
     "unknown-format", "short-source", "unaligned-source", "zero-width", "oversized-width",
     "short-map", "failed-map", "failed-prepare", "missing-descriptor",
     "short-destination", "unaligned-destination", "wrong-dimensions", "missing-destination",
+    "home-not-ready", "scanout-asleep",
     "source-not-current", "intel-not-ready", "intel-blocked",
     "intel-unknown-format", "intel-zero-width", "intel-short-map", "intel-unaligned-destination",
     "gop-l10r", "gop-bgra", "gop-wrong-size", "gop-not-ready", "gop-stale", "gop-asleep", "gop-renderer-lost", "gop-stopped",

@@ -1144,6 +1144,12 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     m->fScanout = true;
     m->fPhys    = r.phys;
     m->fBytes   = r.actualSize;
+    // Keep the exact framebuffer as the mapping authority. Its KAPI memory
+    // must never enter the allocator-owned fRmHandle path.
+    if (r.handle) {
+        fb->retain();
+        m->fScanoutFramebuffer = fb;
+    }
     *(volatile unsigned long long *)((unsigned char *)m + 0xc8) = r.phys;
     ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u, res %p) -> vidmem %p over the LIVE SCANOUT "
          "phys 0x%llx %u x %u pitch %u (%llu bytes)",
@@ -1151,6 +1157,66 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
          (unsigned long long)r.actualSize);
     return (IOAccelMemory *)m;
 }
+
+#ifdef NM_TAHOE
+IOAccelMemory *NVDisplayPipe::initScanoutResource(unsigned int index, IOAccelResource2 *res)
+{
+    // Tahoe's legacy display path allocates a separate, initially blank resource and calls this
+    // callback. Its later prepare path reads these geometry fields directly. The generic
+    // framebuffer resource was already initialized by IOAccelDisplayPipe and is the authoritative
+    // source for the active mode, including the bytes-per-pixel value (which cannot be recovered
+    // from a padded row pitch).
+    IOAccelResource2 *framebufferRes = getFramebufferResource(index);
+    if (!res || !framebufferRes) {
+        ALOG("NVDisplayPipe::initScanoutResource(index %u, res %p): missing legacy or generic resource",
+             index, res);
+        return nullptr;
+    }
+    if (res == framebufferRes) {
+        ALOG("NVDisplayPipe::initScanoutResource(index %u, res %p): legacy resource aliases generic resource",
+             index, res);
+        return nullptr;
+    }
+
+    const uint8_t *src = (const uint8_t *)framebufferRes;
+    const uint16_t width = *(const uint16_t *)(src + 0xb0);
+    const uint16_t height = *(const uint16_t *)(src + 0xb2);
+    const uint16_t bytesPerPixel = *(const uint16_t *)(src + 0xd8);
+    const uint64_t rowBytes = *(const uint64_t *)(src + 0xb8);
+    const uint64_t byteLength = *(const uint64_t *)(src + 0xc8);
+    if (!width || !height || !bytesPerPixel || !rowBytes || !byteLength ||
+        rowBytes < (uint64_t)width * bytesPerPixel ||
+        (uint64_t)height > (~0ull / rowBytes) || rowBytes * height != byteLength) {
+        ALOG("NVDisplayPipe::initScanoutResource(index %u): invalid generic geometry %ux%u bpp %u row %llu size %llu",
+             index, width, height, bytesPerPixel, (unsigned long long)rowBytes,
+             (unsigned long long)byteLength);
+        return nullptr;
+    }
+
+    uint8_t *dst = (uint8_t *)res;
+    *(uint16_t *)(dst + 0xb0) = width;
+    *(uint16_t *)(dst + 0xb2) = height;
+    *(uint16_t *)(dst + 0xd8) = bytesPerPixel;
+    *(uint64_t *)(dst + 0xb8) = rowBytes;
+    *(uint64_t *)(dst + 0xc8) = byteLength;
+
+    // This creates a distinct NVVidMemory wrapper bound to the legacy resource, while mapping
+    // the same framebuffer-owned scanout allocation used by the generic resource. The stock
+    // destroyScanoutResource path releases this per-resource wrapper exactly once.
+    IOAccelMemory *memory = initFramebufferResource(index, res);
+    NVVidMemory *vidMemory = OSDynamicCast(NVVidMemory, memory);
+    if (vidMemory && byteLength > vidMemory->fBytes) {
+        ALOG("NVDisplayPipe::initScanoutResource(index %u): geometry needs %llu bytes, current scanout wrapper has %llu; releasing",
+             index, (unsigned long long)byteLength, vidMemory->fBytes);
+        vidMemory->release();
+        memory = nullptr;
+    }
+    ALOG("NVDisplayPipe::initScanoutResource(index %u, res %p, framebuffer res %p, %ux%u bpp %u row %llu size %llu) -> %p",
+         index, res, framebufferRes, width, height, bytesPerPixel,
+         (unsigned long long)rowBytes, (unsigned long long)byteLength, memory);
+    return memory;
+}
+#endif
 
 static NVVidMemory *nvres_vidmem(IOAccelResource2 *r)
 {
@@ -1271,7 +1337,8 @@ void NVVidMemory::deallocPhysical()
 {
     if (fScanout) {
         ALOG("NVVidMemory::deallocPhysical(%p): SCANOUT -- not ours to free, only forgetting it", this);
-        fPhys = 0; fBytes = 0; fScanout = false;
+        // A later wire must not turn this wrapper into separately allocated VRAM.
+        fPhys = 0; fBytes = 0;
         *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = 0;
         return;
     }
@@ -1312,6 +1379,7 @@ void NVVidMemory::releaseParked()
 
 void NVVidMemory::free()
 {
+    OSSafeReleaseNULL(fScanoutFramebuffer);
     if (fRmHandle && !fScanout) {
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
         fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
@@ -1451,7 +1519,7 @@ static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head, bool strict = false);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
-static void nvAccelIopHome(IOService *fb, unsigned head);
+static IOReturn nvAccelIopHome(IOService *fb, unsigned head);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1558,6 +1626,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         ret = kIOReturnSuccess;
     } else ret = a->askFramebufferForScanout(&q, fb);
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+    if (q.flags & NVRM_VRAM_SCANOUT_ASLEEP) return kIOReturnSuccess;
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
     const bool dst30 = !intelFrame.active() && (q.flags & NVRM_VRAM_SCANOUT_30BIT);
     if ((from10 || dst30) && (q.pitch < 4ull * w || (q.pitch & 3) || pitch < 4ull * w || (pitch & 3)))
@@ -1574,7 +1643,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (result == kIOReturnNotReady || result == kIOReturnBusy) return kIOReturnSuccess;
         if (result != kIOReturnSuccess) NVIOP_FAIL(result, "framebuffer copy refused on head %u", head);
     } else {
-        nvAccelIopHome(fb, head);
+        if (nvAccelIopHome(fb, head) == kIOReturnNotReady) return kIOReturnSuccess;
         const unsigned words = (spr < dpr) ? spr : dpr;
         if (intelFrame.active() && !from10) {
             nvIntelCopyRows(q.kva, q.pitch, const_cast<const unsigned *>(src), pitch, words * 4, h);
@@ -2462,10 +2531,13 @@ static uint64_t nvAccelFlipWaitUs(IOService *fb)
 }
 // What the framebuffer's answer to a flip means for the frame: on the panel, kept (busy: the flip before it is still
 // landing, the next present follows it), or refused (copied, and three in a row turn the asynchronous swap off).
-enum { kNvFlipShown = 0, kNvFlipKept = 1, kNvFlipRefused = 2 };
+enum { kNvFlipShown = 0, kNvFlipKept = 1, kNvFlipRefused = 2, kNvFlipAsleep = 3 };
 static int nvAccelFlipOutcome(IOReturn rr)
 {
-    return rr == kIOReturnSuccess ? kNvFlipShown : rr == kIOReturnBusy ? kNvFlipKept : kNvFlipRefused;
+    // NotReady: the framebuffer's head is in display sleep or the GPU is in standby (NVKMS answers "pm running"). That is not a
+    // refusal: the frame has nowhere to go, and three of them in a row used to switch the asynchronous swap off for the rest of
+    // the boot (issue 470: the hang after display sleep followed that switch).
+    return rr == kIOReturnSuccess ? kNvFlipShown : rr == kIOReturnBusy ? kNvFlipKept : rr == kIOReturnNotReady ? kNvFlipAsleep : kNvFlipRefused;
 }
 static bool nvAccelIopAsyncBusy(const void *pipe)
 {
@@ -2495,6 +2567,8 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     } else if (outcome == kNvFlipKept) {
         OSAddAtomic64(1, &gCntIopLate);
         ((OSObject *)s)->release();
+    } else if (outcome == kNvFlipAsleep) {
+        ((OSObject *)s)->release();   // dropped without a strike against the asynchronous swap
     } else {
         OSAddAtomic64(1, &gCntIopAsyncRefused); OSAddAtomic64(1, &gCntIopFlipNo[7]);
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: async flip REFUSED (0x%x, flipResult %d) head %u -- that frame is not on the panel",
@@ -2616,7 +2690,8 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
-    if (nvAccelFlipOutcome(rr) == kNvFlipKept) { OSAddAtomic64(1, &gCntIopLate); return true; }   // the frame on the panel stays
+    if (nvAccelFlipOutcome(rr) == kNvFlipKept) { OSAddAtomic64(1, &gCntIopLate); return true; }
+    if (nvAccelFlipOutcome(rr) == kNvFlipAsleep) return true;   // A sleeping head has no copy destination.
     if (rr != kIOReturnSuccess) {
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: flip REFUSED (0x%x, flipResult %d) head %u %llux%llu pitch %llu -- copying",
                                                      (unsigned)rr, f.flipResult, head, W, H, P); }
@@ -2653,9 +2728,9 @@ static int nvaccel_crc_sysctl SYSCTL_HANDLER_ARGS
     int out = (int)v;
     return sysctl_handle_int(oidp, &out, 0, req);
 }
-static void nvAccelIopHome(IOService *fb, unsigned head)
+static IOReturn nvAccelIopHome(IOService *fb, unsigned head)
 {
-    if (!fb || head >= kNvMaxFB || !gIopFlipped[head] || !fb->metaCast("NVRMNVDAFramebuffer")) return;
+    if (!fb || head >= kNvMaxFB || !gIopFlipped[head] || !fb->metaCast("NVRMNVDAFramebuffer")) return kIOReturnSuccess;
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.flags = 1u;
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
@@ -2664,9 +2739,10 @@ static void nvAccelIopHome(IOService *fb, unsigned head)
     OSAddAtomic64(1, &gCntIopFlipHome);
     // Busy: the flip before HOME is still landing and HOME was not submitted, so the panel is not home yet and the
     // next copied frame tries again. Clearing the flag here left every later copy offscreen behind that flip.
-    if (rr == kIOReturnBusy) return;
+    if (rr == kIOReturnBusy || rr == kIOReturnNotReady) return rr;
     if (rr != kIOReturnSuccess && gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: HOME flip refused (0x%x) head %u", (unsigned)rr, head); }
     gIopFlipped[head] = false;
+    return rr;
 }
 static void nvAccelSurfScanoutSync(IOSurface *s)
 {
@@ -2881,9 +2957,10 @@ bool NVMemoryMap::commitIntoGPUPageTable()
 {
     if (fMapped) return true;
     NVVidMemory *vm = OSDynamicCast(NVVidMemory, fMem);
-    void *kapiMem = vm ? vm->fRmHandle : nullptr;
+    void *kapiMem = vm && !vm->fScanout ? vm->fRmHandle : nullptr;
+    IOService *scanout = vm && vm->fScanout && vm->fPhys && vm->fBytes ? vm->fScanoutFramebuffer : nullptr;
     unsigned long long len = fVaLen ? fVaLen : getLength();
-    if (!fHVirt || !kapiMem || !len) {
+    if (!fHVirt || (!kapiMem && !scanout) || !len) {
         if (fCommits < 8) { fCommits++;
             ALOG("MM commit: NOT MAPPED -- hVirt 0x%x kapiMem %p len %llu (mem %p%s)",
                  fHVirt, kapiMem, len, fMem, vm ? "" : ", not an NVVidMemory"); }
@@ -2891,24 +2968,36 @@ bool NVMemoryMap::commitIntoGPUPageTable()
     }
     struct NVRMRmHandles h;
     if (!nvAccelRmHandles(&h)) return false;
-    struct NVRMGpuVaRequest g;
-    nvAccelZero(&g, sizeof g);
+    struct NVRMScanoutGpuVaRequest request;
+    nvAccelZero(&request, sizeof request);
+    auto &g = request.map;
     g.version = NVRM_GPUVA_ABI_VERSION;
     g.kapiDevice = h.kapiDevice; g.kapiMemory = kapiMem;
     g.hVirt = fHVirt; g.size = len;
     g.isVidmem = 1;
-    if (nvAccelGpuVaCall(NVRM_GPUVA_FN_MAP, &g) != kIOReturnSuccess) {
+    IOReturn ret;
+    if (scanout) {
+        request.phys = vm->fPhys;
+        request.bytes = vm->fBytes;
+        const OSSymbol *fn = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_MAP_SCANOUT);
+        ret = fn ? scanout->callPlatformFunction(fn, false, &request, nullptr, nullptr, nullptr)
+                 : kIOReturnNoMemory;
+        OSSafeReleaseNULL(fn);
+    } else {
+        ret = nvAccelGpuVaCall(NVRM_GPUVA_FN_MAP, &g);
+    }
+    if (ret != kIOReturnSuccess) {
         if (fCommits < 8) { fCommits++;
-            ALOG("MM commit: MAP_MEMORY_DMA refused gpuVA 0x%llx len %llu -> status 0x%x",
-                 fGpuVa, len, g.status); }
+            ALOG("MM commit: MAP_MEMORY_DMA refused gpuVA 0x%llx len %llu -> status 0x%x (ret 0x%x, scanout %u)",
+                 fGpuVa, len, g.status, (unsigned)ret, (unsigned)(scanout != nullptr)); }
         return false;
     }
     fHRmMemory = g.hMemory; fMapped = true;
     OSAddAtomic64(1, &gCntMapCommit);
     if (g.gpuva) fGpuVa = g.gpuva;
     if (fCommits < 8) { fCommits++;
-        ALOG("MM commit: MAPPED gpuVA 0x%llx len %llu <- hMem 0x%x  *** the GPU can reach these bytes ***",
-             fGpuVa, len, g.hMemory); }
+        ALOG("MM commit: MAPPED gpuVA 0x%llx len %llu <- hMem 0x%x  *** the GPU can reach these bytes *** (scanout %u)",
+             fGpuVa, len, g.hMemory, (unsigned)(scanout != nullptr)); }
     return true;
 }
 
@@ -3055,6 +3144,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
         return false;
     }
 
+    if (q.flags & NVRM_VRAM_SCANOUT_ASLEEP) return true;
     const unsigned rows = (h < q.height) ? h : q.height;
     const unsigned rowb = ((pitch < q.pitch) ? pitch : q.pitch) & ~3u;
     const unsigned words = rowb / 4;
@@ -3107,6 +3197,7 @@ static bool nvAccelFlipTo(IOAccelResource2 *res)
     if (!sym) { NVFLIPWHY("nvAccelFlipTo: OSSymbol allocation failed"); return false; }
     IOReturn rr = a->fFB->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr);
     sym->release();
+    if (rr == kIOReturnNotReady) return true;  // handled: submitSwapCopy must skip its aperture fallback
     if (rr != kIOReturnSuccess) {
         NVFLIPWHY("nvAccelFlipTo: framebuffer refused the flip (0x%x, flipResult %d) for %ux%u pitch %u kapiMemory %p",
                   (unsigned)rr, f.flipResult, w, h, pitch, vm->fRmHandle);
