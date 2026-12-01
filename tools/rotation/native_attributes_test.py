@@ -59,11 +59,13 @@ struct NVRMNVDAFramebuffer:IOFramebuffer{
  bool fRotationEnabled=true;volatile int fStopping=0;UInt32 fTransform=0;unsigned fNDT=10,fIndex=0;
  unsigned fBootW=1920,fBootH=1080,fRasterW=1920,fRasterH=1080;
  IOLock mutex,*fRotationAttributesLock=&mutex;OSArray *fRotationPublishedSizes=nullptr;
+ bool fHotplugBorn=false;unsigned notified=0;void notifyConnectionChanged(unsigned){++notified;}
  bool setProperty(const OSSymbol *,OSObject *);void publishRotatedSizes(bool force=true);
  ~NVRMNVDAFramebuffer(){if(fRotationPublishedSizes)fRotationPublishedSizes->release();}
  IORegistryEntry *setup(){child=new IORegistryEntry;child->connect=true;auto *display=child->child=new IORegistryEntry;
  auto *attrs=new OSDictionary;display->setProperty("IODisplayAttributes",attrs);attrs->release();return display;}
 };
+static bool hotplugAddWanted(){return true;}
 @@METHODS@@
 static OSDictionary *attrs(IORegistryEntry *d){return OSDynamicCast(OSDictionary,d->properties->getObject("IODisplayAttributes"));}
 static void turn(NVRMNVDAFramebuffer &fb,unsigned value){OSSymbol key{"IOFBTransform"};auto *v=new OSNumber(value);assert(fb.setProperty(&key,v));v->release();}
