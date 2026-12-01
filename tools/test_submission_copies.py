@@ -140,6 +140,13 @@ typedef struct { int unused; } nvmtl_inflight;
     nvmtl_host_copy_bindings copyBindings;
 } @end
 @implementation NVMTLSubmissionPart @end
+@interface NVMTLEvent : NSObject @end
+@implementation NVMTLEvent @end
+@interface NVMTLSharedEvent : NSObject @end
+@implementation NVMTLSharedEvent @end
+// No event here comes from another Metal device.
+static BOOL nvmtl_native_shared_event(id event) { (void)event; return NO; }
+static void nvmtl_request_wait_notification(NVMTLSubmissionPart *part) { (void)part; assert(0); }
 @interface NVMTLTexture (Publication)
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;

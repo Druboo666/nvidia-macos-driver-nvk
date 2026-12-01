@@ -141,12 +141,14 @@ VBL_BODY
     uint64_t flipWaitUs() {
 WAIT_US_BODY
     }
+    bool copyFlipPending() { return false; }
     int priorFlipState() {
 PRIOR_BODY
     }
 WAITER
     // the prior-completion wait, as submitConfig runs it before a new submit
     NvBool priorWait(Rep *rep, bool frame) {
+        const bool deferLatch = false, fCopyAwaitingLatch = false;
         if (fSubmissionSeen) {
 PRIOR_REGION
         return NV_TRUE;

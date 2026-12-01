@@ -99,6 +99,9 @@ extern "C" {
 #pragma clang diagnostic pop
 #include <libkern/OSAtomic.h>
 #include "nvrm_vram_abi.h"
+#include "../../NVRM/nvrm_copy_present.h"
+#define NVRM_SS_KERNEL_ABI 1
+#include "../../NVRM/nvrm_surfshare_abi.h"
 #include "nvrm-dvi-modes.h"
 
 // Surfaces may use half of a resizable BAR1 (>= 4 GB) and three quarters of a smaller one. WAS: a fixed 192 MB below
@@ -122,6 +125,14 @@ static inline uint64_t nvrmVramBudget(uint64_t barLen)
 // display lowers it instead of overflowing the aperture. gVramDisplayBytes is the measured scanout+cursor; 0 means the
 // scanout is not mapped yet, so the conservative policy stands until it is.
 static volatile SInt64 gVramDisplayBytes = 0;
+static SInt64 gCopyPresentLatched, gCopyPresentBusy, gCopyPresentFailed;
+static SInt64 gCopyPresentQueued, gCopyPresentDeferred;
+static SInt64 gCopyPresentLatchedHead[8];
+// Off unless nvrmfbcopygpu=1; independently selectable for a same-boot comparison.
+static int gCopyPresentGpu = 0;
+static bool gCopyPresentGpuFaulted;
+static SInt64 gCopyPresentGpuCompleted, gCopyPresentGpuQuarantined;
+static SInt64 gCopyPresentGpuUsec, gCopyPresentGpuHead[8];
 static int gVramDisplayAware = 1;
 static inline uint64_t nvrmSurfaceBudget(uint64_t barLen, SInt64 displayBytes)
 {
@@ -675,6 +686,32 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOSimpleLock *fFlipCacheLock = nullptr;
     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
     struct NvKmsKapiSurface *fFrontSurf = nullptr;
+    struct CopyScanout {
+        struct NvKmsKapiMemory *memory;
+        struct NvKmsKapiSurface *surface;
+        void *kva;
+        NvU32 width, height, pitch;
+        NvU64 barBytes;
+        struct NvKmsKapiMemory *quarantinedSource;
+    };
+    CopyScanout fCopyScanout[3] = {};
+    struct NvKmsKapiSurface *fCopyRetiring = nullptr;
+    CopyScanout *fCopyQueued = nullptr;
+    uint64_t fCopyQueuedDeadline = 0;
+    thread_call_t fCopyPresentCall = nullptr;
+    bool fCopyPresent = false, fCopyAwaitingLatch = false;
+    unsigned fCopyPresents = 0;
+    bool prepareCopyScanout(CopyScanout &slot);
+    void teardownCopyScanout(CopyScanout &slot);
+    bool copyFlipPending();
+    bool copyPresentSupported() const;
+    bool copyPresentReady();
+    IOReturn copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source, UInt64 length);
+    void copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request);
+    IOReturn submitCopiedScanout(CopyScanout &back);
+    static void copyPresentFire(thread_call_param_t, thread_call_param_t);
+    IOReturn presentCopiedFrame(const NVRMCopyPresentRequest &request,
+                               struct NvKmsKapiMemory *source = nullptr, UInt64 cookie = 0);
     NVRMHeadGateState fPrimaryGate;
     NVRMHeadGateState &primaryGate();
     static void surroundCheck();
@@ -721,7 +758,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fFirstPrimaryLogged = false;   // a login screen that never gets one is the black-screen-with-cursor signature
     NvBool submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg, struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit,
                         bool bootstrap = false, bool cursorOnly = false, bool frame = false, int hdrMode = -1,
-                        bool waitForLatch = false);
+                        bool waitForLatch = false, bool deferLatch = false);
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
     unsigned fVblReg = 0;
@@ -2413,7 +2450,8 @@ void NVRMNVDAFramebuffer::flipFaultLog(const char *why)
 }
 NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg,
                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
-                                            bool cursorOnly, bool frame, int hdrMode, bool waitForLatch)
+                                            bool cursorOnly, bool frame, int hdrMode, bool waitForLatch,
+                                            bool deferLatch)
 {
     if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted || fHidden) return NV_FALSE;
     const bool surround = fSurActive || fSurBuilding;
@@ -2462,6 +2500,8 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         const NvBool ok = fKms->applyModeSetConfig(fDev, cfg, rep, NV_TRUE);
         return ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
     }
+    // A primary mode change supersedes work prepared for the old scanout.
+    if (!deferLatch) fCopyQueued = nullptr;
     if (fSubmissionSeen) {
         // Initial console acceptance is asynchronous. A still-pending prior flip gets the same one-period wait as a
         // newly committed flip. On the frame path a flip that is merely late costs this present (IN_PROGRESS: the
@@ -2478,6 +2518,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
             rep->flipResult = NV_KMS_FLIP_RESULT_IN_PROGRESS; return NV_FALSE;
         }
     }
+    if (!deferLatch && fCopyAwaitingLatch) (void)copyFlipPending();
     NvU32 submissionHeads = 0;
     if (surround) {
         for (unsigned k = 0; k < fSurN; ++k) {
@@ -2541,6 +2582,8 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     }
     fSubmissionSeen = true;
     fFlipSubmitAbs = submit0;
+    // A buffered copy owns both scanouts until a subsequent poll confirms the latch.
+    if (deferLatch) return NV_TRUE;
     // Initial acceptance permits console handoff, never surface retirement. The owned boot surface remains pinned.
     if (bootstrap || (!waitForLatch && !gFlipLatch && !surround)) return NV_TRUE;
     if (!waitForLatch && gFlipLatch == 2 && !surround) {
@@ -3257,6 +3300,7 @@ void NVRMNVDAFramebuffer::validateInitialDviMode()
 
 bool NVRMNVDAFramebuffer::applyMode()
 {
+    if (fStandby) return false;
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     NVRMHeadGate primary(startLock(), primaryGate(), true);
     if (!primary.valid() || OSAddAtomic(0, &fStopping)) return false;
@@ -3477,6 +3521,11 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     }
     setName("NVRMFramebuffer");
     if (managesScanoutCopy()) setProperty("NVRMManagedScanoutCopy", kOSBooleanTrue);
+    int copyPresent = 0;
+    // HDR and 10-bit modes convert into a managed scanout instead; the buffered copy renders X8R8G8B8 only.
+    if (!fConsoleAperture && !managesScanoutCopy() &&
+        PE_parse_boot_argn("nvrmfbcopyflip", &copyPresent, sizeof copyPresent) && copyPresent == 1)
+        fCopyPresent = setProperty(NVRM_COPY_PRESENT_PROPERTY, kOSBooleanTrue);
     if (fInternal) publishBacklight();   // before super::start(): IOFramebuffer::open looks for "backlight"
     publishDdcBus();
     if (!super::start(provider)) {
@@ -3490,6 +3539,14 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
         FBLOG("super::start failed after kapiInit succeeded"); return false;
     }
     if (fBacklight) publishDiskBacklight(fBacklight);
+    if (fCopyPresent) {
+        fCopyPresentCall = nvrmfbCall(copyPresentFire, this);
+        int copyGpu = 0;
+        if (PE_parse_boot_argn("nvrmfbcopygpu", &copyGpu, sizeof copyGpu) && copyGpu == 1) {
+            __atomic_store_n(&gCopyPresentGpu, 1, __ATOMIC_RELAXED);
+            setProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY, kOSBooleanTrue);
+        }
+    }
     fSleepTap = addFramebufferNotification(&NVRMNVDAFramebuffer::sleepTap, this, nullptr);
     if (!fSleepTap) FBLOG("sleep/wake notification tap not registered - a wake after dark wakes may leave the accelerator off");
     fVblTimer = nvrmfbCall(vblFire, this);
@@ -3577,7 +3634,17 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
     // Drop both guards before draining workers that can enter this same head.
     {
         NVRMDisplayGate gate;
-        if (gate.valid()) { NVRMHeadGate primary(startLock(), primaryGate(), true); }
+        if (gate.valid()) {
+            NVRMHeadGate primary(startLock(), primaryGate(), true);
+            fCopyQueued = nullptr;
+            if (primary.valid() && fCopyPresent &&
+                rmGpuReady() && (!fSubmissionSeen || waitFlipDone(0))) {
+                for (auto &slot : fCopyScanout) {
+                    // This head may still be scanning the accepted front after IOService stops.
+                    if (slot.surface != fFrontSurf && !slot.quarantinedSource) teardownCopyScanout(slot);
+                }
+            }
+        }
     }
     if (gSurroundMask && fIndex < 4 && (gSurroundMask & (1u << fIndex))) surroundCheck();
     if (fHwVblCb && fKms && fDev) {
@@ -3602,7 +3669,7 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         thread_call_free(fCursorCall);
         fCursorCall = nullptr;
     }
-    thread_call_t *calls[] = {&fHwVblCall, &fReflip, &fGpuWake, &fBars, &fVblTimer, &fSampler, &fHeadProbe, &fConnectNotify, &fAudioCall};
+    thread_call_t *calls[] = {&fCopyPresentCall, &fHwVblCall, &fReflip, &fGpuWake, &fBars, &fVblTimer, &fSampler, &fHeadProbe, &fConnectNotify, &fAudioCall};
     for (unsigned i = 0; i < sizeof calls / sizeof calls[0]; ++i) {
         thread_call_t call = *calls[i];
         if (!call) continue;
@@ -4813,6 +4880,31 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, (
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipN, "pure flips timed");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsMax, "the slowest pure flip, us");
 static bool gFbSysctl = false;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_copy_present_gpu, CTLFLAG_RW | CTLFLAG_LOCKED,
+           &gCopyPresentGpu, 0, "copy pitch-matched compositor frames directly into the private scanout");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_gpu_completed, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gCopyPresentGpuCompleted, "direct compositor copies completed by the copy engine");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_gpu_quarantined, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gCopyPresentGpuQuarantined, "direct copies with uncertain completion; buffers remain pinned");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_gpu_us, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gCopyPresentGpuUsec, "microseconds spent on successful direct compositor copies");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_latched, CTLFLAG_RD | CTLFLAG_LOCKED, &gCopyPresentLatched,
+            "buffered copy flips with hardware completion observed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCopyPresentBusy,
+            "buffered copies skipped because a prior flip was pending or could not be verified");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCopyPresentFailed,
+            "buffered copies refused for invalid geometry, unavailable buffers, or a failed commit");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_queued, CTLFLAG_RD | CTLFLAG_LOCKED, &gCopyPresentQueued,
+            "frames copied while the previous scanout was still pending");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gCopyPresentDeferred,
+            "buffered frames submitted by the retry after the previous scanout latched");
+#define COPY_HEAD_COUNTERS(n) \
+    SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_latched_h##n, CTLFLAG_RD | CTLFLAG_LOCKED, \
+                &gCopyPresentLatchedHead[n], "buffered copy flips proven complete on this head"); \
+    SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_gpu_h##n, CTLFLAG_RD | CTLFLAG_LOCKED, \
+                &gCopyPresentGpuHead[n], "direct compositor copies completed for this head")
+COPY_HEAD_COUNTERS(0); COPY_HEAD_COUNTERS(1); COPY_HEAD_COUNTERS(2); COPY_HEAD_COUNTERS(3);
+COPY_HEAD_COUNTERS(4); COPY_HEAD_COUNTERS(5); COPY_HEAD_COUNTERS(6); COPY_HEAD_COUNTERS(7);
 static void nvrmfbInstallSysctl(void)
 {
     if (gFbSysctl) return; gFbSysctl = true;
@@ -4827,6 +4919,22 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_waits);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_latched);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_busy);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_failed);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_queued);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_deferred);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_completed);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_quarantined);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_us);
+#define COPY_HEAD_OIDS(n) &sysctl__debug_nvrmfb_copy_present_latched_h##n, &sysctl__debug_nvrmfb_copy_present_gpu_h##n
+    struct sysctl_oid *headCounters[] = {
+        COPY_HEAD_OIDS(0), COPY_HEAD_OIDS(1), COPY_HEAD_OIDS(2), COPY_HEAD_OIDS(3),
+        COPY_HEAD_OIDS(4), COPY_HEAD_OIDS(5), COPY_HEAD_OIDS(6), COPY_HEAD_OIDS(7),
+    };
+#undef COPY_HEAD_OIDS
+    for (auto *oid : headCounters) sysctl_register_oid(oid);
 }
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
@@ -5056,6 +5164,20 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
     if (functionName && functionName->isEqualTo(NVRM_GPUVA_FN_MAP_SCANOUT))
         return mapScanoutGpuVa(static_cast<struct NVRMScanoutGpuVaRequest *>(param1));
+    if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_FN)) {
+        const auto *request = static_cast<const NVRMCopyPresentRequest *>(param1);
+        if (!request || request->version != NVRM_COPY_PRESENT_ABI_VERSION) return kIOReturnBadArgument;
+        return presentCopiedFrame(*request);
+    }
+    if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_VRAM_FN)) {
+        const auto *vram = static_cast<const NVRMCopyVramPresentRequest *>(param1);
+        if (!vram || vram->version != NVRM_COPY_PRESENT_ABI_VERSION || !vram->sourceMemory)
+            return kIOReturnBadArgument;
+        const NVRMCopyPresentRequest request = {vram->version, NV_IOP_FMT_BGRA, vram->width,
+                                               vram->height, vram->pitch, nullptr};
+        return presentCopiedFrame(request, static_cast<struct NvKmsKapiMemory *>(vram->sourceMemory),
+                                  vram->allocationCookie);
+    }
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
         invalidateDdc();
         const uintptr_t st = (uintptr_t)param1;
@@ -5285,6 +5407,287 @@ IOReturn NVRMNVDAFramebuffer::presentFlipRequest(NVRMFlipRequest *f, bool pureRe
     if (f->flipResult == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS) return kIOReturnBusy;
     // Query RM only on failure. An awake display's normal present needs no power-status round trip.
     return rmGpuReady() ? kIOReturnIOError : kIOReturnNotReady;
+}
+
+void NVRMNVDAFramebuffer::teardownCopyScanout(CopyScanout &slot)
+{
+    if (!slot.memory) return;
+    fKms->destroySurface(fDev, slot.surface);
+    fKms->unmapMemory(fDev, slot.memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, slot.kva);
+    fKms->freeMemory(fDev, slot.memory);
+    if (slot.barBytes) OSAddAtomic64(-(SInt64)slot.barBytes, &gVramDisplayBytes);
+    slot = {};
+}
+
+bool NVRMNVDAFramebuffer::prepareCopyScanout(CopyScanout &slot)
+{
+    if (slot.surface && slot.width == fW && slot.height == fH && slot.pitch == fPitch) return true;
+    teardownCopyScanout(slot);
+    const NvU64 size = ((NvU64)fPitch * fH + 0xffffull) & ~0xffffull;
+    if (!size || size > (128ull << 20)) return false;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        const bool video = attempt == 0;
+        // Do not use aperture space already committed to compositor surfaces.
+        if (video && fBarLen && gVramMappedBytes + gVramParkedBytes >
+            (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes + (SInt64)size))
+            continue;
+        NvU8 compressible = 0;
+        struct NvKmsKapiAllocateMemoryParams allocation = {};
+        allocation.layout = NvKmsSurfaceMemoryLayoutPitch;
+        allocation.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+        allocation.size = size;
+        allocation.useVideoMemory = video ? NV_TRUE : NV_FALSE;
+        allocation.compressible = &compressible;
+        auto *memory = fKms->allocateMemory(fDev, &allocation);
+        if (!memory) continue;
+        void *kva = nullptr;
+        if (fKms->mapMemory(fDev, memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &kva) && kva) {
+            struct NvKmsKapiCreateSurfaceParams params = {};
+            params.planes[0].memory = memory;
+            params.planes[0].pitch = fPitch;
+            params.width = fW;
+            params.height = fH;
+            params.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
+            if (auto *surface = fKms->createSurface(fDev, &params)) {
+                slot = {memory, surface, kva, fW, fH, fPitch, video ? size : 0, nullptr};
+                if (slot.barBytes) OSAddAtomic64((SInt64)slot.barBytes, &gVramDisplayBytes);
+                FBLOG("buffered copy head %u: %ux%u pitch %u scanout allocated in %s memory",
+                      fHead, fW, fH, fPitch, video ? "video" : "system");
+                return true;
+            }
+            fKms->unmapMemory(fDev, memory, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+        }
+        fKms->freeMemory(fDev, memory);
+    }
+    return false;
+}
+
+bool NVRMNVDAFramebuffer::copyPresentSupported() const
+{
+    // The buffered scanouts are X8R8G8B8 surfaces for one ordinary display head.
+    return fCopyPresent && !managesScanoutCopy() && !fHidden && !fStandby && !fSurActive && !fSurBuilding &&
+        !fSurQuarantined && !fHdrActive && !fScan30;
+}
+
+bool NVRMNVDAFramebuffer::copyPresentReady()
+{
+    return copyPresentSupported() && !OSAddAtomic(0, &fStopping) && !fSubmissionFaulted &&
+        fKms && fDev && fSurf && fModeSet && !fConsoleAperture &&
+        __atomic_load_n(&fPowerOn, __ATOMIC_ACQUIRE) &&
+        !fHeadSlept && !fDpyLost && !fConsoleCopied && fHead < 8 && rmGpuReady();
+}
+
+bool NVRMNVDAFramebuffer::copyFlipPending()
+{
+    if (fSubmissionSeen && !waitFlipDone(0)) return true;
+    if (fCopyAwaitingLatch) {
+        OSAddAtomic64(1, &gCopyPresentLatched);
+        OSAddAtomic64(1, &gCopyPresentLatchedHead[fHead]);
+        fCopyAwaitingLatch = false;
+    }
+    fCopyRetiring = nullptr;
+    return false;
+}
+
+IOReturn NVRMNVDAFramebuffer::submitCopiedScanout(CopyScanout &back)
+{
+    auto *cfg = static_cast<struct NvKmsKapiRequestedModeSetConfig *>(IOMalloc(sizeof(NvKmsKapiRequestedModeSetConfig)));
+    auto *rep = static_cast<struct NvKmsKapiModeSetReplyConfig *>(IOMalloc(sizeof(NvKmsKapiModeSetReplyConfig)));
+    if (!cfg || !rep) {
+        if (cfg) IOFree(cfg, sizeof *cfg);
+        if (rep) IOFree(rep, sizeof *rep);
+        OSAddAtomic64(1, &gCopyPresentFailed);
+        return kIOReturnNoMemory;
+    }
+    nvu_zero(cfg, sizeof *cfg);
+    nvu_zero(rep, sizeof *rep);
+    cfg->headsMask = 1u << fHead;
+    auto &head = cfg->headRequestedConfig[fHead];
+    head.modeSetConfig.bActive = NV_TRUE;
+    head.modeSetConfig.numDisplays = 1;
+    head.modeSetConfig.displays[0] = fDisplay;
+    head.modeSetConfig.mode = fMode;
+    auto &layer = head.layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+    layer.config.surface = back.surface;
+    layer.config.srcWidth = (NvU16)fW;
+    layer.config.srcHeight = (NvU16)fH;
+    layer.config.dstWidth = (NvU16)fRasterW;
+    layer.config.dstHeight = (NvU16)fRasterH;
+    layer.config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+    layer.config.minPresentInterval = 1;
+    layer.config.tearing = NV_FALSE;
+    layer.flags.surfaceChanged = NV_TRUE;
+    const bool accepted = submitConfig(cfg, rep, NV_TRUE, false, false, true, -1, false, true);
+    const bool busy = rep->flipResult == NV_KMS_FLIP_RESULT_IN_PROGRESS;
+    IOFree(cfg, sizeof *cfg);
+    IOFree(rep, sizeof *rep);
+    if (!accepted) {
+        OSAddAtomic64(1, busy ? &gCopyPresentBusy : &gCopyPresentFailed);
+        return busy ? kIOReturnBusy : kIOReturnIOError;
+    }
+
+    fCopyRetiring = fFrontSurf;
+    fFrontSurf = back.surface;
+    fCopyAwaitingLatch = true;
+    if (++fCopyPresents == 1)
+        FBLOG("buffered copy head %u (fb%u): first vblank-synchronized flip accepted", fHead, fIndex);
+    if (OSCompareAndSwap(1, 0, &fServerFresh) && (fTransform || fCurTransform) && fConnect.proc)
+        notifyConnectionChanged(1);
+    return kIOReturnSuccess;
+}
+
+void NVRMNVDAFramebuffer::copyPresentFire(thread_call_param_t p0, thread_call_param_t)
+{
+    auto *me = static_cast<NVRMNVDAFramebuffer *>(p0);
+    NVRMCallReference reference(me);
+    NVRMDisplayGate gate;
+    if (!gate.valid()) return;
+    NVRMHeadGate primary(startLock(), me->primaryGate(), false);
+    if (!primary.valid() || !me->fCopyQueued) return;
+    CopyScanout &back = *me->fCopyQueued;
+    if (!me->copyPresentReady() ||
+        back.width != me->fW || back.height != me->fH || back.pitch != me->fPitch) {
+        me->fCopyQueued = nullptr;
+        OSAddAtomic64(1, &gCopyPresentBusy);
+        return;
+    }
+    // Poll without holding up WindowServer or keeping the head reserved over vblank.
+    if (me->copyFlipPending()) {
+        if (mach_absolute_time() >= me->fCopyQueuedDeadline) {
+            me->fCopyQueued = nullptr;
+            OSAddAtomic64(1, &gCopyPresentBusy);
+            return;
+        }
+        uint64_t next;
+        clock_interval_to_deadline(500, kMicrosecondScale, &next);
+        me->scheduleCall(me->fCopyPresentCall, next);
+        return;
+    }
+    me->fCopyQueued = nullptr;
+    if (me->submitCopiedScanout(back) == kIOReturnSuccess)
+        OSAddAtomic64(1, &gCopyPresentDeferred);
+}
+
+IOReturn NVRMNVDAFramebuffer::copyVramToScanout(CopyScanout &back, struct NvKmsKapiMemory *source, UInt64 length)
+{
+    const uint64_t begin = mach_absolute_time();
+    IOService *rm = getProvider();
+    while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0) rm = rm->getProvider();
+    const OSSymbol *fn = OSSymbol::withCStringNoCopy(NVRM_SS_FN_COPY_MEMORY);
+    if (!rm || !fn) { OSSafeReleaseNULL(fn); return kIOReturnUnsupported; }
+    // The source cookie was checked under the same gate that serializes its
+    // release. Keep a separate RM reference if completion is uncertain.
+    auto *pin = fKms->dupMemory(fDev, fDev, source);
+    if (!pin) { OSSafeReleaseNULL(fn); return kIOReturnUnsupported; }
+    NVRMSurfCopyMemory request = {NVRM_SS_RM_VERSION, NVRM_SS_COPY_UNAVAILABLE, fDev, pin, back.memory, length};
+    const IOReturn status = rm->callPlatformFunction(fn, false, &request, nullptr, nullptr, nullptr);
+    OSSafeReleaseNULL(fn);
+    if (request.result == NVRM_SS_COPY_UNCERTAIN) {
+        // No CPU fallback or scanout may touch this destination. Keep both
+        // references through reboot and stop attempting further engine copies.
+        back.quarantinedSource = pin;
+        gCopyPresentGpuFaulted = true;
+        OSAddAtomic64(1, &gCopyPresentGpuQuarantined);
+        FBLOG("direct present copy completion unknown on head %u; source and scanout retained", fHead);
+        return kIOReturnIOError;
+    }
+    fKms->freeMemory(fDev, pin);
+    if (request.result != NVRM_SS_COPY_COMPLETE)
+        return status == kIOReturnNotReady ? status : kIOReturnUnsupported;
+    uint64_t elapsed = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
+    OSAddAtomic64(static_cast<SInt64>(elapsed / 1000), &gCopyPresentGpuUsec);
+    OSAddAtomic64(1, &gCopyPresentGpuHead[fHead]);
+    OSAddAtomic64(1, &gCopyPresentGpuCompleted);
+    return kIOReturnSuccess;
+}
+
+IOReturn NVRMNVDAFramebuffer::presentCopiedFrame(const NVRMCopyPresentRequest &request,
+                                                struct NvKmsKapiMemory *source, UInt64 cookie)
+{
+    if (!fCopyPresent) return kIOReturnUnsupported;
+    NVRMDisplayGate gate;
+    if (!gate.valid()) return kIOReturnNotReady;
+    NVRMHeadGate primary(startLock(), primaryGate(), false);
+    if (!primary.valid()) return kIOReturnNotReady;
+    if (!copyPresentSupported()) return kIOReturnUnsupported;
+    if (!copyPresentReady()) return kIOReturnNotReady;
+    nvrmfbInstallSysctl();
+    if ((!source && (!request.pixels || (reinterpret_cast<uintptr_t>(request.pixels) & 3))) ||
+        (request.format != NV_IOP_FMT_BGRA && request.format != NV_IOP_FMT_L10R) ||
+        !request.width || !request.height || request.width != fW || request.height != fH ||
+        fW > 16384 || fH > 16384 || !fRasterW || !fRasterH ||
+        request.pitch < fW * 4 || request.pitch > 16384u * 8 || (request.pitch & 3) ||
+        fPitch < fW * 4 || (fPitch & 3)) {
+        OSAddAtomic64(1, &gCopyPresentFailed);
+        return kIOReturnBadArgument;
+    }
+    const UInt64 length = (UInt64)request.pitch * request.height;
+    if (source && (!__atomic_load_n(&gCopyPresentGpu, __ATOMIC_RELAXED) || gCopyPresentGpuFaulted ||
+                   request.pitch != fPitch || length > gAllocations.size(source, cookie)))
+        return kIOReturnUnsupported;
+    const bool pending = copyFlipPending();
+    if (pending && (!fCopyPresentCall || !fCopyAwaitingLatch)) {
+        OSAddAtomic64(1, &gCopyPresentBusy);
+        return kIOReturnBusy;
+    }
+    // Keep both surfaces named by the pending primary flip pinned. A third,
+    // private slot is allocated only when neither of the usual slots is free.
+    CopyScanout *back = fCopyQueued;
+    if (!back) {
+        for (auto &slot : fCopyScanout) {
+            if (slot.quarantinedSource) continue;
+            if (slot.surface && (slot.surface == fFrontSurf || slot.surface == fCopyRetiring)) continue;
+            back = &slot;
+            break;
+        }
+    }
+    if (!back || !prepareCopyScanout(*back)) {
+        if (back == fCopyQueued) fCopyQueued = nullptr;
+        OSAddAtomic64(1, &gCopyPresentFailed);
+        return kIOReturnNoMemory;
+    }
+    if (source) {
+        const IOReturn copied = copyVramToScanout(*back, source, length);
+        if (copied != kIOReturnSuccess || !copyPresentReady()) {
+            if (back == fCopyQueued && (back->quarantinedSource || copied == kIOReturnSuccess))
+                fCopyQueued = nullptr;
+            return copied == kIOReturnSuccess ? kIOReturnNotReady : copied;
+        }
+    } else {
+        copyPixelsToScanout(*back, request);
+    }
+    if (fCopyQueued) OSAddAtomic64(1, &gCopyPresentBusy);
+    if (pending && copyFlipPending()) {
+        // Only the private scanout is retained after the caller returns.
+        fCopyQueued = back;
+        fCopyQueuedDeadline = mach_absolute_time() + vblPeriodAbs();
+        scheduleCall(fCopyPresentCall, 0);
+        OSAddAtomic64(1, &gCopyPresentQueued);
+        return kIOReturnBusy;
+    }
+    fCopyQueued = nullptr;
+    return submitCopiedScanout(*back);
+}
+
+void NVRMNVDAFramebuffer::copyPixelsToScanout(CopyScanout &back, const NVRMCopyPresentRequest &request)
+{
+    auto *destination = static_cast<volatile unsigned *>(back.kva);
+    const size_t rowBytes = (size_t)request.width * sizeof(unsigned);
+    if (request.format == NV_IOP_FMT_BGRA && request.pitch == rowBytes && back.pitch == rowBytes) {
+        nvu_copy(const_cast<unsigned *>(destination), const_cast<const unsigned *>(request.pixels),
+                 rowBytes * request.height);
+    } else {
+        for (unsigned y = 0; y < request.height; ++y) {
+            auto *dst = destination + (size_t)y * (back.pitch / 4);
+            const auto *src = request.pixels + (size_t)y * (request.pitch / 4);
+            if (request.format == NV_IOP_FMT_BGRA)
+                nvu_copy(const_cast<unsigned *>(dst), const_cast<const unsigned *>(src), rowBytes);
+            else
+                nv_iop_convert_row(dst, src, request.width, request.format, 0);
+        }
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
 }
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,

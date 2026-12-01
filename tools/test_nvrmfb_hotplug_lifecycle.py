@@ -47,12 +47,12 @@ assert gamma.index('all-black table ignored') < gamma.index('if (!fGamma)')
 assert gamma.count('fBlackLutDeadline = 0') == 1 and 'if (!hotplugAddWanted()) fBlackLutDeadline = 0;' in gamma
 assert standby.index('fDpyLost = false;') < standby.index('publishDisplayAudioProperties();')
 assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
-assert hotplug.index('if (sl) IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
+assert hotplug.index('IORecursiveLockUnlock(sl);', hotplug.index('const unsigned displayCount')) < hotplug.index('standby->activateStandby()')
 for method in ('applyMode(', 'flipToMemory(', 'setDisplayMode('):
     assert 'if (fStandby) return' in extract(src, 'NVRMNVDAFramebuffer::' + method)
-assert 'if (fDpyLost) return kIOReturnSuccess;' in extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController(')
+assert 'if (fDpyLost && hotplugAddWanted()) return kIOReturnSuccess;' in extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController(')
 vbl = extract(src, 'void NVRMNVDAFramebuffer::vblFire(')
-assert '!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost &&' in vbl
+assert '(!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost)' in vbl
 assert vbl.index('!me->fStandby && me->fOwnsHead') < vbl.index('registerVblankIntrCallback(')
 fixture = r'''
 #include <cassert>

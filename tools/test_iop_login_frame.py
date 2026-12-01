@@ -31,6 +31,7 @@ HARNESS = r'''
 #include "panel_bridge_abi.h"
 #include "nvrm_vram_abi.h"
 #include "nvrm_gopfb.h"
+#include "nvrm_copy_present.h"
 #include "nm_gopfb.h"
 using IOReturn = int;
 using SInt32 = int32_t;
@@ -98,7 +99,9 @@ struct IOAccelDisplayPipeTransaction2 {
     IOSurface *getPlaneIOSurface(unsigned, unsigned) { return surface; }
     OSObject *getPlaneResource(unsigned, unsigned) { return resource; }
 };
+static int kOSBoolean; static int *const kOSBooleanTrue = &kOSBoolean;
 struct IOService : OSObject {
+    int *getProperty(const char *) const { return nullptr; }
     bool intel = false, gop = false, blocked = false, legacy = false, leased = false;
     int begins = 0, ends = 0, cancels = 0;
     unsigned reports = 0;
@@ -196,6 +199,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned, IOSurface *s, void *) {
 static IOReturn nvAccelIopHome(IOService *, unsigned) { ++homes; return homeResult; }
 @@LEASE@@
 enum NVIntelCopyResult { kIntelNoCopy, kIntelCpuCopy, kIntelGpuCopy, kIntelHeld, kIntelUncertain };
+static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *) { assert(false); return kIOReturnUnsupported; }
 static NVIntelCopyResult nvAccelIntelDirect(NVAccel *, IOService *, unsigned, IOSurface *s, const NMIntelFBFrame &) {
     return directDone && s->fmt == NV_IOP_FMT_BGRA ? kIntelGpuCopy : kIntelNoCopy;
 }
