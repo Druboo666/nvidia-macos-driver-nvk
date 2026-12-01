@@ -29,6 +29,12 @@ where a single RTX 30-series PCI display controller is present and the existing
 accelerator bridge is accessible from the QuickTime Player sandbox, QuickTime can
 register the addon's in-process H.264 and HEVC decoders. Systems with a second
 display controller, including a headless iGPU, retain the system decoder route.
+A sandboxed player that asks VideoToolbox for a hardware session, as Stremio
+does, gets "no" from the delegated path. Name its process in
+`NVMTL_SANDBOX_NVDEC` in `nvrm610.conf` (comma-separated, exact names) and it
+registers the decoders itself. The complete package lists `Stremio`; an empty
+value turns the list off. Remove an app whose picture freezes.
+
 Other native sandboxed players retain decoder-service delegation. A pre-existing
 explicit setting is preserved. Restart the application after changing it; no
 reboot is needed for a userland codec update.
