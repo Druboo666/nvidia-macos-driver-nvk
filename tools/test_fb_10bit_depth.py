@@ -32,7 +32,7 @@ fixture = r'''
 #include <cstring>
 #define FBLOG(...) do {} while (0)
 typedef unsigned NvU32; typedef unsigned UInt32; typedef int IOReturn; typedef int IODisplayModeID; typedef int IOIndex; typedef int IOPixelAperture;
-enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, kIOReturnNotReady = 3, kIOFBSystemAperture = 0, kIORGBDirectPixels = 2, kIODynamicRangeHDR10 = 2, kIOScaleRotateFlags = 0xf0 };
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, kIOReturnNotReady = 3, kIOReturnOffline = 4, kIOFBSystemAperture = 0, kIORGBDirectPixels = 2, kIODynamicRangeHDR10 = 2, kIOScaleRotateFlags = 0xf0 };
 #define IO32BitDirectPixels "--------RRRRRRRRGGGGGGGGBBBBBBBB"
 #define kIO30BitDirectPixels "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB"
 struct IOPixelInformation { unsigned bytesPerRow, bytesPerPlane, bitsPerPixel, pixelType, componentCount, bitsPerComponent, componentMasks[8]; char pixelFormat[64]; unsigned flags, activeWidth, activeHeight; };
@@ -42,7 +42,7 @@ static const IODisplayModeID kModeId = 1;
 static void nvu_zero(void *p, size_t n) { memset(p, 0, n); }
 struct FB {
     unsigned fIndex = 0, fBootW = 2560, fBootH = 1440, fBootPitch = 10240, fW = 2560, fH = 1440, fPitch = 10240, fPitchAlign = 256;
-    bool fTenBitEnabled = true, fDviModeValidation = false, fHdrFrameReady = true, fHdrModeDeferred = false, fModeSet = true, fConsoleCopied = false, fHidden = false;
+    bool fTenBitEnabled = true, fDviModeValidation = false, fHdrFrameReady = true, fHdrModeDeferred = false, fModeSet = true, fConsoleCopied = false, fHidden = false, fStandby = false;
     IODisplayModeID fCurId = 7; IOIndex fModeDepth = 0; NvKmsKapiDisplayMode fBootMode; IODetailedTimingInformationV2 fCurDT = {}, fDT[1] = {};
     int switches = 0; bool refuse = false;
     bool surroundActive() const { return false; } bool inSurroundMode(int) const { return false; } bool applyMode() { return true; }

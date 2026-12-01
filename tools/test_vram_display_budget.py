@@ -55,7 +55,7 @@ encoder_maps = 35127296                # traced H.264 1080p CPU mappings of vide
 with tempfile.TemporaryDirectory() as t:
     t = pathlib.Path(t)
     (t / 'c.c').write_text(prog)
-    r = subprocess.run(['/usr/bin/clang', '-Wall', '-Werror', str(t / 'c.c'), '-o', str(t / 'c')],
+    r = subprocess.run(['/usr/bin/clang', '-Wall', '-Werror', '-Wno-unused-variable', str(t / 'c.c'), '-o', str(t / 'c')],
                        capture_output=True, text=True, timeout=120)
     check('nvrmSurfaceBudget compiles out of nvrm-fb.cpp', r.returncode == 0, r.stderr[:300])
     if r.returncode == 0:

@@ -32,6 +32,8 @@ def package(t, links=()):
     kext.parent.mkdir(parents=True); kext.write_bytes(b"checked-NVRM")
     lib = here / "Library/GPUBundles/nvmtl/libvulkan.1.dylib"
     lib.parent.mkdir(parents=True); lib.write_bytes(b"vulkan")
+    codec = here / "Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib"
+    codec.parent.mkdir(parents=True); codec.write_bytes(b"codec")
     (here / "sums_complete.sh").write_bytes((ROOT / "package/sums_complete.sh").read_bytes())
     for name, target in links:
         (lib.parent / name).symlink_to(target)

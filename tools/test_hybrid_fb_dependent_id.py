@@ -102,7 +102,9 @@ arm("negative control: mapping after worker publication is caught",
     not map_before_publish('armVbl();\n' + panel))
 nvfb = (ROOT / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text(encoding="utf-8")
 arm("NVRMFB still sets its dependent ID before super::start (the reference order)",
-    nvfb.index('if (!configureControllerIdentity(provider))') < nvfb.index("if (!super::start(provider)) {")
+    nvfb.index('if (!hotplugAddWanted() && !configureControllerIdentity(provider))')
+    < nvfb.index('kapiInit() && (!hotplugAddWanted() || configureControllerIdentity(provider))')
+    < nvfb.index("if (!super::start(provider)) {")
     and 'setProperty("IOFBDependentID", group, 64)' in nvfb)
 
 # Negative control: the 2.9 order (properties after start) must be caught by the same check.

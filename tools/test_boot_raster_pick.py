@@ -16,9 +16,10 @@ source = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 
 anchor = 'bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;'
 start = source.index(anchor)
-end = source.index('if (!have) { FBLOG("no valid mode"); return false; }', start)
-end = source.index('\n', end)
+end = source.index('    return have;\n', start)
 region = source[start:end]
+assert '!selectInitialMode(fDisplay, 0, pitchAlign, fMode)' in source, 'boot no longer selects its mode with this helper'
+region += '    if (!have) return false;\n'
 assert 'area > bestArea' in region, 'the boot-raster pick no longer prefers the native (largest) raster'
 
 # Pre-fix loop: first validated mode wins, upgraded only on a preferred flag.
@@ -38,6 +39,7 @@ fixture = r'''
 #include <cstdio>
 #include <vector>
 #include "nvrm-fb-safety.h"
+#include "nvrmfb_scanout_reserve.h"
 using NvU32=uint32_t; using NvU64=uint64_t; using NvBool=bool;
 enum { NV_TRUE=1, NV_FALSE=0 };
 #define FBLOG(...) ((void)0)
@@ -56,6 +58,8 @@ struct FB {
     Kms *fKms=nullptr; void *fDev=this; unsigned fDisplay=1;
     NvKmsKapiDisplayMode fMode{};
     bool pick() {
+        NvKmsKapiDisplayMode &mode = fMode; const unsigned display = fDisplay, alignment = 256; const NvU64 bytes = 0;
+        (void)mode; (void)display; (void)alignment; (void)bytes;
 SELECTION
         return true;
     }
