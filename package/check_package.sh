@@ -25,7 +25,17 @@ fi
 N="Library/NullMoth/kexts/NMSMN.kext"; R="Library/NullMoth/ryzenadj/ryzenadj"
 if [ "$PROFILE" = --nvk ]; then
   [ -x "$ROOT/fw_fetch.sh" ] && [ -x "$ROOT/dlss/nm_unzstd" ] || { echo "STOP: the NVK package lacks its firmware fetch tools"; fail=1; }
-  [ ! -e "$ROOT/Users/Shared/nvfw" ] || { echo "STOP: the NVK package includes firmware instead of fetching it"; fail=1; }
+  # Bundled firmware is optional (the installer can fetch it). It must be NVIDIA's unmodified pinned files, with the licence.
+  if [ -e "$ROOT/Users/Shared/nvfw" ]; then
+    F="$ROOT/Users/Shared/nvfw/nvidia/620.70.06"
+    [ -s "$ROOT/licenses/NVIDIA-firmware-LICENCE.txt" ] || { echo "STOP: bundled firmware needs licenses/NVIDIA-firmware-LICENCE.txt"; fail=1; }
+    [ -z "$(find "$ROOT/Users/Shared/nvfw" -type l)" ] || { echo "STOP: bundled firmware holds a link"; fail=1; }
+    [ "$(find "$ROOT/Users/Shared/nvfw" -type f | wc -l | tr -d ' ')" = 4 ] || { echo "STOP: bundled firmware is not exactly the four pinned files"; fail=1; }
+    for f in gsp_tu10x.bin gsp_ga10x.bin ucodes_tu10x.bin ucodes_ga10x.bin; do
+      pin=$(sed -nE "s/^ *$f\\) +echo ([0-9a-f]{64});;.*/\\1/p" "$ROOT/fw_fetch.sh")
+      [ -n "$pin" ] && [ "$(shasum -a 256 "$F/$f" 2>/dev/null | cut -d' ' -f1)" = "$pin" ] || { echo "STOP: bundled firmware $f does not match its pin"; fail=1; }
+    done
+  fi
 elif [ ! -f "$ROOT/$N/Contents/MacOS/NMSMN" ] || [ ! -f "$ROOT/$R" ]; then
   echo "STOP: the Ryzen power parts are missing (run package/stage_nmsmn.sh)"; fail=1
 else
@@ -51,6 +61,8 @@ if [ -f "$ROOT/$PB/Contents/MacOS/NVMTLDriver" ]; then
   codesign --verify --deep --strict "$ROOT/$PB" >/dev/null 2>&1 || { echo "STOP: the plugin bundle's seal does not verify (a file changed after it was sealed)"; fail=1; }
 fi
 while IFS= read -r -d '' f; do
+  # NVIDIA's pinned GSP images are ELF; the checks above hold them to their hashes and licence
+  case "$PROFILE:${f#"$ROOT/"}" in --nvk:Users/Shared/nvfw/nvidia/620.70.06/*.bin) continue;; esac
   magic=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
   [ "$magic" != 7f454c46 ] || { echo "STOP: ${f#"$ROOT/"} is a Linux ELF binary; nothing built here is, so it cannot ship"; fail=1; continue; }
   printf '%s' "$magic" | grep -qE '^(cffaedfe|cefaedfe|cafebabe|feedfacf)$' || continue

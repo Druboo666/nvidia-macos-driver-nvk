@@ -665,7 +665,8 @@ MYCONF_START='# --- my settings, kept on update ---'; MYCONF_END='# --- end my s
 [ ! -f "$GB/nvmtl/nvrm610.conf" ] || sed -n "/^$MYCONF_START\$/,/^$MYCONF_END\$/p" "$GB/nvmtl/nvrm610.conf" \
   | grep -E "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9.,_-]{0,64})\$" > "$T/my-conf" || : > "$T/my-conf"
 for b in NVMTLDriver.bundle nvmtl ${GLD_BUNDLE:+"$GLD_BUNDLE"}; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "copy $b (restore from $BK)"; done
-rm -rf "$GB/NVIDIAShared.bundle" || die "remove the old vendor compiler (restore from $BK)"
+# The package does not carry NVIDIA's closed compiler libraries; a copy an earlier package installed stays as it is.
+[ ! -d "$GB/NVIDIAShared.bundle" ] || ok "kept the installed NVIDIAShared.bundle"
 [ -n "$GLD_BUNDLE" ] || rm -rf "$GB/NVKZinkGLDriver.bundle" || die "remove previous optional OpenGL bundle (restore from $BK)"
 if [ -s "$T/my-conf" ] && [ -f "$GB/nvmtl/nvrm610.conf" ]; then
   cat "$T/my-conf" >> "$GB/nvmtl/nvrm610.conf" || die "keep your settings in nvrm610.conf (restore from $BK)"

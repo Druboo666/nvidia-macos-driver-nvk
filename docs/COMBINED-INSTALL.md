@@ -16,8 +16,8 @@ Double-click `Install.command`, or run from this folder:
 sudo ./install.sh
 ```
 
-The installer reuses NVIDIA 620.70.06 firmware when the installed files match
-their checksums. On a fresh install it can fetch NVIDIA's driver archive and
+The package includes NVIDIA's unmodified 620.70.06 firmware. A package built
+without it reuses installed files that match their checksums, or can fetch NVIDIA's driver archive and
 extract the firmware. For an offline install, place
 `NVIDIA-Linux-x86_64-620.70.06.run` next to the extracted `pkgroot` folder.
 
