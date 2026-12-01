@@ -21,8 +21,9 @@ def extract(signature):
     return fb[start:fb.index('\n}\n', start) + 3].replace('NVRMNVDAFramebuffer::', 'FB::')
 
 
+txn = fb[fb.index('class NVRMDdcTransaction {'):fb.index('};', fb.index('class NVRMDdcTransaction {')) + 3]
 methods = ''.join(extract(name) for name in ('ddcPowerGated', 'ddcRequest', 'doI2CRequest'))
-invalidate = next(line.strip() for line in fb.splitlines() if 'void invalidateDdc() {' in line)
+invalidate = next(line.strip() for line in fb.splitlines() if 'void invalidateDdc(' in line)
 fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -30,6 +31,9 @@ fixture = r'''
 #include <cstring>
 #include <vector>
 #include "nvrm_ddc_abi.h"
+#include "nvrm_ddc_vcp.h"
+#include "nvrm_eld.h"
+#include "fb/nvrm-fb-safety.h"
 using IOReturn = int;
 using UInt32 = uint32_t;
 using UInt64 = uint64_t;
@@ -42,6 +46,8 @@ struct IOI2CBusTiming; struct IOI2CRequest {
     uint64_t minReplyDelay; IOReturn result; IOOptionBits commFlags; uint32_t sendBytes; uint32_t replyBytes;
     uintptr_t sendBuffer, replyBuffer; void (*completion)(IOI2CRequest *);
 };
+enum { kMillisecondScale = 1000 };
+static void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = ms; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 static unsigned gSlept, gDisplayDepth;
 static void (*gWhileWaiting)();
@@ -64,7 +70,9 @@ struct FB {
     bool rmGpuReady() { return awake; }
     bool fDdcOn = true, fDpyLost = false; void *fKms = this;
     bool fDdcInFlight = false;
-    UInt64 fDdcGeneration = 1;
+    UInt64 fDdcGeneration = 1, fDdcWriteAfter = 0;
+    UInt32 fDdcSinkGeneration = 1, fDdcFastReadGeneration = 0;
+    bool fDdcPowered = true;
     UInt32 pendingPowerState = 1;
     INVALIDATE_DDC
     IOReturn ddcPowerGated(void *, void *, void *, void *);
@@ -95,6 +103,70 @@ static IOReturn requestResult(FB &fb, UInt32 bus, IOI2CRequest &q) {
     return q.result;
 }
 static FB *gTarget;
+static void checkVolume(FB &fb)
+{
+    uint8_t query[5], reply[11] = {}, write[7];
+    const uint8_t getVolume[] = {0x51, 0x82, 0x01, 0x62, 0xde};
+    const uint8_t setVolume[] = {0x51, 0x84, 0x03, 0x62, 0x00, 0x2a, 0xf0};
+    nvrmVcpGet(kNvrmVcpSpeakerVolume, query);
+    assert(memcmp(query, getVolume, sizeof query) == 0);
+    nvrmVcpSet(kNvrmVcpSpeakerVolume, 42, write);
+    assert(memcmp(write, setVolume, sizeof write) == 0);
+
+    gReply = {0x6e, 0x88, 0x02, 0x00, 0x62, 0x00, 0x00, 0x64, 0x00, 0x2a, 0};
+    auto checksum = [](uint8_t *bytes) {
+        bytes[10] = 0x50;
+        for (size_t i = 0; i < 10; ++i) bytes[10] ^= bytes[i];
+    };
+    checksum(gReply.data());
+    auto request = req(query, sizeof query, reply, sizeof reply);
+    assert(requestResult(fb, 0, request) == kIOReturnSuccess);
+    uint32_t value = 0, maximum = 0;
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, request.replyBytes, value, maximum) == NVRMVcpReply::valid);
+    assert(value == 42 && maximum == 100);
+    assert(nvrmVcpParse(kNvrmVcpBrightness, reply, sizeof reply, value, maximum) == NVRMVcpReply::retry);
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply - 1, value, maximum) == NVRMVcpReply::retry);
+    reply[9] = 101;
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply, value, maximum) == NVRMVcpReply::retry);
+    checksum(reply);
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply, value, maximum) == NVRMVcpReply::retry);
+    reply[3] = 1;
+    checksum(reply);
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply, value, maximum) == NVRMVcpReply::unsupported);
+    reply[3] = 0;
+    reply[7] = 255;
+    reply[9] = 255;
+    checksum(reply);
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply, value, maximum) == NVRMVcpReply::muted);
+    assert(value == 1 && maximum == 254);
+    reply[9] = 0;
+    checksum(reply);
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply, value, maximum) == NVRMVcpReply::unsupported);
+    reply[9] = 254;
+    checksum(reply);
+    assert(nvrmVcpParse(kNvrmVcpSpeakerVolume, reply, sizeof reply, value, maximum) == NVRMVcpReply::valid);
+    assert(value == 254 && maximum == 254);
+    puts("PASS: volume VCP framing, checksum, unsupported opcodes, reported range and reserved values");
+}
+
+static void checkDisplayName()
+{
+    uint8_t edid[128] = {};
+    auto *descriptor = edid + 108;
+    descriptor[3] = 0xfc;
+    memcpy(descriptor + 5, "Redmi 215 NF\n", 13);
+    char name[14];
+    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 12);
+    assert(strcmp(name, "Redmi 215 NF") == 0);
+    memcpy(descriptor + 5, "T2751U\n      ", 13);
+    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 6);
+    assert(strcmp(name, "T2751U") == 0);
+    descriptor[5] = 0x80;
+    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 0 && name[0] == 0);
+    assert(nvrm_edid_product_name(edid, sizeof edid - 1, &name) == 0 && name[0] == 0);
+    puts("PASS: EDID product names are per display and reject malformed descriptors");
+}
+
 
 int main() {
     FB fb; unsigned char w[6] = {0x51, 0x82, 0x01, 0x10, 0x00, 0x00}, r[40] = {};
@@ -109,6 +181,26 @@ int main() {
     assert(gCalls[1].op == kNvrmDdcRead && gCalls[1].addr == 0x37);
     assert(gSlept >= 40);                              // the monitor gets its 40 ms before the reply is read
     assert(q.replyBytes == 11);                        // 0x88 & 0x7f = 8 payload + 3 framing bytes
+    assert(fb.fDdcWriteAfter == 140);
+    unsigned char edid[128] = {};
+    edid[8] = 0x21; edid[9] = 0x63; edid[10] = 0x51; edid[11] = 0x27;
+    assert(nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
+    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x800));
+    assert(!nvrmDdcFastBrightnessRead(edid, 12, 0x400));
+    edid[10] = 0x52;
+    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
+    unsigned char brightness[] = {0x51, 0x82, 0x01, 0x10, 0xac};
+    auto readBrightness = [&] {
+        IOI2CRequest get = req(brightness, sizeof brightness, r, sizeof r);
+        assert(requestResult(fb, 0, get) == kIOReturnSuccess);
+        return fb.fDdcWriteAfter;
+    };
+    fb.fDdcFastReadGeneration = fb.fDdcSinkGeneration;
+    assert(readBrightness() == 140);                   // a short read cannot cut an outstanding deadline
+    fb.fDdcWriteAfter = 0;
+    assert(readBrightness() == 40);
+    ++fb.fDdcSinkGeneration;
+    assert(readBrightness() == 140);                   // an unplug invalidates the old display's timing
     // set VCP: write only, no reply, no wait
     gCalls.clear(); gSlept = 0; IOI2CRequest s = req(w, 6, nullptr, 0);
     assert(requestResult(fb, 0, s) == kIOReturnSuccess && gCalls.size() == 1 && gSlept == 0);
@@ -170,6 +262,7 @@ int main() {
     interrupted([] {
         gTarget->ddcPowerGated(nullptr, nullptr, nullptr, nullptr);
         gTarget->ddcPowerGated(gTarget, nullptr, nullptr, nullptr);
+        assert(gTarget->fDdcPowered);
     }, kIOReturnNoDevice);
     interrupted([] { gTarget->awake = false; }, kIOReturnNotReady);
     fb.awake = true;
@@ -177,6 +270,15 @@ int main() {
     fb.fStopping = 0;
     gWhileWaiting = nullptr;
     assert(requestResult(fb, 0, s) == kIOReturnSuccess);
+
+    // a power change interrupts a transfer but keeps the published control's sink; a replaced monitor does not
+    const UInt32 sink = fb.fDdcSinkGeneration;
+    fb.ddcPowerGated(nullptr, nullptr, nullptr, nullptr);
+    assert(fb.fDdcSinkGeneration == sink && !fb.fDdcPowered);
+    fb.invalidateDdc();
+    assert(fb.fDdcSinkGeneration == sink + 1);
+    checkVolume(fb);
+    checkDisplayName();
 
     // ABI helpers
     assert(nvrmDdcAddr7(0x6E, false) == 0x37 && nvrmDdcAddr7(0x6F, true) == 0x37 && nvrmDdcAddr7(0xA0, false) == 0x50);
@@ -188,6 +290,6 @@ int main() {
 '''
 with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d)
-    (d / 't.cpp').write_text(fixture.replace('INVALIDATE_DDC', invalidate) + methods + checks)
+    (d / 't.cpp').write_text(fixture.replace('INVALIDATE_DDC', invalidate).replace('struct FB {', txn + 'struct FB {', 1) + methods + checks)
     subprocess.run(['clang++', '-std=c++17', '-Wall', f'-I{root}/kexts/NVRMFB', str(d / 't.cpp'), '-o', str(d / 't')], check=True)
     subprocess.run([str(d / 't')], check=True)
