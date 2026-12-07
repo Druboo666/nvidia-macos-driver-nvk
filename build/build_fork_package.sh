@@ -68,7 +68,7 @@ for f in CMBaseObjectSPI.h VTVideoDecoderSPI.h; do
     "https://raw.githubusercontent.com/WebKit/WebKit/3bfbc200370710495ffa440abdd31b943c83ad7a/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/$f"
 done
 mkdir -p "$W/nvencvt"
-(cd "$SRC/vendor/nvenc" && xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -fvisibility=hidden -dynamiclib \
+(cd "$SRC/vendor/nvenc" && xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -fvisibility=hidden -dynamiclib -install_name @rpath/libnvencvt.dylib \
   -DNVENC_VERSION="\"fork-$REV\"" -o "$W/nvencvt/libnvencvt.dylib" vt/nvencvt.c vt/nvencvt_dec.c src/*.c -I src \
   -I "$H/webkit-spi" -I "$H/ogkm/src/common/sdk/nvidia/inc" -I "$H/ogkm/src/nvidia/arch/nvalloc/unix/include" \
   -I "$H/ogd/classes/video" -Werror=unguarded-availability-new \
