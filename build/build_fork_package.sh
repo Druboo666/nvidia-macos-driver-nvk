@@ -36,7 +36,9 @@ grep -q '"package_version": "3.2"' "$BASE/PACKAGE-IDENTITY.json" 2>/dev/null || 
 [ -z "$(git -C "$HERE" status --porcelain -- kexts vendor build package)" ] || echo "note: building with uncommitted changes in this checkout"
 
 # The kexts are built from a copy of HEAD, so stray files in the checkout cannot leak in.
-SRC=$W/src; mkdir -p "$W"; [ ! -e "$SRC" ] || /bin/rm -rf "${SRC:?}"; mkdir -p "$SRC"
+SRC=$W/src; mkdir -p "$W"
+for d in src nvrm fb acc nvencvt; do [ ! -e "$W/$d" ] || /bin/rm -rf "${W:?}/$d"; done   # outputs of an earlier run
+mkdir -p "$SRC"
 git -C "$HERE" archive HEAD kexts vendor/nvenc | tar x -C "$SRC"
 
 step "NVRM.kext (NVIDIA RM + NVKMS 620.70.06 and kexts/NVRM)"
