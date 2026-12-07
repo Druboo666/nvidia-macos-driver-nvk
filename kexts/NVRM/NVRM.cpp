@@ -16,6 +16,7 @@
 #include "nv_rtd3_demand.h"
 #include "nv_rtd3_policy.h"
 #include "nvrm_console_abi.h"
+#include "nvrm_gfw_wait.h"
 #include "nvrm_bar_move_policy.h"
 
 extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);
@@ -205,6 +206,7 @@ private:
     void pciSaveForSleep();
     bool pciRestoreAfterWake();
     bool gpuAnswers();
+    void waitGfwBoot();
     void notifyFramebuffers(uintptr_t state);
     IOPCIDevice *fPCI = NULL;
     nv_state_t   fNv = {};
@@ -2420,6 +2422,7 @@ bool NVRM::gpuResume()
     LOG("wake #%u: resuming the GPU", fPmCycles);
     nv_xnu_pm_take();
     bool ok = pciRestoreAfterWake() && gpuAnswers();
+    if (ok) waitGfwBoot();   // the GPU boots itself from its VBIOS after S3; RM checks this only once
     if (ok && fIntSrc) fIntSrc->enable();
     NV_STATUS st = ok ? rm_power_management(NULL, &fNv, NV_PM_ACTION_RESUME) : NV_ERR_GPU_IS_LOST;
     ok = st == NV_OK;
@@ -2700,6 +2703,36 @@ bool NVRM::gpuAnswers()
     const bool ok = boot0 != 0xffffffffU && boot0 != 0;
     LOG("wake: PMC_BOOT_0 = 0x%08x - %s", boot0, ok ? "the GPU answers" : "the GPU does not answer");
     return ok;
+}
+
+// After S3 the GPU runs its own firmware boot (devinit) from the VBIOS before RM may resume it; see nvrm_gfw_wait.h.
+// Poll the boot status until it reports COMPLETED, for at most NVRM_GFW_WAIT_MS. A wake that did not lose power reads
+// COMPLETED at once. On timeout RM resume runs anyway and reports the state itself, as it did before this wait.
+void NVRM::waitGfwBoot()
+{
+    if (fNv.bars[0].size < NVRM_GFW_PAGE + 0x1000) return;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(fNv.bars[0].cpu_address + NVRM_GFW_PAGE),
+                                                                     0x1000, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : NULL;
+    if (!map) { OSSafeReleaseNULL(md); LOG("wake: GFW_BOOT not checked (no mapping)"); return; }
+    volatile UInt32 *page = (volatile UInt32 *)map->getVirtualAddress();
+    const uint64_t t0 = mach_absolute_time();
+    UInt32 plm = 0, boot = 0, firstBoot = 0;
+    enum nvrm_gfw_state state = NVRM_GFW_RUNNING;
+    unsigned polls = 0;
+    for (;;) {
+        plm = page[(NVRM_GFW_PLM_REG - NVRM_GFW_PAGE) / 4];
+        boot = page[(NVRM_GFW_BOOT_REG - NVRM_GFW_PAGE) / 4];
+        if (!polls) firstBoot = boot;
+        state = nvrm_gfw_state(plm, boot);
+        if (state != NVRM_GFW_RUNNING || ++polls * NVRM_GFW_POLL_MS >= NVRM_GFW_WAIT_MS) break;
+        IOSleep(NVRM_GFW_POLL_MS);
+    }
+    OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    LOG("wake: GFW_BOOT %s after %llu ms (progress 0x%02x at first read, now 0x%02x, PLM 0x%x)",
+        state == NVRM_GFW_DONE ? "complete" : state == NVRM_GFW_NO_ANSWER ? "unreadable" : "NOT complete, resuming anyway",
+        ns / 1000000ULL, (unsigned)(firstBoot & 0xff), (unsigned)(boot & 0xff), (unsigned)plm);
 }
 
 // state 0: the GPU goes to standby (NVKMS turns every head off); 1: resumed, re-light; 2: lost.
