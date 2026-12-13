@@ -77,6 +77,20 @@ def stage(payload, build, run):
     return identity
 
 
+def reuse_base(payload, run):
+    """Validate and retain the exact helper payload supplied by upstream."""
+    destination = payload/'Optional/NVWebKitFixup'
+    bundle = destination/BUNDLE
+    integrity.bundle(bundle, 'NVWebKitFixup')
+    info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+    integrity.require(info == plistlib.loads((SOURCE/'Info.plist').read_bytes()),
+                      'Upstream helper metadata does not match this source tree')
+    run('lipo', bundle/'Contents/MacOS/NVWebKitFixup', '-verify_arch', 'x86_64')
+    run('codesign', '--verify', '--strict', bundle)
+    return {'version': info['CFBundleVersion'], 'files': files(bundle),
+            'source': 'checksum-verified upstream package'}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)

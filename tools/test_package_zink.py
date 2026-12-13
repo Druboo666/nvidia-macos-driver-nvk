@@ -137,11 +137,12 @@ class PackageZinkTests(unittest.TestCase):
         if args[0] == 'sw_vers': return '26.7.1\n'
         return ''
 
-    def stage(self, native_gld=False, release_dxvk=None, audio_build=None):
+    def stage(self, native_gld=False, release_dxvk=None, audio_build=None, reuse_webkit=False):
         check = release_dxvk or self.dxvk_checked.append
+        webkit_args = {} if reuse_webkit else {'webkit_fixup_build': self.webkit}
         with patch.object(pkg, 'run', side_effect=self.fake_run), patch.object(pkg.base_tools, 'require_release_dxvk', check):
-            return pkg.stage(self.base, self.zink, self.out, native_gld=native_gld, webkit_fixup_build=self.webkit,
-                             audio_build=audio_build)
+            return pkg.stage(self.base, self.zink, self.out, native_gld=native_gld, audio_build=audio_build,
+                             **webkit_args)
 
     def audio_build(self, version='1.0.2'):
         build=self.root/'nmxaudio-build'
@@ -674,11 +675,16 @@ class PackageZinkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'sources changed'):self.stage()
         self.assertFalse(self.out.exists())
 
-    def test_helper_build_is_required_even_when_other_components_match(self):
-        with patch.object(pkg,'run',side_effect=self.fake_run):
-            with self.assertRaisesRegex(ValueError,'Supply --webkit-fixup-build'):
-                pkg.stage(self.base,self.zink,self.out)
-        self.assertFalse(self.out.exists())
+    def test_checksum_verified_upstream_helper_is_reused_byte_for_byte(self):
+        upstream = self.base/'Optional/NVWebKitFixup'
+        shutil.copytree(self.webkit/'NVWebKitFixup.kext', upstream/'NVWebKitFixup.kext')
+        pkg.base_tools.write_manifest(self.base)
+        self.original = self.snapshot(self.base)
+        self.stage(reuse_webkit=True)
+        self.unchanged()
+        self.assertEqual(self.snapshot(self.out/'Optional/NVWebKitFixup/NVWebKitFixup.kext'),
+                         self.snapshot(upstream/'NVWebKitFixup.kext'))
+        pkg.base_tools.verify_manifest(self.out)
 
     def test_helper_build_record_binds_sources_and_sdk_inputs(self):
         from package_webkit import record as record_helper, files

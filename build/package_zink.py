@@ -15,6 +15,7 @@ import stage_package as base_tools
 from record_zink_runtime import COMPONENTS
 from prepare_zink import MESA_COMMIT
 from package_layout import organize
+from package_webkit import reuse_base as reuse_base_webkit
 from package_webkit import stage as stage_webkit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -275,7 +276,8 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         keeper.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT/'package/backlight_keeper.sh', keeper/'backlight_keeper.sh')
         shutil.copy2(ROOT/'docs/NVRMFB-BACKLIGHT-POWER.md', keeper/'README.md')
-        webkit_identity = stage_webkit(payload, webkit_fixup_build, run)
+        webkit_identity = (stage_webkit(payload, webkit_fixup_build, run)
+                           if webkit_fixup_build is not None else reuse_base_webkit(payload, run))
         # Always bundle the real framebuffer, outside Library/Extensions. Only
         # an explicit installer choice copies it into the system repositories.
         panel = payload/'Optional/NMIntelFB.kext'
@@ -581,7 +583,7 @@ def main():
     ap.add_argument('--stage', required=True, type=Path)
     ap.add_argument('--archive', required=True, type=Path)
     ap.add_argument('--build-records', type=Path, help='New external build-record directory (default: <stage>-build-records)')
-    ap.add_argument('--webkit-fixup-build', required=True, type=Path, help='Matched optional NVWebKitFixup build directory, including BUILD.json')
+    ap.add_argument('--webkit-fixup-build', type=Path, help='Optional matched NVWebKitFixup build; omitting it reuses the checksum-verified upstream payload')
     ap.add_argument('--audio-build', required=True, type=Path, help='NMXAudio build directory from kexts/NMXAudio/build.sh, with BUILD-INFO.txt and SHA256SUMS')
     ap.add_argument('--native-gld', action='store_true', default=True, help='Select native Zink OpenGL for applications (default; Intel Sequoia/Tahoe accelerators)')
     ap.add_argument('--explicit-cgl-only', action='store_false', dest='native_gld', help='Developer-only package: do not select a system GLD')
