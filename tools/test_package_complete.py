@@ -106,7 +106,9 @@ class InstallerCoverage(unittest.TestCase):
         source = (ROOT / 'package/install.sh').read_text()
         start = source.index('# --strict: without it')
         end = source.index('for target in 15 26; do', start)
-        block = source[start:end]
+        codec_start = source.index('# The video codecs', end)
+        codec_end = source.index('# kmutil builds', codec_start)
+        block = source[start:end] + '\n' + source[codec_start:codec_end]
         script = prelude() + 'die() { echo "DIE $*"; exit 1; }; HERE=$1\n' + block + '\necho VERIFIED\n'
         return subprocess.run(['/bin/bash', '-c', script, 'integrity-test', str(root)],
                               capture_output=True, text=True)
@@ -116,6 +118,19 @@ class InstallerCoverage(unittest.TestCase):
             root = Path(name).resolve()
             (root / 'sums_complete.sh').write_bytes(CHECKER.read_bytes())
             (root / 'runtime').write_bytes(b'checked')
+            stage.write_manifest(root)
+            result = self.run_integrity(root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('this package has no libnvencvt.dylib', result.stdout)
+            codec = root / stage.VIDEO_ADDON
+            codec.parent.mkdir(parents=True)
+            codec.write_bytes(b'checked')
+            stage.write_manifest(root)
+            missing = self.run_integrity(root)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('NVMTL_FLAVOR=release', missing.stdout)
+            plugin = codec.with_name('NVMTLDriver')
+            plugin.write_bytes(b'NVMTL_FLAVOR=release')
             stage.write_manifest(root)
             self.assertEqual(self.run_integrity(root).returncode, 0)
             (root / 'unlisted').write_bytes(b'extra')
@@ -132,7 +147,7 @@ class InstallerCoverage(unittest.TestCase):
             (root / 'sums_complete.sh').write_text('touch "' + str(marker) + '"\n')
             result = self.run_integrity(root)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('verified sums_complete.sh', result.stdout)
+            self.assertRegex(result.stdout, r'(?:verified|经过校验的) sums_complete\.sh')
             self.assertFalse(marker.exists())
 
     def test_checker_hash_mismatch_stops_before_execution(self):
@@ -143,7 +158,7 @@ class InstallerCoverage(unittest.TestCase):
             (root / 'sums_complete.sh').write_text('echo UNTRUSTED_EXECUTION\n')
             result = self.run_integrity(root)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('mismatch', result.stdout)
+            self.assertRegex(result.stdout, r'mismatch|校验不匹配')
             self.assertNotIn('UNTRUSTED_EXECUTION', result.stdout)
 
 

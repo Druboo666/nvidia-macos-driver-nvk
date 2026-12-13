@@ -211,7 +211,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
     # NVIDIAShared.bundle held NVIDIA's closed compiler libraries; build/stage_package.py leaves it out.
     base_tools.require(not (base / 'Library/GPUBundles/NVIDIAShared.bundle').exists(),
                        'the base carries NVIDIAShared.bundle (NVIDIA closed compiler libraries)')
-    for name in ('libvulkan_nouveau.dylib', 'libvulkan.1.4.362.dylib', 'nvk_icd.json'):
+    for name in ('libvulkan_nouveau.dylib', 'libvulkan.1.dylib', 'nvk_icd.json'):
         base_tools.regular(base / BASE_RUNTIME / name)
     base_tools.validate_wine_frontend(base / BASE_RUNTIME / 'wine')
     base_tools.require_release_dxvk(base / BASE_RUNTIME / 'wine')
@@ -404,8 +404,6 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         (payload/'Test-Zink.command').unlink(missing_ok=True)
         test_dir = runtime / 'zink-tests'
         if test_dir.exists(): shutil.rmtree(test_dir)
-        # Use this checkout's installer fixes, preserving its private payload,
-        # preflight, backup, rollback and OS accelerator-selection behavior.
         for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
             shutil.copy2(ROOT / 'package' / name, payload / name)
             (payload / name).chmod(0o755)

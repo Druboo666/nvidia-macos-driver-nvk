@@ -73,7 +73,7 @@ NOT_TAKEN = {
     "test_fb_rot_scale.py": "upstream nvfbrotscale opt-in; the fork keeps its own rotation (docs/DISPLAY-ROTATION.md)",
     "test_fb_scaler_limit.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
     "test_fb_timing_budget.py": "upstream fix not ported to the fork (timing list prioritised by refresh rate)",
-    "test_host_pages_lease.py": "upstream fix not ported to the fork (shared host-page leases; the fork's lease code is not wired)",
+    "test_host_pages_lease.py": "upstream lease table exists, while its IOSurface caller wiring remains absent",
     "test_hybrid_scripts.sh": "upstream hybrid kernel log lines; the fork uses its own Intel panel bridge (docs/HYBRID-LAPTOPS.md)",
     "test_hybrid_wiring.py": "upstream hybrid wiring; the fork uses its own Intel panel bridge (docs/HYBRID-LAPTOPS.md)",
     "test_multigpu_wiring.py": "upstream kernel multi-GPU publication, not taken by the fork",

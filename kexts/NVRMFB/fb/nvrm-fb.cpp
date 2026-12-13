@@ -1141,6 +1141,7 @@ public:
     UInt64 fDdcVolumePendingAt = 0;
     UInt64 fDdcWriteAfter = 0; // accessed while holding fDdcInFlight
     UInt32 fDdcBusyRetries = 0; // accessed only by the serial brightness callback
+    UInt32 fDdcFastReadGeneration = 0;
     void publishDdcBus();
     void publishDdcBrightness();
     static void ddcBrightnessFire(thread_call_param_t, thread_call_param_t);
@@ -2324,6 +2325,10 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
     nvrm_cea_scan audio;
     nvrm_scan_cea(fEdid, fEdidSize, &audio);
     __atomic_store_n(&fDdcSinkHasAudio, audio.has_audio != 0, __ATOMIC_RELEASE);
+    const bool fastBrightness = fIndex < (unsigned)gNDpy &&
+        nvrmDdcFastBrightnessRead(fEdid, fEdidSize, gDpy[fIndex].hdaConnectorType);
+    const UInt32 generation = fastBrightness ? __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) : 0;
+    __atomic_store_n(&fDdcFastReadGeneration, generation, __ATOMIC_RELEASE);
     // Re-evaluate on sink replacement. Do not override explicit link policy or HDR.
     fSdrRgbLimited = fTenBitEnabled && size == fEdidSize && !fHdrEnabled && !fOutputBpc && fOutputFormat == kNvrmColorFormatAuto &&
                      nvrmSdrRgbLimited(fEdid, fEdidSize);
@@ -8020,6 +8025,7 @@ IOReturn NVRMNVDAFramebuffer::ddcRequest(UInt32 bus, struct IOI2CRequest &rq)
     if ((send && (!sendAddress || !nvrmDdcWriteLenAllowed(sendAddress, rq.sendBytes))) ||
         (reply && !replyAddress)) return kIOReturnBadArgument;
 
+    const UInt32 sinkGeneration = __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED);
     UInt64 generation = 0;
     auto transfer = [this, &generation](unsigned op, unsigned address, uintptr_t buffer, unsigned len) -> IOReturn {
         // Keep the sink stable only while accessing RM. The monitor's reply wait must leave the flip gate free.
@@ -8063,8 +8069,13 @@ IOReturn NVRMNVDAFramebuffer::ddcRequest(UInt32 bus, struct IOI2CRequest &rq)
         rq.replyBytes = rq.replyTransactionType == kIOI2CDDCciReplyTransactionType
             ? nvrmDdcReplyLength((const unsigned char *)(uintptr_t)rq.replyBuffer, want) : want;
         if (replyAddress == 0x37) {
+            static const unsigned char getBrightness[] = {0x51, 0x82, 0x01, 0x10, 0xac};
+            const bool fast = sinkGeneration == __atomic_load_n(&fDdcFastReadGeneration, __ATOMIC_ACQUIRE) &&
+                sinkGeneration == __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) &&
+                send && rq.sendAddress == 0x6e && rq.sendBytes == sizeof getBrightness &&
+                memcmp((const void *)(uintptr_t)rq.sendBuffer, getBrightness, sizeof getBrightness) == 0;
             UInt64 deadline;
-            clock_interval_to_deadline(140, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(fast ? 40 : 140, kMillisecondScale, &deadline);
             if (deadline > fDdcWriteAfter) fDdcWriteAfter = deadline;
         }
     }

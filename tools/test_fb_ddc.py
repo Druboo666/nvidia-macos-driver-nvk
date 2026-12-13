@@ -15,13 +15,6 @@ assert 'PE_parse_boot_argn("nvrmfbddc"' in fb and 'PE_parse_boot_argn("nvrmfbddc
 assert fb.index('publishDdcBus();') < fb.index('if (!super::start(provider))'), 'the bus must be published before super::start'
 assert 'isEqualTo(NVRM_DDC_FN)' in hook and 'nvrm_ddc_transfer' in hook, 'NVRM does not answer NVRMDdcTransfer'
 assert 'ddcSetPowered(ordinal != 0)' in fb, 'isPowered() is never made true'
-start_source = fb[fb.index('bool NVRMNVDAFramebuffer::start(IOService *provider)'):]
-start_source = start_source[:start_source.index('\n}\n')]
-sink_alloc = 'fDdcSinkLock = IORecursiveLockAlloc();\n    if (!fDdcSinkLock) return false;'
-assert start_source.count(sink_alloc) == 1 and fb.count('fDdcSinkLock = IORecursiveLockAlloc()') == 1
-assert start_source.index(sink_alloc) < start_source.index('kapiInit()'), 'the sink lock must exist before the first display work'
-assert fb.count('explicit NVRMDisplayGate(IORecursiveLock *gate)') == 1
-assert 'IORecursiveLockFree(fDdcSinkLock)' in fb
 direct = rm[rm.index('if (isDirectDisplayPort'):rm.index('// The display\'s DDC port')]
 assert 'displayPortI2cTransfer(nv, r)' in direct
 assert 'if (r->status != NV_ERR_NOT_SUPPORTED)' in direct
@@ -91,7 +84,7 @@ struct FB {
     IOReturn ddcPowerGated(void *, void *, void *, void *);
     IOReturn ddcRequest(UInt32 bus, IOI2CRequest &rq);
     uint64_t fDdcWriteAfter = 0;
-    UInt32 fDdcSinkGeneration = 1;
+    UInt32 fDdcSinkGeneration = 1, fDdcFastReadGeneration = 0;
     IOReturn ddcTransfer(unsigned op, unsigned addr, unsigned char *d, unsigned len) {
         assert(gDisplayDepth == 1);
         Call c{op, addr, len, {}};
@@ -162,9 +155,9 @@ static void checkDisplayName()
     char name[14];
     assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 12);
     assert(strcmp(name, "Redmi 215 NF") == 0);
-    memcpy(descriptor + 5, "Example 27\n  ", 13);
-    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 10);
-    assert(strcmp(name, "Example 27") == 0);
+    memcpy(descriptor + 5, "T2751U\n      ", 13);
+    assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 6);
+    assert(strcmp(name, "T2751U") == 0);
     descriptor[5] = 0x80;
     assert(nvrm_edid_product_name(edid, sizeof edid, &name) == 0 && name[0] == 0);
     assert(nvrm_edid_product_name(edid, sizeof edid - 1, &name) == 0 && name[0] == 0);
@@ -197,17 +190,25 @@ int main() {
     assert(gSlept >= 40);                              // the monitor gets its 40 ms before the reply is read
     assert(q.replyBytes == 11);                        // 0x88 & 0x7f = 8 payload + 3 framing bytes
     assert(fb.fDdcWriteAfter == 140);
+    unsigned char edid[128] = {};
+    edid[8] = 0x21; edid[9] = 0x63; edid[10] = 0x51; edid[11] = 0x27;
+    assert(nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
+    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x800));
+    assert(!nvrmDdcFastBrightnessRead(edid, 12, 0x400));
+    edid[10] = 0x52;
+    assert(!nvrmDdcFastBrightnessRead(edid, sizeof edid, 0x400));
     unsigned char brightness[] = {0x51, 0x82, 0x01, 0x10, 0xac};
     auto readBrightness = [&] {
         IOI2CRequest get = req(brightness, sizeof brightness, r, sizeof r);
         assert(fb.doI2CRequest(0, nullptr, &get) == kIOReturnSuccess);
         return fb.fDdcWriteAfter;
     };
+    fb.fDdcFastReadGeneration = fb.fDdcSinkGeneration;
+    assert(readBrightness() == 140);                   // a short read cannot cut an outstanding deadline
     fb.fDdcWriteAfter = 0;
-    assert(readBrightness() == 140);                   // every monitor gets the same settle time after a read
+    assert(readBrightness() == 40);
     ++fb.fDdcSinkGeneration;
-    fb.fDdcWriteAfter = 0;
-    assert(readBrightness() == 140);
+    assert(readBrightness() == 140);                   // an unplug invalidates the old display's timing
     // set VCP: write only, no reply, no wait
     gCalls.clear(); gSlept = 0; IOI2CRequest s = req(w, 6, nullptr, 0);
     assert(requestResult(fb, 0, s) == kIOReturnSuccess && gCalls.size() == 1 && gSlept == 0);

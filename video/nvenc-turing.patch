@@ -1043,7 +1043,7 @@ index 55063ca..40cfe7a 100644
  static double nowms(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e6; }
  
  typedef struct CMBaseProtocolVTable CMBaseProtocolVTable;
-@@ -55,17 +61,130 @@ typedef struct { CMBaseVTable base; const DecoderClass *decoderClass; } DecoderV
+@@ -55,17 +61,135 @@ typedef struct { CMBaseVTable base; const DecoderClass *decoderClass; } DecoderV
  
  #define DECODER_ID "org.nvenc.videodecoder.avc"
  #define DECODER_ID_VP9 "org.nvenc.videodecoder.vp9"
@@ -1106,11 +1106,15 @@ index 55063ca..40cfe7a 100644
 +// of the two opened RM services. BAR0 disambiguates identical BDFs on separate PCI domains.
 +static bool matching_bar0(CFTypeRef property, const nv_ioctl_card_info_t *card)
 +{
-+    if (!card->reg_address || !card->reg_size || !property || CFGetTypeID(property) != CFDataGetTypeID()) return false;
++    if (!property || CFGetTypeID(property) != CFDataGetTypeID()) return false;
 +    const CFIndex length = CFDataGetLength(property);
 +    const uint32_t address = (uint32_t)card->pci_info.bus << 16 | (uint32_t)card->pci_info.slot << 11 |
 +                             (uint32_t)card->pci_info.function << 8 | 0x10;
 +    if (length % (5 * sizeof(uint32_t))) return false;
++    // NVRM on macOS can leave reg_address and reg_size zero even though the
++    // IOPCIDevice exposes assigned-addresses. In that case the unique BAR for
++    // this BDF is the strongest identity available.
++    const bool has_rm_bar = card->reg_address && card->reg_size;
 +    unsigned matches = 0;
 +    for (CFIndex offset = 0; offset < length; offset += 5 * sizeof(uint32_t)) {
 +        uint32_t cells[5];
@@ -1118,7 +1122,8 @@ index 55063ca..40cfe7a 100644
 +        const uint32_t space = (cells[0] >> 24) & 3;
 +        const uint64_t base = (uint64_t)cells[1] << 32 | cells[2];
 +        const uint64_t size = (uint64_t)cells[3] << 32 | cells[4];
-+        if (space >= 2 && (cells[0] & 0xffffff) == address && base == card->reg_address && size == card->reg_size)
++        if (space >= 2 && (cells[0] & 0xffffff) == address &&
++            (!has_rm_bar || (base == card->reg_address && size == card->reg_size)))
 +            matches++;
 +    }
 +    return matches == 1;

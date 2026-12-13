@@ -1,8 +1,10 @@
 # P010 imported mapping cache
 
-With the asynchronous upload switch below, NVEncVT's pooled Main10 IOSurfaces
-can be imported into the Metal upload path without a CPU copy while the verified frame marker and surface-use lease are
-valid. Vulkan host imports are cached per Metal process and remain bounded.
+NVEncVT's pooled Main10 IOSurfaces can be imported into the Metal upload path
+without a CPU copy while the verified frame marker and surface-use lease are
+valid. With the asynchronous upload switch below, the same path can also stage
+an unmarked frame on a background worker. Vulkan host imports are cached per
+Metal process and remain bounded.
 
 The default policy stays at 128 MiB, 8 cached mappings and 500 ms idle expiry.
 That default fits about five 3840×2160 P010 surfaces (about 23.73 MiB each),

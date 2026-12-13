@@ -30,15 +30,19 @@ def run(log_text):
         (k / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.realtek.driver.RtWlanU1827"}))
         log = pathlib.Path(d) / "kmutil.log"
         log.write_text(log_text)
-        p = subprocess.run(["/bin/bash", "-c", prelude() + fn + 'kmutil_blocker "$1" "$2"', "x", str(log), str(ext)],
+        p = subprocess.run(["/bin/bash", "-c", prelude("zh") + fn + 'kmutil_blocker "$1" "$2"', "x", str(log), str(ext)],
                            capture_output=True, text=True, timeout=30)
         return p.stdout + p.stderr, str(ext)
 
 
 out, ext = run("No variant specified, falling back to release\nUnable to resolve dependencies: 'com.realtek.driver.RtWlanU1827' "
                "names a dependency on 'com.apple.iokit.IOUSBFamily', which was not found.\n")
-arm("the stop names the kext and the dependency it lacks", "com.realtek.driver.RtWlanU1827 needs com.apple.iokit.IOUSBFamily" in out, out)
-arm("and says where it is and what to do", f"Move {ext}/RtWlanU1827.kext out of {ext}" in out, out)
+arm("the stop names the kext and the dependency it lacks",
+    "com.realtek.driver.RtWlanU1827" in out
+    and "com.apple.iokit.IOUSBFamily" in out
+    and "依赖" in out, out)
+arm("and says where it is and what to do",
+    f"请将 {ext}/RtWlanU1827.kext 移出 {ext}" in out, out)
 out, _ = run("Unable to resolve dependencies: 'com.nullmoth.NVAccel' names a dependency on 'com.apple.iokit.IOGraphicsFamily', which was not found.\n")
 arm("a dependency failure of our own kexts is not blamed on the user", out.strip() == "", out)
 out, _ = run("Error: some other kmutil failure\n")

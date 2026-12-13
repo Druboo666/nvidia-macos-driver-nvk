@@ -22,6 +22,9 @@ from component_packages import DXVK_32_HUD_PACKAGE, dxvk_records
 
 PLUGIN = Path("Library/GPUBundles/NVMTLDriver.bundle")
 RUNTIME = Path("Library/GPUBundles/nvmtl")
+NVK = RUNTIME / "libvulkan_nouveau.dylib"
+VULKAN_LOADER = RUNTIME / "libvulkan.1.dylib"
+BOOST = Path("Optional/GPU-Boost/nvmtl-boost")
 TRANSLATOR = RUNTIME / "libnvmtl_translate.dylib"
 BUNDLED_TRANSLATOR = PLUGIN / "Contents/MacOS/libnvmtl_translate.dylib"
 AIR_RUNTIME = PLUGIN / "Contents/MacOS/air-runtime"
@@ -290,9 +293,19 @@ def video_default_config(text):
             text = text.rstrip("\n") + f"\n\n# {description}\n{key}=1\n"
     # Sandboxed players decode out of process and are told there is no hardware decoder. Each app listed here
     # registers the decoders itself; QuickTime's picture froze that way, so there is no wildcard.
+    sandbox_comment = ("# Sandboxed apps, by process name, that may decode video on the GPU in their own process.\n"
+                       "# Separate names with commas. Leave empty to disable.\n")
+    sandbox_default = "NVMTL_SANDBOX_NVDEC=Stremio,QQLive\n"
     if not re.search(r"^\s*NVMTL_SANDBOX_NVDEC\s*=", text, re.M):
-        text = (text.rstrip("\n") + "\n\n# Sandboxed apps, by process name, that may decode video on the GPU in their own process."
-                "\n# Separate names with commas. Leave empty to disable.\nNVMTL_SANDBOX_NVDEC=Stremio\n")
+        text = text.rstrip("\n") + "\n\n" + sandbox_comment + sandbox_default
+    else:
+        shipped, marker, user = text.partition("# --- my settings, kept on update ---")
+        shipped = shipped.replace(
+            sandbox_comment + "NVMTL_SANDBOX_NVDEC=Stremio\n",
+            sandbox_comment + sandbox_default,
+            1,
+        )
+        text = shipped + marker + user
     return text
 
 
@@ -435,8 +448,9 @@ def require_release_dxvk(provider):
 
 
 def validate_wine_runtime(root, checker):
+    root = root.resolve(strict=True)
     require(root.is_dir() and not root.is_symlink(), "missing Wine/NVK provider directory")
-    validate_links(root.resolve())
+    validate_links(root)
     manifest = root / "nvk-wine-runtime.json"
     regular(manifest)
     fields = json.loads(manifest.read_text(encoding="utf-8"))
@@ -530,7 +544,7 @@ def stage(args):
         or bundled_translator.is_file(),
         "missing packaged translator: " + str(TRANSLATOR),
     )
-    regular(base / RUNTIME / "libvulkan_nouveau.dylib")
+    regular(base / NVK)
     validate_links(base)
     verify_manifest(base)
 
@@ -577,8 +591,12 @@ def stage(args):
             validate_links(accelerator.resolve())
             run("lipo", accelerator / "Contents/MacOS/NVAccel", "-verify_arch", "x86_64")
     minecraft = getattr(args, "minecraft_runtime", None)
+    if minecraft:
+        minecraft = minecraft.resolve(strict=True)
     minecraft_files = validate_minecraft_runtime(minecraft, base / "nullmoth-runtime-check") if minecraft else ()
     wine = getattr(args, "wine_runtime", None)
+    if wine:
+        wine = wine.resolve(strict=True)
     wine_files = validate_wine_runtime(wine, base / "nullmoth-runtime-check") if wine else ()
     if not wine and (base / WINE).exists():
         validate_wine_frontend(base / WINE)
@@ -587,6 +605,15 @@ def stage(args):
     if video:
         video = video.resolve(strict=True)
     video_files = validate_video_runtime(video) if video else ()
+    nvk = getattr(args, "nvk", None)
+    vulkan_loader = getattr(args, "vulkan_loader", None)
+    boost = getattr(args, "boost", None)
+    for path in (nvk, vulkan_loader, boost):
+        if path is not None:
+            regular(path)
+            run("lipo", path, "-verify_arch", "x86_64")
+    if nvk is not None:
+        run("codesign", "--verify", "--strict", nvk)
     air_runtime = getattr(args, "air_runtime", None)
     inherited_video = not video and (base / VIDEO_RECORDS / "NVENC-BUILD.json").exists()
     if inherited_video:
@@ -667,6 +694,28 @@ def stage(args):
             (destination / "lib/libMoltenVK.dylib").symlink_to("libnvk_wine.dylib")
             replace_file(REPO / "nvk/wine-macos/INSTALL.md", work / "WINE-NVK.md")
             validate_wine_runtime(destination, base / "nullmoth-runtime-check")
+        if nvk is not None:
+            replace_file(nvk, work / NVK)
+            (work / (str(NVK) + ".syms")).unlink(missing_ok=True)
+        if vulkan_loader is not None:
+            loader = work / VULKAN_LOADER
+            if loader.exists() or loader.is_symlink():
+                loader.unlink()
+            for stale in (work / RUNTIME).glob("libvulkan.1.*.dylib"):
+                if stale != loader:
+                    stale.unlink()
+            replace_file(vulkan_loader, loader)
+            run("codesign", "--force", "--sign", "-", "--timestamp=none", loader)
+            run("codesign", "--verify", "--strict", loader)
+        if boost is not None:
+            destination = work / BOOST
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            replace_file(boost, destination)
+            replace_file(REPO / "package/boost_daemon.sh", destination.parent / "boost_daemon.sh")
+            replace_file(REPO / "docs/GPU-BOOST.md", destination.parent / "README.md")
+            (destination.parent / "boost_daemon.sh").chmod(0o755)
+            run("codesign", "--force", "--sign", "-", "--timestamp=none", destination)
+            run("codesign", "--verify", "--strict", destination)
 
         # Copy finalized binaries byte-for-byte, including the translator copy
         # which the plugin prefers over the canonical runtime directory.
@@ -704,7 +753,10 @@ def stage(args):
           + (", NVRMAGDC" if agdc else "")
           + "".join(", macOS " + major + " NVAccel" for major, source in accelerators.items() if source)
           + (", Minecraft native NVK runtime" if minecraft else "")
-          + (", Wine native NVK provider and DXVK" if wine else ""))
+          + (", Wine native NVK provider and DXVK" if wine else "")
+          + (", NVK renderer" if nvk else "")
+          + (", Vulkan loader" if vulkan_loader else "")
+          + (", optional GPU boost daemon" if boost else ""))
     if video or inherited_video:
         print("Included: pinned additional NVIDIA video codecs; existing explicit codec settings preserved.")
     print("SHA256SUMS verified. Install on Sequoia or Tahoe using install.sh.")
@@ -728,6 +780,9 @@ def main():
     parser.add_argument("--minecraft-runtime", type=Path, help="optional native Minecraft runtime built by nvk/native-macos/build.py")
     parser.add_argument("--wine-runtime", type=Path, help="optional compact Wine/NVK provider built by nvk/wine-macos/provider.py")
     parser.add_argument("--video-runtime", type=Path, help="signed codec runtime built by build/build_nvenc.py")
+    parser.add_argument("--nvk", type=Path, help="optional matched libvulkan_nouveau.dylib built by build/build_nvk.sh")
+    parser.add_argument("--vulkan-loader", type=Path, help="optional x86_64 libvulkan.1.dylib built by build/build_vulkan_loader.sh")
+    parser.add_argument("--boost", type=Path, help="optional nvmtl-boost built by tools/nvmtl-boost/build.sh")
     try:
         stage(parser.parse_args())
     except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException) as error:

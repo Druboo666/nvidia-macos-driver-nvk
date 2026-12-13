@@ -80,6 +80,7 @@ with tempfile.TemporaryDirectory(prefix='nvenc-policy-') as directory:
 # replaced. This checks Ada/Ampere/TU117 retention without running their engine
 # commands on the Turing test machine.
 decoder = (args.source / 'vt/nvencvt_dec.c').read_text()
+device_match = method(decoder, 'static bool matching_bar0(')
 definitions = '\n'.join(re.findall(r'^#define (?:ENCODER_ID|DECODER_ID)[^\n]+', source + '\n' + decoder, re.M))
 codec_enums = '\n'.join(re.findall(r'^enum \{ CODEC_[^;]+;', decoder, re.M))
 registrars = method(source, '__attribute__((visibility("default"))) OSStatus NVEncVT_RegisterCodecs(')
@@ -112,6 +113,9 @@ static FILE *gDLogF;
 static char gCardName[]="policy-test";
 static int pci_gpu_kind(void){return selected;}
 static int gpu_nvenc_kind(void){return selected;}
+typedef struct { uint32_t bus,slot,function,vendor_id,device_id; } nv_pci_info_t;
+typedef struct { nv_pci_info_t pci_info; uint64_t reg_address,reg_size; } nv_ioctl_card_info_t;
+@@DEVICE_MATCH@@
 @@ENCODER_POLICY@@
 static unsigned bit(FourCharCode codec){
  switch(codec){case kCMVideoCodecType_H264:return 1;case kCMVideoCodecType_HEVC:return 2;case CODEC_AV1:return 4;
@@ -174,10 +178,27 @@ int main(void){
  unsetenv("NVENCVT_AMPERE_H264_DEC");
  selected=GPU_TU10X;encoders=decoders=0;setenv("NVENCVT_TURING_ALL_DEC","1",1);
  assert(NVEncVT_Register(1100)==noErr&&encoders==0&&decoders==(legacy|8));
+ nv_ioctl_card_info_t card={.pci_info={.bus=1,.slot=0,.function=0,.vendor_id=0x10de,.device_id=0x2206}};
+ const uint32_t one[]={0x82010010,0,0x81000000,0,0x1000000,0xc2010014,0x40,0x10000000,0,0x4000000};
+ const uint32_t duplicate[]={0x82010010,0,0x80000000,0,0x1000000,0x82010010,0,0x81000000,0,0x1000000};
+ const uint32_t other_bdf[]={0x82010018,0,0x81000000,0,0x1000000};
+ CFDataRef data=CFDataCreate(NULL,(const UInt8*)one,sizeof one);
+ assert(matching_bar0(data,&card)); CFRelease(data);
+ data=CFDataCreate(NULL,(const UInt8*)duplicate,sizeof duplicate);
+ assert(!matching_bar0(data,&card)); CFRelease(data);
+ data=CFDataCreate(NULL,(const UInt8*)other_bdf,sizeof other_bdf);
+ assert(!matching_bar0(data,&card)); CFRelease(data);
+ card.reg_address=0x81000000;card.reg_size=0x1000000;
+ data=CFDataCreate(NULL,(const UInt8*)one,sizeof one);
+ assert(matching_bar0(data,&card)); CFRelease(data);
+ card.reg_size=0x2000000;
+ data=CFDataCreate(NULL,(const UInt8*)one,sizeof one);
+ assert(!matching_bar0(data,&card)); CFRelease(data);
  puts("PASS: complete registrar sets retain Ada/TU117/Ampere/TU10x codecs; decoder-only, encoder-only, combined and invalid scopes");
 }
 '''.replace('@@ENUM@@', enum).replace('@@CODEC_ENUMS@@', codec_enums).replace('@@DEFINITIONS@@', definitions)
 registration_fixture = registration_fixture.replace('@@ENCODER_POLICY@@', method(source, 'static bool codec_external_encoder(')).replace('@@REGISTRARS@@', registrars)
+registration_fixture = registration_fixture.replace('@@DEVICE_MATCH@@', device_match)
 with tempfile.TemporaryDirectory(prefix='nvenc-registration-') as directory:
     p = Path(directory)
     (p / 'test.c').write_text(registration_fixture)

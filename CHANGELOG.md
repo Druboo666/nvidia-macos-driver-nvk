@@ -61,6 +61,10 @@
     pixels, by GeekAudio ([#62](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/62)).
 - The README is available in Vietnamese and Simplified Chinese.
 
+## GeekAudio 3.4.1 Revision 4
+
+- Add opt-in S3 wake recovery for NVIDIA PCIe and internal eDP.
+
 ## Fork changes after 3.3 (unreleased)
 
 - On supported NVIDIA GPUs, Metal automatically requests dedicated VRAM for private
@@ -180,6 +184,9 @@
 
 ## Fork integration of upstream 3.4 and 3.4.1 (unreleased)
 
+- Revision 3 rebuilds NVRM so transient utilization queries use the retained 30-second cooldown instead of the old
+  permanent 500 ms cutoff. A 510 ms query observed on RTX 3080 should no longer blank Activity Monitor GPU History
+  for the rest of the boot.
 - The video codec library is built with the install name `@rpath/libnvencvt.dylib`, and its build stops if the name is
   anything else. The uninstaller logs how the removal was started.
 - Upstream tests whose negative controls read pre-rewrite commits now plant the bug in today's source instead, so they

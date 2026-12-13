@@ -32,21 +32,6 @@ fixture=r'''
 #include <time.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
-#ifndef NVRM_SS_PLANE_GPU_GROUP
-#define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
-#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
-#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x38000000u
-#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT 1u
-#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x07fffffeu
-#define NVRM_SS_PLANE_GPU_GROUP_PROBE 0u
-#define NVRM_SS_PLANE_GPU_GROUP_BEGIN 1u
-#define NVRM_SS_PLANE_GPU_GROUP_JOIN 2u
-#define NVRM_SS_PLANE_GPU_GROUP_READY 3u
-#define NVRM_SS_PLANE_GPU_GROUP_PUBLISH 4u
-#define NVRM_SS_PLANE_GPU_GROUP_ABORT 5u
-#define NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE 0x004e4d46u
-#define NVRM_SS_PLANE_GPU_GROUP_CAPABILITY 0x4e4d4632u
-#endif
 // the process is WindowServer; the kernel accepts the marks and every mark is logged as "id:pending"
 static const char *test_progname(void){return "WindowServer";}
 #define getprogname() test_progname()

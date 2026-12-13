@@ -11,7 +11,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from compression import zstd
+try:
+    from compression import zstd
+except ModuleNotFoundError:
+    print("SKIP: needs Python 3.14 compression.zstd")
+    sys.exit(2)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fails = 0
@@ -157,14 +161,8 @@ check("the driver package URL and SHA-256 equal the ones dlss_fetch.sh pins", g(
 check("every firmware member the installer needs has a 64-hex pin",
       all(re.search(r"%s\)\s+echo [0-9a-f]{64};;" % re.escape(m), fw) for m in MEMBERS))
 inst = open(ROOT + "/package/install.sh").read()
-# upstream's --audio-only branch is its own install path; the fork does not carry it, so strip it only when present
-if "# >>> audio-only" in inst:
-    inst = inst[:inst.index("# >>> audio-only")] + inst[inst.index("# <<< audio-only"):]
-if '"$HERE/fw_fetch.sh"' in inst:
-    check("install.sh passes a driver package found by the 1401 apps (NULLMOTH_FW_RUN) to the fetcher", '${NULLMOTH_FW_RUN:+--run "$NULLMOTH_FW_RUN"}' in inst)
-    check("install.sh gets the firmware before it changes anything (before the backup directory is made)",
-          inst.index('"$HERE/fw_fetch.sh"') < inst.index('BK=$(mktemp -d "/Library/NullMoth/backup-') and 'ditto "$FWSRC" "$FW"' in inst)
-else:
-    # The fork's complete package carries the firmware (Users/Shared/nvfw), so its installer never runs the fetcher.
-    check("install.sh installs the firmware bundled in the package", "$HERE/Users/Shared/nvfw" in inst or "Users/Shared/nvfw" in inst)
+check("install.sh installs the firmware bundled in the complete package",
+      'ditto "$HERE/Users/Shared/nvfw" "$FW"' in inst)
+check("install.sh does not require an external firmware fetcher for a complete package",
+      '"$HERE/fw_fetch.sh"' not in inst)
 sys.exit(1 if fails else 0)
