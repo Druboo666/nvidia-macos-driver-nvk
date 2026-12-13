@@ -34,8 +34,13 @@ class PackageZinkTests(unittest.TestCase):
         self.out = self.root / 'output'
         self.commands = []
         self.firmware = '/Library/NullMoth/nvfw/nvidia/620.70.06/gsp_tu10x.bin\n'
-        for name in ('install.sh', 'uninstall.sh', 'nullmoth-runtime-check.sh', 'nullmoth-runtime-check', 'VERSION'):
+        for name in ('Install.command', 'Uninstall.command', 'Verify.command',
+                     'install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh',
+                     'nullmoth-runtime-check.sh',
+                     'nullmoth-runtime-check', 'VERSION'):
             self.put(self.base / name, b'base')
+        for name in ('Install.command', 'Uninstall.command', 'Verify.command'):
+            (self.base / name).chmod(0o755)
         for name in ('NVRM', 'NVRMFB', 'NVRMAGDC', 'NVAccel'):
             self.bundle(self.base / 'Library/Extensions' / (name + '.kext'), name)
         for major in ('15', '26'):
@@ -49,19 +54,27 @@ class PackageZinkTests(unittest.TestCase):
             'nvk/native-macos/bridge.mm', 'nvk/native-macos/present_worker.h',
             'plugin/nvmtl_fd_token.h', 'plugin/nvmtl_rebind_import.h',
             'nvk/native-macos/present_hud.h', 'nvk/wine-macos/build.py')},
-            'commands': [['clang++', '-DNVKBRIDGE_WINE=1']], 'files': {}}
+            'commands': [['clang++', '-DNVKBRIDGE_WINE=1', '-I/Users/geek/wine/include',
+                          '-I/var/folders/build/cache']], 'files': {}}
         for key, name in (('entry', 'lib/libnvk_wine.dylib'), ('renderer', 'lib/libnvk_renderer.dylib')):
             self.put(wine/name, name.encode())
             frontend['files'][name] = pkg.base_tools.digest(wine/name)
             frontend[key] = {'path': name, 'sha256': frontend['files'][name]}
         self.put(wine/'FRONTEND-BUILD.json', json.dumps(frontend).encode())
+        self.put(wine/'nvk-wine-runtime.json', json.dumps({
+            'schema_version': 1,
+            'kind': 'provider',
+            'files': {'FRONTEND-BUILD.json': pkg.base_tools.digest(wine/'FRONTEND-BUILD.json')},
+        }).encode())
         self.put(self.base / 'Users/Shared/nvfw/nvidia/620.70.06/gsp_tu10x.bin', b'firmware')
         self.put(self.base / 'licenses/base-notice.txt', b'keep this notice')
+        self.put(self.base / 'lang/en.sh', b'upstream language payload\n')
         for name in pkg.ZINK_FILES:
             self.put(self.zink / name, b'25G241\n' if name == 'cgl-os-build.txt' else b'zink ' + name.encode())
         native = {'renderer_original_sha256':pkg.base_tools.digest(self.base/pkg.BASE_RUNTIME/'libvulkan_nouveau.dylib'),
                   'frontend_source_sha256':pkg.base_tools.digest(ROOT/'nvk/native-macos/bridge.mm'),
                   'frontend_headers':{name:pkg.base_tools.digest(ROOT/name) for name in ['plugin/nvmtl_fd_token.h','plugin/nvmtl_rebind_import.h','nvk/native-macos/present_worker.h']},
+                  'commands':[['clang++','-I/tmp/geekaudio-build/include']],
                   'files':{name:pkg.base_tools.digest(self.zink/name) for name in
                            ['libnvk_renderer.dylib','libnvk_zink_vulkan.dylib']}}
         (self.zink/'NATIVE-BUILD.json').write_text(json.dumps(native))
@@ -285,7 +298,24 @@ class PackageZinkTests(unittest.TestCase):
         self.stage()
         self.unchanged()
         for name in pkg.ZINK_FILES:
+            if name in ('NATIVE-BUILD.json', 'ZINK-BUILD.json'):
+                continue
             self.assertEqual((self.out / pkg.RUNTIME / name).read_bytes(), (self.zink / name).read_bytes())
+        native = json.loads((self.out / pkg.RUNTIME / 'NATIVE-BUILD.json').read_text())
+        components = json.loads((self.out / pkg.RUNTIME / 'ZINK-BUILD.json').read_text())
+        self.assertEqual(native['commands'][0][1], '-I<LOCAL_PATH>')
+        for name, sha in native['files'].items():
+            self.assertEqual(pkg.base_tools.digest(self.out / pkg.RUNTIME / name), sha)
+        for component in ('zink', 'cgl'):
+            for name, sha in components['components'][component]['files'].items():
+                self.assertEqual(pkg.base_tools.digest(self.out / pkg.RUNTIME / name), sha)
+        frontend = json.loads((self.out / pkg.BASE_RUNTIME / 'wine/FRONTEND-BUILD.json').read_text())
+        self.assertNotIn('/Users/', json.dumps(frontend))
+        self.assertNotIn('/var/folders/', json.dumps(frontend))
+        runtime = json.loads((self.out / pkg.BASE_RUNTIME / 'wine/nvk-wine-runtime.json').read_text())
+        self.assertEqual(runtime['files']['FRONTEND-BUILD.json'],
+                         pkg.base_tools.digest(self.out / pkg.BASE_RUNTIME / 'wine/FRONTEND-BUILD.json'))
+        pkg.base_tools.verify_manifest(self.out / pkg.BASE_RUNTIME / 'wine')
         self.assertEqual((self.out / 'licenses/base-notice.txt').read_bytes(), b'keep this notice')
         self.assertEqual(json.loads((self.out / pkg.RUNTIME / 'nvk_icd.json').read_text())['ICD']['library_path'], './libnvk_renderer.dylib')
         self.assertEqual((self.out / pkg.BASE_RUNTIME / 'nvk_icd.json').read_bytes(), (self.base / pkg.BASE_RUNTIME / 'nvk_icd.json').read_bytes())
@@ -304,12 +334,10 @@ class PackageZinkTests(unittest.TestCase):
             self.assertEqual(sha, pkg.base_tools.digest(self.out/'Library/NullMoth/kexts'/major/'NVAccel.kext/Contents/MacOS/NVAccel'))
         for command in ('Install.command', 'Verify.command', 'Uninstall.command'):
             self.assertTrue((self.out / command).stat().st_mode & 0o111)
-            self.assertEqual((self.out / command).read_bytes(), (ROOT / 'package' / command).read_bytes())
+            self.assertEqual((self.out / command).read_bytes(), (self.base / command).read_bytes())
         for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
-            self.assertEqual((self.out / name).read_bytes(), (ROOT / 'package' / name).read_bytes())
-        for language in ('en.sh', 'zh.sh', 'vi.sh'):
-            self.assertEqual((self.out / 'lang' / language).read_bytes(),
-                             (ROOT / 'package/lang' / language).read_bytes())
+            self.assertEqual((self.out / name).read_bytes(), (self.base / name).read_bytes())
+        self.assertEqual((self.out / 'lang/en.sh').read_bytes(), (self.base / 'lang/en.sh').read_bytes())
         self.assertEqual(
             (self.out / 'Users/Shared/nvfw/nvidia/620.70.06/gsp_tu10x.bin').read_bytes(),
             b'firmware',
@@ -322,6 +350,7 @@ class PackageZinkTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((self.out / name).read_bytes()).hexdigest(), digest)
         expected = {'./' + p.relative_to(self.out).as_posix() for p in self.out.rglob('*') if p.is_file() and p.name != 'SHA256SUMS'}
         expected.update('./Library/NullMoth/kexts/' + m + '/SHA256SUMS' for m in ('15', '26'))
+        expected.add('./Library/GPUBundles/nvmtl/wine/SHA256SUMS')
         self.assertEqual(set(entries), expected)
         self.assertFalse(list(self.out.rglob('NVKZinkGLDriver.bundle')))
 
@@ -341,11 +370,8 @@ class PackageZinkTests(unittest.TestCase):
         panel = self.out/'Optional/NMGopFB.kext'
         self.assertTrue(panel.is_dir())
         self.assertFalse((self.out/'Library/Extensions/NMGopFB.kext').exists())
-        self.assertIn('--amd-panel=yes', (self.out/'install.sh').read_text())
+        self.assertEqual((self.out/'install.sh').read_bytes(), (self.base/'install.sh').read_bytes())
         self.assertTrue((self.out/'licenses/PrimeBridge-LICENSE.txt').is_file())
-        for language in ('en.sh', 'zh.sh', 'vi.sh'):
-            self.assertEqual((self.out/'lang'/language).read_bytes(), (pkg.ROOT/'package/lang'/language).read_bytes())
-            self.assertIn('./lang/'+language, (self.out/'SHA256SUMS').read_text())
         self.assertTrue(any(cmd[:3] == ('codesign', '--verify', '--strict')
                             and cmd[-1].endswith('/Optional/NMGopFB.kext') for cmd in self.commands))
         compact = json.loads((self.out/'PACKAGE-IDENTITY.json').read_text())
@@ -400,7 +426,9 @@ class PackageZinkTests(unittest.TestCase):
                      pkg.BASE_RUNTIME/'wine/DXVK-BUILD.json',
                      pkg.BASE_RUNTIME/'video/NVENC-BUILD.json',signed]
         for name in manifests:
-            self.put(self.base/name,b'component contract')
+            data = ((json.dumps({'files': {}}, indent=2) + '\n').encode()
+                    if name == pkg.BASE_RUNTIME/'wine/nvk-wine-runtime.json' else b'component contract')
+            self.put(self.base/name, data)
         self.put(self.base/'WINE-NVK.md',b'# Wine setup\n')
         pkg.base_tools.write_manifest(self.base)
         self.original = self.snapshot(self.base)
@@ -414,7 +442,7 @@ class PackageZinkTests(unittest.TestCase):
             self.assertFalse((self.out/pkg.RUNTIME/name).exists())
             self.assertTrue((records/pkg.RUNTIME/name).is_file())
         for name in manifests:
-            self.assertEqual((self.out/name).read_bytes(),b'component contract')
+            self.assertEqual((self.out/name).read_bytes(), (self.base/name).read_bytes())
         self.assertEqual((self.out/'Guides/Wine-CrossOver.md').read_bytes(),b'# Wine setup\n')
         self.assertEqual({p.name for p in self.out.glob('*.json')},{'PACKAGE-IDENTITY.json'})
         self.assertEqual({p.name for p in self.out.glob('*.md')},{'READ-ME.md'})

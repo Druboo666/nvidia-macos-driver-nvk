@@ -144,8 +144,12 @@ def stage_optional_audio(payload, audio_build=None):
 def stage_amd_panel(payload, build_dir):
     """Build the experimental GOP framebuffer as an optional kext."""
     source = ROOT / 'kexts/NMGopFB'
-    run('/bin/bash', source/'build.sh', build_dir, '15.0')
-    candidate = build_dir/'NMGopFB.kext'
+    optional = payload/'Optional/NMGopFB.kext'
+    if optional.exists() or optional.is_symlink():
+        candidate = optional
+    else:
+        run('/bin/bash', source/'build.sh', build_dir, '15.0')
+        candidate = build_dir/'NMGopFB.kext'
     base_tools.bundle(candidate, 'NMGopFB')
     bundle_id = 'com.nullmoth.NMGopFB'
     info = plistlib.loads((candidate/'Contents/Info.plist').read_bytes())
@@ -160,9 +164,9 @@ def stage_amd_panel(payload, build_dir):
         if plistlib.loads((active/'Contents/Info.plist').read_bytes()).get('CFBundleIdentifier') != bundle_id:
             raise ValueError('unexpected AMD panel bundle in default extensions')
         shutil.rmtree(active)
-    optional = payload/'Optional/NMGopFB.kext'
     optional.parent.mkdir(exist_ok=True)
-    copy_bundle(candidate, optional)
+    if candidate.resolve() != optional.resolve():
+        copy_bundle(candidate, optional)
     binary = optional/'Contents/MacOS/NMGopFB'
     run('lipo', binary, '-verify_arch', 'x86_64')
     run('codesign', '--force', '--sign', '-', '--timestamp=none', optional)
@@ -259,6 +263,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
             bundled_ai.unlink()
         elif bundled_ai.exists():
             shutil.rmtree(bundled_ai)
+        sanitize_wine_records(payload)
         shutil.copy2(ROOT / 'docs/GPU-UTILIZATION.md', payload / 'GPU-UTILIZATION.md')
         # Guides from this checkout; organize() moves them into Guides/ (older bases only inherited stale copies).
         shutil.copy2(ROOT / 'video/INSTALL.md', payload / 'VIDEO-CODECS.md')
@@ -273,10 +278,13 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         webkit_identity = stage_webkit(payload, webkit_fixup_build, run)
         # Always bundle the real framebuffer, outside Library/Extensions. Only
         # an explicit installer choice copies it into the system repositories.
-        panel_build = Path(temp) / 'intel-panel'
-        run('/bin/bash', ROOT/'build/build_intel_panel.sh', panel_build)
         panel = payload/'Optional/NMIntelFB.kext'
-        copy_bundle(panel_build/'NMIntelFB.kext', panel)
+        panel_build = None
+        if not panel.exists() and not panel.is_symlink():
+            panel_build = Path(temp) / 'intel-panel'
+            run('/bin/bash', ROOT/'build/build_intel_panel.sh', panel_build)
+            copy_bundle(panel_build/'NMIntelFB.kext', panel)
+        base_tools.bundle(panel, 'NMIntelFB')
         run('codesign', '--verify', '--strict', panel)
         matched_accelerators = {}
         for major in ('15', '26'):
@@ -304,7 +312,8 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
             'experimental_ram_scanout_enabled_by_default': False,
             'frame_bridge_abi': 2,
             'matched_accelerators_sha256': matched_accelerators,
-            'nvkms_headers': json.loads((panel_build/'NVKMS-HEADERS.json').read_text()),
+            'nvkms_headers': (json.loads((panel_build/'NVKMS-HEADERS.json').read_text())
+                              if panel_build is not None else {'reuse_source': 'checksum-verified base package'}),
         }
         shutil.copy2(ROOT/'docs/INTEL-PANEL.md', payload/'Optional/README.md')
         shutil.copy2(ROOT/'tools/intel_panel_control.sh', payload/'Optional/Intel-panel.command')
@@ -380,6 +389,8 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
             run('install_name_tool', '-add_rpath', '@loader_path', binary)
             run('codesign', '--force', '--sign', '-', binary)
             run('codesign', '--verify', '--strict', binary)
+        provenance, components_record = refresh_zink_records(
+            payload, runtime, provenance, components_record)
         run('codesign', '--verify', '--strict', payload / 'Library/GPUBundles/NVMTLDriver.bundle')
         shutil.copy2(ROOT / 'docs/ZINK-OPENGL.md', runtime / 'ZINK-OPENGL.md')
         shutil.copy2(ROOT / 'docs/ZINK-SEQUOIA-ABI.json', runtime / 'CGL-ABI-EVIDENCE.json')
@@ -397,17 +408,13 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         for name in ('build_zink.sh', 'prepare_zink.py', 'opengl_api.py', 'build_cgl_zink.sh', 'generate_cgl_dispatch.py',
                      'build_gld_bridge.sh', 'generate_gld_forward.py', 'build_zink_vulkan.py', 'record_zink_runtime.py'):
             shutil.copy2(ROOT / 'build' / name, source_dir / name)
-        for name in ('Install.command', 'Uninstall.command', 'Verify.command'):
-            shutil.copy2(ROOT / 'package' / name, payload / name)
-            (payload / name).chmod(0o755)
         # Retire the one-off Sequoia qualification launcher from older bases.
         (payload/'Test-Zink.command').unlink(missing_ok=True)
         test_dir = runtime / 'zink-tests'
         if test_dir.exists(): shutil.rmtree(test_dir)
-        for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
-            shutil.copy2(ROOT / 'package' / name, payload / name)
-            (payload / name).chmod(0o755)
-        base_tools.stage_installer_languages(payload)
+        for name in ('Install.command', 'Uninstall.command', 'Verify.command',
+                     'install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
+            base_tools.regular(payload / name)
         native_dlss = None
         if (payload / 'dlss_fetch.sh').is_file():
             run('/bin/bash', ROOT / 'build/build_dlss_cache.sh', payload)
@@ -505,6 +512,58 @@ def validate_linkage(payload):
                 problems.append(f'{path.relative_to(payload)} -> {name}')
     if problems:
         raise ValueError('libraries load from outside the system and the package: ' + '; '.join(problems[:10]))
+
+
+def redact_private_paths(value):
+    if isinstance(value, str):
+        return re.sub(r'/(?:Users|tmp|private/(?:tmp|var/tmp)|var/folders)(?:/[^\s"\']+)+',
+                      '<LOCAL_PATH>', value)
+    if isinstance(value, list):
+        return [redact_private_paths(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_private_paths(item) for key, item in value.items()}
+    return value
+
+
+def refresh_zink_records(payload, runtime, native, components):
+    for name in ('libnvk_renderer.dylib', 'libnvk_zink_vulkan.dylib'):
+        native['files'][name] = base_tools.digest(runtime / name)
+    for component in ('zink', 'cgl', 'gld'):
+        files = components.get('components', {}).get(component, {}).get('files', {})
+        for name in files:
+            location = payload / 'Library/GPUBundles' if name.startswith('NVKZinkGLDriver.bundle/') else runtime
+            files[name] = base_tools.digest(location / name)
+    native = redact_private_paths(native)
+    components = redact_private_paths(components)
+    (runtime / 'NATIVE-BUILD.json').write_text(json.dumps(native, indent=2) + '\n')
+    (runtime / 'ZINK-BUILD.json').write_text(json.dumps(components, indent=2) + '\n')
+    return native, components
+
+
+def sanitize_wine_records(payload):
+    provider = payload / BASE_RUNTIME / 'wine'
+    records = [provider / name for name in ('BUILD.json', 'FRONTEND-BUILD.json')
+               if (provider / name).is_file()]
+    changed = False
+    for record in records:
+        original = json.loads(record.read_text())
+        portable = redact_private_paths(original)
+        if portable != original:
+            record.write_text(json.dumps(portable, indent=2) + '\n')
+            changed = True
+    if not changed:
+        return
+    runtime_path = provider / 'nvk-wine-runtime.json'
+    runtime = json.loads(runtime_path.read_text())
+    files = runtime.get('files')
+    if not isinstance(files, dict):
+        raise ValueError('Wine/NVK provider lacks a file map')
+    for record in records:
+        relative = record.relative_to(provider).as_posix()
+        if relative in files:
+            files[relative] = base_tools.digest(record)
+    runtime_path.write_text(json.dumps(runtime, indent=2) + '\n')
+    base_tools.write_manifest(provider)
 
 
 def archive_identity(info):

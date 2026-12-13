@@ -84,32 +84,30 @@ class StagePackage(unittest.TestCase):
         self.assertFalse((self.output / STAGE.RUNTIME / "air-opt").exists())
         STAGE.verify_manifest(self.output)
 
-    def test_installer_language_files_are_staged_and_listed(self):
+    def test_upstream_installer_files_are_preserved_byte_for_byte(self):
         self.plugin.write_bytes(b"new plugin using nvmtl-air-dis")
         helper=self.put(self.build / "nvmtl-air-dis", b"open-source decoder")
         helper.chmod(0o755)
         self.args.air_dis=helper
-        self.put(self.base / "lang/zh.sh", b"MSG_STALE='old'\n")
+        self.put(self.base / "lang/zh.sh", b"upstream language payload\n")
         self.seal_base()
         with mock.patch.object(STAGE, "run", self.fake_run), mock.patch.object(STAGE.sys, "platform", "darwin"), redirect_stdout(io.StringIO()):
             STAGE.stage(self.args)
-        listed = (self.output / "SHA256SUMS").read_text()
-        for name in ("en.sh", "zh.sh", "vi.sh"):
-            self.assertEqual((self.output / "lang" / name).read_bytes(), (ROOT / "package/lang" / name).read_bytes())
-            self.assertIn("./lang/" + name, listed)
+        for name in ("install.sh", "uninstall.sh", "sums_complete.sh", "ai_install.sh", "lang/zh.sh"):
+            self.assertEqual((self.output / name).read_bytes(), (self.base / name).read_bytes())
         STAGE.verify_manifest(self.output)
 
-    def test_unexpected_installer_language_file_is_not_published(self):
+    def test_unexpected_upstream_language_file_is_preserved(self):
         self.plugin.write_bytes(b"new plugin using nvmtl-air-dis")
         helper=self.put(self.build / "nvmtl-air-dis", b"open-source decoder")
         helper.chmod(0o755)
         self.args.air_dis=helper
         self.put(self.base / "lang/xx.sh", b"MSG_X='x'\n")
         self.seal_base()
-        with mock.patch.object(STAGE, "run", self.fake_run), mock.patch.object(STAGE.sys, "platform", "darwin"):
-            with self.assertRaisesRegex(ValueError, "unexpected installer language files"):
-                STAGE.stage(self.args)
-        self.assertFalse(self.output.exists())
+        with mock.patch.object(STAGE, "run", self.fake_run), mock.patch.object(STAGE.sys, "platform", "darwin"), redirect_stdout(io.StringIO()):
+            STAGE.stage(self.args)
+        self.assertEqual((self.output / "lang/xx.sh").read_bytes(),
+                         (self.base / "lang/xx.sh").read_bytes())
 
     def add_inherited_video_runtime(self, config):
         pin = json.loads((ROOT / "video/nvenc-source.json").read_text())
@@ -263,7 +261,7 @@ class StagePackage(unittest.TestCase):
         for name in ("install.sh", "uninstall.sh", "nullmoth-runtime-check.sh", "nullmoth-runtime-check", "VERSION"):
             self.assertEqual((self.output / name).read_bytes(), (self.base / name).read_bytes())
         for name in ("sums_complete.sh", "ai_install.sh"):
-            self.assertEqual((self.output / name).read_bytes(), (ROOT / "package" / name).read_bytes())
+            self.assertEqual((self.output / name).read_bytes(), (self.base / name).read_bytes())
         self.assertFalse((self.output / "Library/GPUBundles/NVIDIAShared.bundle").exists())
         self.assertEqual((self.output / STAGE.PLUGIN / "Contents/MacOS/NVMTLDriver").read_bytes(), b"new plugin")
         self.assertEqual((self.output / STAGE.BUNDLED_TRANSLATOR).read_bytes(),
