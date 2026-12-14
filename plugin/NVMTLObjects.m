@@ -11368,12 +11368,14 @@ static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
     os_unfair_lock_unlock(&gSwcLock);
     free(ops);
 }
+#include "nvmtl_ws_host_stream.h"
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {
     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_in(b); return; }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
+    if (!nvmtl_stream_host_input(b->_b.map, b->_b.size, b->_hostPtr, b->_hostLen))
+        memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
 }
 
