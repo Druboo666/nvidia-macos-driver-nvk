@@ -48,6 +48,10 @@ int main(void)
     invalid.size -= 1;
     wrong[0]=&invalid;
     if (hevc_ce_clear_many(&c,&f,&serial,&sys,wrong,1) || serial) goto done;
+    const RmMem *last = target[count-1];
+    target[count-1] = &invalid;
+    if (hevc_ce_clear_many(&c,&f,&serial,&sys,target,count) || serial) goto done;
+    target[count-1] = last;
     for(unsigned i=0;i<7;i++){
         for(unsigned j=0;j<MaxSlots;++j){
             memset(sys.cpu,0x53+j+i,Chunk);
@@ -57,9 +61,11 @@ int main(void)
                 if(!hevc_ce_copy(&c,&f,&serial,&sys,&block,block.size))goto done;
             }
         }
+        const uint32_t prior=serial;
         const double t=now_ms();
         if(!hevc_ce_clear_many(&c,&f,&serial,&sys,target,count))goto done;
         double elapsed=now_ms()-t;
+        if (serial-prior != (count+1)/2) goto done;
         uint64_t bytes=0;
         for(int j=MaxSlots-1;j>=0;j--){
             for(size_t off=0;off<blocks[j].size;off+=Chunk){

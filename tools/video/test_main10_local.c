@@ -228,6 +228,12 @@ int main(void)
     fail_copy = copies + 2;
     assert(!hevcdec_local_reset(&d) && hevcdec_local_failed(&d));
     cleanup(&d);
+    d = setup();
+    assert(hevc_local_open(&d, 8192, 4096));
+    d.coloc.size = 13 * 12288;
+    const int completed = copies;
+    assert(!hevcdec_local_reset(&d) && hevcdec_local_failed(&d) && copies==completed);
+    cleanup(&d);
     puts("Passed all allocation, mapping, reset, ownership, fallback and readback checks");
     return 0;
 }

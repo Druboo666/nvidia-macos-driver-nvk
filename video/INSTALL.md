@@ -172,9 +172,11 @@ clang -fobjc-arc -O2 -Wno-deprecated-declarations tools/video/vt_main10_compare.
 ```
 
 For local Main10 surfaces the decoder assigns GPU workspace before allocating
-the remaining host buffers. A single ordered copy-engine submission clears
-the reference and scratch regions. The release semaphore is on the final
-transfer. Allocation or initialization failure retains the host-memory path.
+the remaining host buffers. The copy engine clears at most two regions per
+submission, completing each group before starting the next so display
+copies can run between groups. The decoder checks the full list before
+submitting any work. Host output pages are touched once on allocation.
+Allocation or initialization failure retains the host-memory path.
 On PCI 2206 with NVDEC C7B0, `python3 tools/video/test_main10_gpu_clear.py
 --overlay-root CODEC` exercises the materialized code on the GPU. It checks
 all 21 regions and both boundaries of every allocation. The test needs

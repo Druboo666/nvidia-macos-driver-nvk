@@ -386,7 +386,7 @@ index 5df4ea0..b23b966 100644
      if (!s.bitstream_restriction_flag) s.max_dec_frame_buffering = s.max_num_reorder_frames = 16;
      s.valid = true;
 diff --git a/src/hevcdec.c b/src/hevcdec.c
-index 7dc999d..1aa1c27 100644
+index 7dc999d..0de9560 100644
 --- a/src/hevcdec.c
 +++ b/src/hevcdec.c
 @@ -1,5 +1,6 @@
@@ -396,7 +396,7 @@ index 7dc999d..1aa1c27 100644
  #include "blocklinear.h"
  #include <stdio.h>
  #include <stdlib.h>
-@@ -13,6 +14,271 @@
+@@ -13,6 +14,283 @@
  static NvU32 hi(NvU64 a) { return (NvU32)(a >> 8); }
  static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
  
@@ -469,14 +469,9 @@ index 7dc999d..1aa1c27 100644
 +    return __atomic_load_n((uint32_t *)fence->cpu,__ATOMIC_ACQUIRE)==val && !chan_error(c);
 +}
 +
-+static bool hevc_ce_clear_many(Chan *c, RmMem *fence, uint32_t *serial, const RmMem *src, const RmMem **dest, unsigned count)
++static bool hevc_ce_clear_chunk(Chan *c, RmMem *fence, uint32_t *serial, const RmMem *src, const RmMem **dest, unsigned count)
 +{
-+    if (!count || count>24 || !src->size || src->size>(32u<<20) || !src->gpu || !fence->gpu || !fence->cpu || chan_error(c)) return false;
-+    for (unsigned i=0; i<count; ++i) {
-+        const RmMem *dst = dest[i];
-+        if (!dst->gpu || !dst->size || dst->sysmem || (dst->size & 4095u) || dst->size>src->size ||
-+            dst->gpu==src->gpu || (dst->gpu & 255u) || dst->gpu > (1ull<<40)-dst->size) return false;
-+    }
++    if (chan_error(c)) return false;
 +    chan_rewind(c);
 +    const size_t used = chan_push_used(c);
 +    const size_t bytes = 4*(8+9*count);
@@ -503,6 +498,22 @@ index 7dc999d..1aa1c27 100644
 +    if (chan_submit(c)!=NV_OK) return false;
 +    nvdec_wait_ampere(fence->cpu,val,start);
 +    return __atomic_load_n((uint32_t *)fence->cpu,__ATOMIC_ACQUIRE)==val && !chan_error(c);
++}
++
++static bool hevc_ce_clear_many(Chan *c, RmMem *fence, uint32_t *serial, const RmMem *src, const RmMem **dest, unsigned count)
++{
++    if (!count || count>24 || !src->size || src->size>(32u<<20) || !src->gpu || !fence->gpu || !fence->cpu || chan_error(c)) return false;
++    for (unsigned i=0; i<count; ++i) {
++        const RmMem *dst = dest[i];
++        if (!dst->gpu || !dst->size || dst->sysmem || (dst->size & 4095u) || dst->size>src->size ||
++            dst->gpu==src->gpu || (dst->gpu & 255u) || dst->gpu > (1ull<<40)-dst->size) return false;
++    }
++    for (unsigned i=0; i<count; ) {
++        const unsigned n = count-i < 2u ? count-i : 2u;
++        if (!hevc_ce_clear_chunk(c, fence, serial, src, dest+i, n)) return false;
++        i += n;
++    }
++    return true;
 +}
 +
 +typedef struct HevcLocal {
@@ -588,6 +599,7 @@ index 7dc999d..1aa1c27 100644
 +    l->uv_offset = ybytes;
 +    if (!hevc_ce_open(rm, &l->channel, &l->fence) ||
 +        rm_mem_alloc(rm,&l->output,l->stride,4096,true,true,true) || !l->output.cpu || !l->output.gpu) goto fail;
++    memset(l->output.cpu, 0, l->stride);
 +    for (int i=0; i<HEVC_SURFACES; ++i) {
 +        if (rm_mem_alloc(rm, &l->pictures[i], l->stride, 4096, false, false, true) ||
 +            !l->pictures[i].gpu || (l->pictures[i].gpu & 255u) ||
@@ -668,7 +680,7 @@ index 7dc999d..1aa1c27 100644
  int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth, int chroma_format)
  {
      memset(d, 0, sizeof *d);
-@@ -59,13 +325,18 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
+@@ -59,13 +337,18 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
          { &d->setup, 0x2000 }, { &d->bs, d->auCap + 0x1000 }, { &d->scaling, 0x1000 }, { &d->tiles, 0x1000 },
          { &d->filter, flt }, { &d->coloc, d->colmv_size * HEVC_SURFACES }, { &d->intra, (size_t)d->maxW * 8 * (size_t)d->bps },
          { &d->slinfo, 0x10000 }, { &d->status, 0x1000 }, { &d->sem, 0x1000 } };
@@ -691,7 +703,7 @@ index 7dc999d..1aa1c27 100644
          if (rm_mem_alloc(rm, &d->luma[i], (luma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true) ||
              rm_mem_alloc(rm, &d->chroma[i], (chroma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) { fprintf(stderr, "hevcdec: surface alloc failed\n"); return -1; }
      chan_mthd(&d->chan, 0, NVC56F_SET_OBJECT, 1, rm_class(rm, RM_CLS_NVDEC));
-@@ -75,6 +346,7 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
+@@ -75,6 +358,7 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
  void hevcdec_close(HevcDec *d)
  {
      chan_destroy(&d->chan);
@@ -699,7 +711,7 @@ index 7dc999d..1aa1c27 100644
      RmMem *m[] = { &d->setup, &d->bs, &d->scaling, &d->tiles, &d->filter, &d->coloc, &d->intra, &d->slinfo, &d->status, &d->sem };
      for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) rm_mem_free(d->rm, m[i]);
      for (int i = 0; i < HEVC_SURFACES; i++) { rm_mem_free(d->rm, &d->luma[i]); rm_mem_free(d->rm, &d->chroma[i]); }
-@@ -90,26 +362,49 @@ static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int b
+@@ -90,26 +374,49 @@ static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int b
      return (unsigned)(p[o] | p[o + 1] << 8) >> shift;
  }
  
@@ -756,7 +768,7 @@ index 7dc999d..1aa1c27 100644
      const int sx = d->chroma_format == 3 ? 0 : 1, sy = d->chroma_format == 1 ? 1 : 0;
      const unsigned cw = (w + (unsigned)sx) >> sx, ch = (h + (unsigned)sy) >> sy, x0 = (unsigned)crop[0], y0 = (unsigned)crop[2];
      const int b = d->bps, sh = b == 2 ? 16 - d->bit_depth : 0;   // 10/12-bit samples MSB-aligned (like P010)
-@@ -173,18 +468,23 @@ static int apply_rps(HevcDec *d, const HevcSps *sps, const HevcSlice *s, int poc
+@@ -173,18 +480,23 @@ static int apply_rps(HevcDec *d, const HevcSps *sps, const HevcSlice *s, int poc
      bool keep[HEVC_SURFACES] = { false }; bool lt[HEVC_SURFACES] = { false };
      int missing = 0;
      // long-term first (they may also match a short-term POC)
@@ -783,7 +795,7 @@ index 7dc999d..1aa1c27 100644
          if (k < 0 || lt[k]) { if (s->st_rps.used[i]) missing++; continue; }
          keep[k] = true;
          if (!s->st_rps.used[i]) o->foll[o->nfoll++] = k;
-@@ -198,6 +498,7 @@ static int apply_rps(HevcDec *d, const HevcSps *sps, const HevcSlice *s, int poc
+@@ -198,6 +510,7 @@ static int apply_rps(HevcDec *d, const HevcSps *sps, const HevcSlice *s, int poc
  // ---- one picture ----
  static int decode_pending(HevcDec *d)
  {
@@ -791,7 +803,7 @@ index 7dc999d..1aa1c27 100644
      if (!d->auSlices) return 0;
      const int nAu = d->auSlices; d->auSlices = 0;
      const HevcSlice *sl = &d->auFirst;
-@@ -212,7 +513,9 @@ static int decode_pending(HevcDec *d)
+@@ -212,7 +525,9 @@ static int decode_pending(HevcDec *d)
      d->first_pic = false; d->after_eos = false;
      if ((t == 8 || t == 9) && d->skip_rasl) { d->auN = 0; return 0; }   // RASL after a CRA that starts decoding: not decodable (8.1.3)
      const int poc = hevc_poc(&d->pocst, sps, sl, nro);
@@ -801,7 +813,7 @@ index 7dc999d..1aa1c27 100644
      if (missing && d->verbose) printf("  hevcdec: POC %d: %d reference pictures missing\n", poc, missing);
      // a free surface: not held by the caller, not a reference
      int surf = -1;
-@@ -275,7 +578,8 @@ static int decode_pending(HevcDec *d)
+@@ -275,7 +590,8 @@ static int decode_pending(HevcDec *d)
      int nref = 0;
      for (int i = 0; i < HEVC_SURFACES; i++) if (d->ref[i]) {
          nref++;
@@ -811,7 +823,7 @@ index 7dc999d..1aa1c27 100644
          ps->RefDiffPicOrderCnts[i] = (short)diff;
          if (d->ref[i] == 2) ps->longtermflag |= (unsigned short)(1u << (15 - i));
      }
-@@ -348,8 +652,8 @@ static int decode_pending(HevcDec *d)
+@@ -348,8 +664,8 @@ static int decode_pending(HevcDec *d)
      chan_mthd(c, 0, NVC9B0_HEVC_SET_SAO_BUFFER_OFFSET, 1, hi(d->filter.gpu + d->flt_sao));
      chan_mthd(c, 0, NVC9B0_HEVC_SET_SLICE_INFO_BUFFER_OFFSET, 1, hi(d->slinfo.gpu));
      for (int i = 0; i < HEVC_SURFACES; i++) {
@@ -822,7 +834,7 @@ index 7dc999d..1aa1c27 100644
      }
      chan_mthd(c, 0, NVC9B0_EXECUTE, 1, 0u);
      const NvU32 val = ++d->semval; volatile NvU32 *sv = d->sem.cpu;
-@@ -359,7 +663,10 @@ static int decode_pending(HevcDec *d)
+@@ -359,7 +675,10 @@ static int decode_pending(HevcDec *d)
      const double t0 = now_ms();
      memset(d->status.cpu, 0, sizeof(nvdec_status_s));
      chan_submit(c);
