@@ -357,7 +357,7 @@ def main():
         assert body.index('"WindowServer"') < body.index("nvmtl_can_register_decoder(me)")
         assert "NVMTL_NO_NVDEC" in body
     print("PASS both decoders retain disable/WindowServer guards and use the access check")
-    addon_start = SOURCE.index("static void nvmtl_nvencvt_register(void)\n{")
+    addon_start = SOURCE.index("static void nvmtl_nvencvt_register(bool decodersOnly)\n{")
     addon_body = SOURCE[addon_start:SOURCE.index("\n}\n", addon_start) + 3]
     assert "nvmtl_nvencvt_scope(me, nvmtl_nvencvt_can_register_decoder(me))" in addon_body
     print("PASS external addon uses the scoped QuickTime exception while built-in factories retain upstream policy")

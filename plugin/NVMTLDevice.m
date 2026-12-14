@@ -674,6 +674,16 @@ static void nvmtl_nvdec_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
 }
+static NSDictionary *nvmtl_encoder_registration_info(NSString *ident, NSString *name)
+{
+    NSDictionary *base = @{ @"CMClassImplementationID": ident, @"CMClassImplementationName": name,
+                            @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
+    const char *option = getenv("NVMTL_ENCODER_LLRC");
+    if (!option || strcmp(option, "1")) return base;
+    NSMutableDictionary *props = [base mutableCopy];
+    props[@"SupportedSelectionProperties"] = @{ @"EnableLowLatencyRateControl": @[ @YES, @NO ] };
+    return props;
+}
 static void nvmtl_nvenc_register(void)
 {
     static dispatch_once_t once;
@@ -697,9 +707,7 @@ static void nvmtl_nvenc_register(void)
         void *fac = dlsym(h, "NVEncH264_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncH264_CreateInstance", path); return; }
         nvmtl_codec_sandbox_handles(fac, path);
-        NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videoencoder.avc.nvenc",
-                                @"CMClassImplementationName": @"NVIDIA NVENC H.264",
-                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
+        NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.avc.nvenc", @"NVIDIA NVENC H.264");
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: H.264 encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
@@ -709,7 +717,6 @@ static void nvmtl_nvenc_register(void)
 // one an app gets, so both can be installed and compared. The one this was written for reports H.264
 // at about 5 ms where the library we ship takes about 12, and it runs on Turing, Ampere and Ada,
 // which nvmtl_nvenc_register above turns away for not being Blackwell.
-// Off unless NVMTL_NVENCVT names this process (or is 1), from nvrm610.conf or the environment.
 // This loads code into every app that encodes, so the library and the directory holding it must be
 // ours and nobody else's. The firmware taught this: it used to sit in /Users/Shared, which is mode
 // 1777, and the only permission step was a chmod that adds read bits and never takes write away, so
@@ -726,22 +733,34 @@ static bool nvmtl_loadable_root_only(const char *path)
     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
-static void nvmtl_nvencvt_register(void)
+static bool nvmtl_nvencvt_selected(const char *sel, const char *me, const char *gen)
+{
+    if (!me || !*me || !strcmp(me, "WindowServer")) return false;
+    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere"));
+    if (!strcmp(sel, "0")) return false;
+    if (!strcmp(sel, "1")) return true;
+    const size_t n = strlen(me);
+    while (*sel) {
+        sel += strspn(sel, ", :");
+        const size_t len = strcspn(sel, ", :");
+        if (len == n && !memcmp(sel, me, n)) return true;
+        sel += len;
+    }
+    return false;
+}
+static void nvmtl_nvencvt_register(bool decodersOnly)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
         if (!me || !strcmp(me, "WindowServer")) return;
         const char *sel = getenv("NVMTL_NVENCVT");
-        if (!sel || !*sel || !strcmp(sel, "0")) return;
-        if (strcmp(sel, "1")) {                      // a process list, so one app can be moved over at a time
-            char list[512]; strlcpy(list, sel, sizeof list);
-            bool named = false;
-            for (char *t = strtok(list, ", :"); t && !named; t = strtok(NULL, ", :")) named = !strcmp(t, me);
-            if (!named) return;
-        }
+        char gen[32] = {};
+        const bool detected = (!sel || !*sel) && nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen);
+        if (!nvmtl_nvencvt_selected(sel, me, detected ? gen : NULL)) return;
         if (!nvmtl_video_has_codecs()) return;
         unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_nvencvt_can_register_decoder(me));
+        if (decodersOnly) scope &= 1u;
         if (!scope) return;
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
@@ -755,10 +774,11 @@ static void nvmtl_nvencvt_register(void)
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!h) { nvlog("nvencvt: dlopen %s FAILED: %s", path, dlerror()); return; }
         typedef int32_t (*RegFn)(int);
-        RegFn r = (RegFn)dlsym(h, "NVEncVT_Register");
+        RegFn r = scope == 3u ? (RegFn)dlsym(h, "NVEncVT_Register") :
+                  scope == 1u ? (RegFn)dlsym(h, "NVEncVT_RegisterDecoders") : NULL;
         typedef int32_t (*ScopedRegFn)(int, unsigned);
         ScopedRegFn scoped = (ScopedRegFn)dlsym(h, "NVEncVT_RegisterCodecs");
-        if (!scoped && (!r || scope != 3u)) {
+        if (!scoped && !r) {
             nvlog("nvencvt: %s needs the matching scoped codec addon (scope %u) - not registering", me, scope);
             return;
         }
@@ -818,8 +838,9 @@ static void nvmtl_nvdec_in_decode_service(void)
     const int gecko_type = (decode_service || encoder) ? 0 : nvmtl_gecko_decoder_process_type();
     const bool decoder = decode_service || gecko_type != 0;
     if (!decoder && !encoder) return;
+    nvmtl_conf_settle();
     void (^work)(void) = ^{
-        if (getenv(decoder ? "NVMTL_NO_NVDEC" : "NVMTL_NO_NVENC")) return;
+        if (decoder ? getenv("NVMTL_NO_NVDEC") : getenv("NVMTL_NO_NVENC")) return;
         if (gecko_type && !dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo"))
             dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY | RTLD_GLOBAL);
         uint32_t dev = 0;
@@ -848,18 +869,19 @@ static void nvmtl_nvdec_in_decode_service(void)
         if (decoder) {
             nvmtl_nvdec_register();
             nvmtl_nvdec_hevc_register();
+            nvmtl_nvencvt_register(true);
         } else {
             nvmtl_nvenc_register();
             nvmtl_nvenc_hevc_register();
+            nvmtl_nvencvt_register(false);
         }
-        nvmtl_nvencvt_register(); // The addon keeps the same service-role and sandbox policy.
     };
     // RDD's first VideoToolbox call snapshots H.264 capabilities before loading
     // this plugin; synchronous registration makes its subsequent HEVC/VP9 session
     // probes see the decoders. Other services keep work off the loader thread.
     // This runs only after nvmtl_conf_settle(), including the synchronous path.
     if (gecko_type == 1) work();
-    else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), work);
+    else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
 }
 
 static void nvmtl_nvenc_hevc_register(void)
@@ -885,9 +907,7 @@ static void nvmtl_nvenc_hevc_register(void)
         void *fac = dlsym(h, "NVEncHEVC_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncHEVC_CreateInstance", path); return; }
         nvmtl_codec_sandbox_handles(fac, path);
-        NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videoencoder.hevc.nvenc",
-                                @"CMClassImplementationName": @"NVIDIA NVENC HEVC",
-                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
+        NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.hevc.nvenc", @"NVIDIA NVENC HEVC");
         int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: HEVC encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
@@ -1203,7 +1223,7 @@ static id nvmtl_refuse_before_init(id obj)
         nvmtl_nvenc_register();
         nvmtl_nvdec_hevc_register();
         nvmtl_nvenc_hevc_register();
-        nvmtl_nvencvt_register();   // last, so the external codecs register above ours
+        nvmtl_nvencvt_register(false);   // last, so the external codecs register above ours
     }
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
