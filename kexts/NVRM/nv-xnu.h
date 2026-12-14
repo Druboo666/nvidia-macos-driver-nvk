@@ -23,9 +23,15 @@ enum UvmPmaGpuMemoryType_tag {};
 
 #define NV_XNU_STUB_HIT(name) do { static bool _hit = false; if (!_hit) { _hit = true; kprintf("NVRM-xnu: STUB %s\n", (name)); } } while (0)
 
+struct nv_dma_device {
+    IOService *pci;
+    NvU32 bits;
+};
+
 struct nv_xnu_pci_slot {
     IOPCIDevice *pci;
     NvU32 domain; NvU8 bus, slot, function;
+    nv_dma_device_t dma;
 };
 extern "C" {
 void nv_xnu_register_pci(IOPCIDevice *pci, NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function);

@@ -1,0 +1,16 @@
+diff --git a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
+@@ -461,5 +461,11 @@ kgspAllocateScrubberUcodeImage_IMPL
+     NV_ASSERT_OR_RETURN(pKernelSec2 != NULL, NV_ERR_INVALID_STATE);
+     NV_ASSERT_OR_RETURN(ppScrubberUcode != NULL, NV_ERR_INVALID_ARGUMENT);
+-
++
++    if (ksec2GetBinArchiveSecurescrubUcode_FNPTR(pKernelSec2) == NULL)
++    {
++        NV_PRINTF(LEVEL_ERROR, "GSP boot requires unavailable SEC2 scrubber, attempt %u\n",
++                  pKernelGsp->bootAttempts);
++        return NV_ERR_NOT_SUPPORTED;
++    }
+     pBinArchive = ksec2GetBinArchiveSecurescrubUcode_HAL(pGpu, pKernelSec2);
+     NV_ASSERT_OR_RETURN(pBinArchive != NULL, NV_ERR_NOT_SUPPORTED);

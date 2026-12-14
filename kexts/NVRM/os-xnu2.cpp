@@ -6,6 +6,8 @@
 
 #include "nv-xnu.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOMapper.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLocks.h>
@@ -66,11 +68,28 @@ NvBool NV_API_CALL os_check_access(RsAccessRight accessRight)
     return (accessRight == RS_ACCESS_PERFMON || accessRight == RS_ACCESS_NICE) ? os_is_administrator() : NV_FALSE;
 }
 NvU32  NV_API_CALL os_get_current_process_flags(void) { TRC; return 0; }
-NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv) { TRC; return NV_FALSE; }
+NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv)
+{
+    if (!nv || !nv->handle) return NV_FALSE;
+    nv_xnu_pci_slot *slot = (nv_xnu_pci_slot *)nv->handle;
+    IOMapper::checkForSystemMapper();
+    const bool device = slot->pci->getProperty("iommu-parent") != nullptr;
+    const bool mapped = device || IOMapper::gSystem != nullptr;
+    nv->dma_dev = mapped ? &slot->dma : nullptr;
+    kprintf("NVRM-xnu: DMA remap %s (system %u device %u)\n", mapped ? "enabled" : "identity",
+            (unsigned)(IOMapper::gSystem != nullptr), (unsigned)device);
+    return mapped ? NV_TRUE : NV_FALSE;
+}
 static NvU32 nv_xnu_dma_bits = 64;
-void   NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits) { TRC; nv_xnu_dma_bits = bits; kprintf("NVRM-xnu:   dma address size %u bits\n", bits); }
+void NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits)
+{
+    TRC;
+    nv_xnu_dma_bits = bits;
+    if (nv && nv->dma_dev) nv->dma_dev->bits = bits;
+    kprintf("NVRM-xnu:   dma address size %u bits\n", bits);
+}
 
-struct nv_xnu_alloc { IOBufferMemoryDescriptor *md; void *va; NvU64 page_size; NvU64 bytes; NvU32 page_count; NvBool contig; NvU32 cache;
+struct nv_xnu_alloc { IOBufferMemoryDescriptor *md; IOMemoryDescriptor *pinMD; void *va; NvU64 page_size; NvU64 bytes; NvU32 page_count; NvBool contig; NvU32 cache;
                       NvU64 *ptes; NvU32 nptes; SInt32 kmaps; NvBool freed, pinned; int owner_pid; struct nv_xnu_alloc *prev, *next; };
 static nv_xnu_alloc *nv_xnu_live[512]; static int nv_xnu_live_n = 0;
 extern "C" int nv_xnu_kmap_overlap(NvU64 phys, NvU64 len);
@@ -1283,7 +1302,8 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
         }
     }
     IOOptionBits opts = kIODirectionInOut | kIOMemoryKernelUserShared;
-    if (contiguous || page_size > PAGE_SIZE) opts |= kIOMemoryPhysicallyContiguous;
+    if (contiguous || page_size > PAGE_SIZE)
+        opts |= kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous;
     if (cache_type == NV_MEMORY_UNCACHED) opts |= kIOMapInhibitCache;
     else if (cache_type == NV_MEMORY_WRITECOMBINED) opts |= kIOMapWriteCombineCache;
     uint64_t mask = (nv_xnu_dma_bits >= 64) ? 0xFFFFFFFFFFFFF000ULL : ((1ULL << nv_xnu_dma_bits) - 1) & ~0xFFFULL;
@@ -1370,12 +1390,77 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, voi
     if (pPrivate) nv_pm_alias_drop(pPrivate);
 }
 
-NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, NvBool contig, NvBool cache_type, void **priv)
+static bool nv_dma_segments(IODMACommand *cmd, NvU64 bytes, NvU64 *ptes, bool contiguous, NvU32 bits)
 {
-    kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
-    *priv = NULL; return NV_OK;
+    const UInt64 limit = bits == 64 ? ~0ULL : (1ULL << bits) - 1;
+    UInt64 offset = 0;
+    while (offset < bytes) {
+        IODMACommand::Segment64 seg = {};
+        UInt32 count = 1;
+        const UInt64 start = offset;
+        if (cmd->gen64IOVMSegments(&offset, &seg, &count) != kIOReturnSuccess || count != 1 ||
+            !seg.fLength || !seg.fIOVMAddr || ((seg.fIOVMAddr | seg.fLength) & PAGE_MASK) ||
+            seg.fLength > bytes - start || offset != start + seg.fLength ||
+            seg.fIOVMAddr > limit || seg.fLength - 1 > limit - seg.fIOVMAddr) return false;
+        if (contiguous) {
+            if (!start) ptes[0] = seg.fIOVMAddr;
+            else if (start > limit - ptes[0] || seg.fIOVMAddr != ptes[0] + start) return false;
+        } else {
+            for (UInt64 i = 0; i < seg.fLength; i += PAGE_SIZE)
+                ptes[(start + i) / PAGE_SIZE] = seg.fIOVMAddr + i;
+        }
+    }
+    return true;
 }
-NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, void **priv) { TRC; return NV_OK; }
+
+NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, NvBool contig, NvBool readOnly, void **priv)
+{
+    if (!dev || !dev->pci || !va_array || !priv || !*priv || !page_count || page_count > ~0ULL / PAGE_SIZE ||
+        dev->bits < PAGE_SHIFT || dev->bits > 64) return NV_ERR_INVALID_ARGUMENT;
+    nv_xnu_alloc *a = (nv_xnu_alloc *)*priv;
+    IOMemoryDescriptor *md = a->md ? a->md : a->pinMD;
+    const NvU64 bytes = page_count * PAGE_SIZE;
+    if (!md || bytes > a->bytes || bytes > md->getLength()) return NV_ERR_INVALID_ARGUMENT;
+    const bool perDevice = dev->pci->getProperty("iommu-parent") != nullptr;
+    IOMapper *mapper = perDevice ? IOMapper::copyMapperForDevice(dev->pci) : IOMapper::gSystem;
+    if (!mapper) return NV_ERR_INVALID_STATE;
+    IODMACommand *cmd = IODMACommand::withSpecification(IODMACommand::OutputHost64, (UInt8)dev->bits, bytes,
+                            IODMACommand::kMapped, bytes, PAGE_SIZE, mapper, nullptr);
+    if (perDevice) mapper->release();
+    if (!cmd) return NV_ERR_NO_MEMORY;
+    IOSubMemoryDescriptor *view = nullptr;
+    if (readOnly || md->getLength() != bytes) {
+        view = IOSubMemoryDescriptor::withSubRange(md, 0, bytes, readOnly ? kIODirectionOut : md->getDirection());
+        if (!view) { cmd->release(); return NV_ERR_NO_MEMORY; }
+        md = view;
+    }
+    IOReturn rc = cmd->setMemoryDescriptor(md, true);
+    if (view) view->release();
+    const NvU64 first = va_array[0];
+    if (rc != kIOReturnSuccess || !nv_dma_segments(cmd, bytes, va_array, contig, dev->bits)) {
+        kprintf("NVRM-xnu: DMA map failed pages=%llu contiguous=%u bits=%u status=0x%x\n",
+                page_count, (unsigned)contig, dev->bits, (unsigned)rc);
+        cmd->clearMemoryDescriptor(true);
+        cmd->release();
+        return NV_ERR_INVALID_ADDRESS;
+    }
+    *priv = cmd;
+    static SInt32 logged;
+    if (__atomic_load_n(&logged, __ATOMIC_RELAXED) < 8 && __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 8)
+        kprintf("NVRM-xnu: DMA mapped pages=%llu contiguous=%u translated=%u\n",
+                page_count, (unsigned)contig, (unsigned)(first != va_array[0]));
+    return NV_OK;
+}
+
+NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *, NvU64, NvU64 *, void **priv)
+{
+    if (!priv || !*priv) return NV_ERR_INVALID_ARGUMENT;
+    IODMACommand *cmd = (IODMACommand *)*priv;
+    *priv = nullptr;
+    IOReturn rc = cmd->clearMemoryDescriptor(true);
+    cmd->release();
+    return rc == kIOReturnSuccess ? NV_OK : NV_ERR_INVALID_STATE;
+}
 
 // What we shipped, by name. The card verifies the signature on a GSP image itself, so this is not an
 // authorisation check; it is how the driver notices that the image on disk is not the one the package
@@ -2026,7 +2111,7 @@ NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, N
     if (!r) return NV_ERR_NO_MEMORY;
     nvx2_memset(r, 0, sizeof *r);
     r->a.bytes = page_count * PAGE_SIZE; r->a.page_count = (NvU32)page_count; r->a.page_size = PAGE_SIZE; r->a.cache = NV_MEMORY_CACHED;
-    r->pin = p; r->import_priv = import_priv;
+    r->a.pinMD = p->md; r->pin = p; r->import_priv = import_priv;
     *priv_data = r;
     return NV_OK;
 }

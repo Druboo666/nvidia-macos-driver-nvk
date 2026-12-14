@@ -1087,7 +1087,7 @@ void NVRM::measureBootRaster()
 {
     nv_state_t *nv = &fNv;
     if (nv->bars[0].size < 0x700000) { LOG("boot raster: BAR0 too small (%llu) — unknown", (unsigned long long)nv->bars[0].size); return; }
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)nv->bars[0].cpu_address, 0x700000, kIODirectionIn);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(nv->bars[0].cpu_address, 0x700000, kIODirectionIn | kIOMemoryMapperNone, nullptr);
     IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : NULL;
     if (!map) { LOG("boot raster: BAR0 map failed — unknown"); if (md) md->release(); return; }
     volatile uint8_t *b = (volatile uint8_t *)map->getVirtualAddress();
@@ -1127,7 +1127,7 @@ void NVRM::headWatch(void *p0, wait_result_t)
     NVRM *s = (NVRM *)p0;
     nv_state_t *nv = &s->fNv;
     IOMemoryDescriptor *md = nv->bars[0].size >= 0x700000
-        ? IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)nv->bars[0].cpu_address, 0x700000, kIODirectionIn) : NULL;
+        ? IOMemoryDescriptor::withAddressRange(nv->bars[0].cpu_address, 0x700000, kIODirectionIn | kIOMemoryMapperNone, nullptr) : NULL;
     IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : NULL;
     if (map) {
         volatile uint8_t *b = (volatile uint8_t *)map->getVirtualAddress();
@@ -1446,7 +1446,7 @@ static void nv_xnu_dump_gsp_regs(nv_state_t *nv)
         {0x1FA824, "PFB_PRI_MMU_WPR2_ADDR_LO"}, {0x1FA828, "PFB_PRI_MMU_WPR2_ADDR_HI"}, {0x118234, "GFW_BOOT_PROGRESS(scratch05_0)"},
     };
     if (nv->bars[0].size < 0x200000) { kprintf("NVRM-xnu: regdump: no BAR0\n"); return; }
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)nv->bars[0].cpu_address, 0x200000, kIODirectionInOut);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(nv->bars[0].cpu_address, 0x200000, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
     if (!md) { kprintf("NVRM-xnu: regdump: withPhysicalAddress failed\n"); return; }
     IOMemoryMap *map = md->map(kIOMapInhibitCache);
     if (!map) { kprintf("NVRM-xnu: regdump: map failed\n"); md->release(); return; }
@@ -2946,7 +2946,7 @@ bool NVRM::pciRestoreAfterWake()
 bool NVRM::gpuAnswers()
 {
     if (fNv.bars[0].size < 0x1000) return true;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)fNv.bars[0].cpu_address, 0x1000, kIODirectionInOut);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(fNv.bars[0].cpu_address, 0x1000, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
     IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : NULL;
     UInt32 boot0 = map ? *(volatile UInt32 *)map->getVirtualAddress() : 0xffffffffU;
     OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
@@ -3363,7 +3363,7 @@ IOReturn NVRMUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
             if (!md) return kIOReturnNotPermitted;
         } else if (n == 1) {
             if (!nv_pm_bar_map_admit(c->memArea.pRanges[0].start, c->memArea.pRanges[0].size, fPid)) return kIOReturnNotPermitted;
-            md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)c->memArea.pRanges[0].start, (IOByteCount)c->memArea.pRanges[0].size, kIODirectionInOut);
+            md = IOMemoryDescriptor::withAddressRange(c->memArea.pRanges[0].start, (IOByteCount)c->memArea.pRanges[0].size, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
         } else {
             for (NvU64 i = 0; i < n; i++) if (!nv_pm_is_gpu(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size)) {
                 nv_pm_dev_refused(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size); return kIOReturnNotPermitted; }
@@ -3371,7 +3371,7 @@ IOReturn NVRMUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
             IOAddressRange *r = (IOAddressRange *)kern_os_malloc((size_t)(sizeof(IOAddressRange) * n));
             if (!r) return kIOReturnNoMemory;
             for (NvU64 i = 0; i < n; i++) { r[i].address = c->memArea.pRanges[i].start; r[i].length = c->memArea.pRanges[i].size; }
-            md = IOMemoryDescriptor::withOptions(r, (UInt32)n, 0, NULL, kIOMemoryTypePhysical64 | kIODirectionInOut);
+            md = IOMemoryDescriptor::withOptions(r, (UInt32)n, 0, NULL, kIOMemoryTypePhysical64 | kIODirectionInOut | kIOMemoryMapperNone);
             kern_os_free(r);
         }
         kprintf("NVRM-xnu: map fd %d: device %llu range(s) first 0x%llx+0x%llx caching %u\n", fFd, n, c->memArea.pRanges[0].start, c->memArea.pRanges[0].size, caching);

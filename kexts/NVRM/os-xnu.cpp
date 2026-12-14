@@ -245,7 +245,7 @@ void nv_xnu_register_pci(IOPCIDevice *pci, NvU32 domain, NvU8 bus, NvU8 slot, Nv
     }
     // Retained: RM keeps these handles for config-space access for as long as the driver runs, and a device behind
     // Thunderbolt or a dock can be terminated meanwhile. The table lives as long as the kext.
-    if (nv_xnu_nslots < NV_XNU_MAX_PCI) { pci->retain(); nv_xnu_slots[nv_xnu_nslots++] = { pci, domain, bus, slot, function }; }
+    if (nv_xnu_nslots < NV_XNU_MAX_PCI) { pci->retain(); nv_xnu_slots[nv_xnu_nslots++] = { pci, domain, bus, slot, function, { pci, 64 } }; }
 }
 
 // The RM enumerates the whole PCI tree through os_pci_init_handle to find the
@@ -364,7 +364,8 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size, NvU32 mode)
     IOOptionBits cache = (mode == NV_MEMORY_CACHED) ? kIOMapDefaultCache : (mode == NV_MEMORY_WRITECOMBINED ? kIOMapWriteCombineCache : kIOMapInhibitCache);
     if (nv_xnu_map_verbose())
         kprintf("NVRM-xnu: >os_map_kernel_space start=0x%llx size=0x%llx mode=%u\n", start, size, mode);
-    if (!nv_pm_is_gpu(start, size)) {
+    const bool gpuRange = nv_pm_is_gpu(start, size);
+    if (!gpuRange) {
         void *cookie = NULL; void *ava = nv_pm_alias(start, size, &cookie);
         if (ava) {
             IOLockLock(nv_xnu_maps_lock);
@@ -378,7 +379,9 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size, NvU32 mode)
         }
         nv_pm_foreign(start, size, mode, __builtin_return_address(0));
     }
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)start, (IOByteCount)size, kIODirectionInOut);
+    IOMemoryDescriptor *md = gpuRange
+        ? IOMemoryDescriptor::withAddressRange(start, size, kIODirectionInOut | kIOMemoryMapperNone, nullptr)
+        : IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)start, (IOByteCount)size, kIODirectionInOut);
     if (!md) { kprintf("NVRM-xnu:   withPhysicalAddress FAILED\n"); }
     IOMemoryMap *map = md ? md->map(cache) : NULL;
     if (md && !map) { kprintf("NVRM-xnu:   md->map(cache=0x%x) FAILED\n", (unsigned)cache); md->release(); md = NULL; }
