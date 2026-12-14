@@ -42,7 +42,26 @@ def extract_read_function(path: Path) -> str:
     raise RuntimeError(f"unterminated hevcdec_read_nv12() in {path}")
 
 
-def make_harness(function: str, overlay: bool) -> str:
+def make_harness(function: str, overlay: bool, source: str) -> str:
+    local = 'hevc_read_picture(' in function
+    helpers = ''
+    if local:
+        start = source.index('#if defined(__x86_64__)\n#include <immintrin.h>')
+        end = source.index('#endif', start) + len('#endif')
+        helpers = source[start:end] + """
+static bool hevc_read_picture(HevcDec *d, int surf, const uint8_t **y, const uint8_t **uv)
+{
+    *y = d->luma[surf].cpu;
+    *uv = d->chroma[surf].cpu;
+    return *y && *uv;
+}
+"""
+    local_cases = """
+        if (width == 3840 && height == 2160 && avx2) {
+            if (!run_case(width, height, 0, 1)) failures++;
+            if (!run_case(width, height, 0, 2)) failures++;
+        }
+    """ if local else ""
     case_initializer = ", ".join(f"{{{width}, {height}}}" for width, height in CASES)
     special_path_print = 'printf(" special_path_us=%u", elapsed_us);' if overlay else ""
     special_path_assert = (
@@ -51,7 +70,7 @@ def make_harness(function: str, overlay: bool) -> str:
         if overlay else ""
     )
     overlay_parallel_case = (
-        "if (width == 3840 && height == 2160 && avx2 && failures == 0 && !run_case(width, height, 1)) failures++;"
+        "if (width == 3840 && height == 2160 && avx2 && failures == 0 && !run_case(width, height, 1, 0)) failures++;"
         if overlay else "(void)avx2;"
     )
     call = (
@@ -63,6 +82,7 @@ def make_harness(function: str, overlay: bool) -> str:
     elapsed_decl = "unsigned elapsed_us = 0;" if not overlay else ""
     function_comment = "GeekAudio overlay" if overlay else "vendor"
     return f'''#include <stdbool.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,7 +92,7 @@ def make_harness(function: str, overlay: bool) -> str:
 
 typedef struct {{ uint8_t *cpu; }} TestMem;
 typedef struct {{
-    int bps, bit_depth, chroma_format;
+    int bps, bit_depth, chroma_format, local;
     size_t pitch;
     TestMem luma[1], chroma[1];
 }} HevcDec;
@@ -83,6 +103,7 @@ static double now_ms(void) {{
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }}
 
+{helpers}
 {function}
 
 enum {{ GUARD = 64 }};
@@ -96,7 +117,7 @@ static int guarded_init(Guarded *g, size_t width, size_t rows, size_t pad)
     g->rows = rows;
     g->width = width;
     g->bytes = GUARD + g->stride * rows + GUARD;
-    g->allocation = malloc(g->bytes);
+    if (posix_memalign((void **)&g->allocation, 64, g->bytes)) return 0;
     if (!g->allocation) return 0;
     memset(g->allocation, OUTER, g->bytes);
     g->base = g->allocation + GUARD;
@@ -143,7 +164,7 @@ static int active_rows_match(const uint8_t *expected, size_t expected_stride,
     return 1;
 }}
 
-static int run_case(unsigned width, unsigned height, int parallel)
+static int run_case(unsigned width, unsigned height, int parallel, int local)
 {{
     const size_t pitch = ((size_t)(width + 63) / 64) * 128;
     const size_t y_width = (size_t)width * 2;
@@ -155,7 +176,7 @@ static int run_case(unsigned width, unsigned height, int parallel)
     uint8_t *uv_linear = calloc(1, pitch * uv_rows);
     uint8_t *y_tiled = NULL, *uv_tiled = NULL;
     Guarded y_out = {{0}}, uv_out = {{0}};
-    const size_t y_pad = 64, uv_pad = 128;
+    const size_t y_pad = local == 2 ? 80 : 64, uv_pad = 128;
     int ok = 0;
 
     if (!y_linear || !uv_linear ||
@@ -175,7 +196,7 @@ static int run_case(unsigned width, unsigned height, int parallel)
     nvenc_in_tile_plane(uv_tiled, uv_linear, pitch, uv_width, uv_rows, pitch);
 
     HevcDec dec = {{
-        .bps = 2, .bit_depth = 10, .chroma_format = 1, .pitch = pitch,
+        .local = local, .bps = 2, .bit_depth = 10, .chroma_format = 1, .pitch = pitch,
         .luma = {{{{ y_tiled }}}}, .chroma = {{{{ uv_tiled }}}}
     }};
     {elapsed_decl}
@@ -206,9 +227,9 @@ static int run_case(unsigned width, unsigned height, int parallel)
         goto done;
     }}
 
-    printf("PASS %s %ux%u Y(pitch=%zu,pad=%zu) UV(pitch=%zu,pad=%zu) parallel=%d",
+    printf("PASS %s %ux%u Y(pitch=%zu,pad=%zu) UV(pitch=%zu,pad=%zu) parallel=%d local=%d",
            "{function_comment}", width, height, y_out.stride, y_pad,
-           uv_out.stride, uv_pad, parallel);
+           uv_out.stride, uv_pad, parallel, local);
     {special_path_print}
     printf(" negative_control=Y+UV-detected\\n");
     ok = 1;
@@ -227,8 +248,9 @@ int main(void)
     for (size_t i = 0; i < sizeof(dimensions) / sizeof(dimensions[0]); i++) {{
         const unsigned width = dimensions[i][0];
         const unsigned height = dimensions[i][1];
-        if (!run_case(width, height, 0)) failures++;
+        if (!run_case(width, height, 0, 0)) failures++;
         {overlay_parallel_case}
+        {local_cases}
     }}
     if (failures) return 1;
     printf("RESULT {function_comment}: all %zu dimensions passed; AVX2=%d\\n",
@@ -249,7 +271,7 @@ def run_source(label: str, source_dir: Path) -> None:
         temp_dir = Path(temp)
         harness = temp_dir / "sentinel_harness.c"
         binary = temp_dir / "sentinel_harness"
-        harness.write_text(make_harness(function, overlay), encoding="utf-8")
+        harness.write_text(make_harness(function, overlay, read_file.read_text(encoding='utf-8')), encoding="utf-8")
         command = [
             "clang", "-std=c11", "-O2", "-fblocks", "-D_DARWIN_C_SOURCE",
             "-I", str(source_dir), str(harness), str(blocklinear),

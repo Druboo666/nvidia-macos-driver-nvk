@@ -138,3 +138,35 @@ the option set to 0. Use a 4K Main10 file with at least two IDR groups of 32
 or more samples. Compare the 128 PTS and active-plane SHA-256 rows. Check the
 enabled log for two fresh allocations and two reuses, in the order fresh,
 reuse, reuse, fresh. The final session starts after the reuse window expires.
+
+## Optional HEVC Main10 local references
+
+Set `NVMTL_MAIN10_LOCAL=1` in `nvrm610.conf` and reopen the decoding
+application. The default is off. The package overlay accepts exactly
+3840×2160 10-bit 4:2:0 HEVC on PCI device 2206 with NVDEC class C7B0.
+An explicit `NVDEC_MAIN10_LOCAL=0` in the decoder process overrides
+the configuration for comparisons.
+
+One decoder per process can hold the reference pictures and filter,
+motion-vector and intra buffers in GPU memory. They use approximately
+453 MiB on the tested card. The copy engine reads back one picture into
+a reusable 24 MiB host buffer before converting the visible rows to P010.
+With AVX2 and aligned full-size planes the converter streams four rows
+per group. Cropped or differently aligned output uses the existing
+converter. An unavailable copy engine, an occupied slot or an allocation
+failure during setup selects the existing host-memory path. A readback
+failure during playback fails the frame and prevents further reuse.
+
+Run `python3 tools/video/test_main10_local.py` for the host failure tests.
+Run `python3 tools/video/test_nvencvt_p010_padding.py --overlay-root CODEC`
+against the materialized pinned source. To compare visible pixels and
+timestamps on an RTX 3080, supply distinct builds from before and after
+this change and a 4K Main10 movie. Confirm the single local allocation
+in the diagnostic log.
+
+```sh
+clang -fobjc-arc -O2 -Wno-deprecated-declarations tools/video/vt_main10_compare.m \
+  -framework Foundation -framework AVFoundation -framework VideoToolbox \
+  -framework CoreMedia -framework CoreVideo -o /tmp/vt_main10_compare
+/tmp/vt_main10_compare BASE/libnvencvt.dylib NEW/libnvencvt.dylib clip.mov 0
+```
