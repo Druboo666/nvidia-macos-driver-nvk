@@ -11,6 +11,8 @@ typedef struct { size_t size; uint64_t gpu; void *cpu; bool sysmem; int id; } Rm
 typedef struct { bool open; } Chan;
 typedef struct {
     struct HevcLocal *local;
+    unsigned maxH;
+    size_t pitch;
     Rm *rm;
     RmMem filter, coloc, intra, luma[pictures], chroma[pictures];
 } HevcDec;
@@ -25,7 +27,7 @@ static int rm_class(Rm *r, int cls)
 }
 static int rm_mem_alloc(Rm *r, RmMem *m, size_t n, size_t align, bool sys, bool cpu, bool gpu)
 {
-    assert(r && n > 0 && n < 65536 && align == 4096 && sys == cpu && gpu);
+    assert(r && n > 0 && n < (1u << 20) && align == 4096 && sys == cpu && gpu);
     int id = ++allocations;
     assert(id < 96 && !buffers[id]);
     ++live;
@@ -66,10 +68,23 @@ static unsigned char *at(uint64_t address, size_t n)
 }
 static bool hevc_ce_copy(Chan *c, RmMem *f, uint32_t *serial, const RmMem *s, const RmMem *d, size_t n)
 {
-    assert(c->open && f->cpu && n && n <= s->size && n <= d->size && n <= 12288);
+    assert(c->open && f->cpu && n && n <= s->size && n <= d->size && n < (1u << 20));
     if (++copies == fail_copy) return false;
     ++*serial;
     memcpy(at(d->gpu, n), at(s->gpu, n), n);
+    return true;
+}
+static bool hevc_ce_clear_many(Chan *c, RmMem *f, uint32_t *serial, const RmMem *src,
+                               const RmMem **dest, unsigned count)
+{
+    assert(c->open && f->cpu && count && count<=24);
+    for (unsigned i=0; i<count; ++i) {
+        const RmMem *part = dest[i];
+        assert(part->gpu && part->size && !part->sysmem && part->size<=src->size);
+        if (++copies==fail_copy) return false;
+        memset(at(part->gpu, part->size), 0, part->size);
+    }
+    ++*serial;
     return true;
 }
 #include "hevc_local.inc"
@@ -108,6 +123,46 @@ static void check_zero(const RmMem *m)
 {
     for (size_t i=0; i<m->size; ++i) assert(!at(m->gpu, m->size)[i]);
 }
+static size_t nvenc_in_plane_size(size_t pitch, size_t rows)
+{
+    return pitch * rows;
+}
+static int open_work(HevcDec *d, unsigned maxW, unsigned maxH, int bit_depth, int chroma_format)
+{
+    Rm *rm = d->rm;
+    d->pitch = 64;
+    d->maxH = 128;
+    struct { RmMem *m; size_t size; } b[] = {
+        { &d->filter, 4010 }, { &d->coloc, 28500 }, { &d->intra, 64 }, { &d->luma[0], 64 }
+    };
+#include "hevc_alloc.inc"
+    return use_local;
+}
+static void allocation_order(int failure, unsigned width)
+{
+    assert(!live && !channels && !hevc_local_in_use);
+    HevcDec d = { .rm = &gpu };
+    allocations = copies = fail_copy = bad_address = 0;
+    fail_alloc = failure;
+    no_channel = false;
+    int selected = open_work(&d, width, 2160, 10, 1);
+    assert(selected == (failure==0 && width==3840));
+    assert(d.filter.size==4096 && d.coloc.size==28672 && d.intra.size==4096);
+    assert(d.luma[0].cpu);
+    check_zero(&d.luma[0]);
+    check_zero(&d.filter);
+    check_zero(&d.coloc);
+    check_zero(&d.intra);
+    if (selected) {
+        assert(!d.filter.cpu && !d.coloc.cpu && !d.intra.cpu);
+        assert(allocations==local_allocations+1 && live==local_allocations+1);
+    } else {
+        assert(d.filter.cpu && d.coloc.cpu && d.intra.cpu);
+        assert(!d.local && live==4 && channels==0 && !hevc_local_in_use);
+    }
+    rm_mem_free(&gpu, &d.luma[0]);
+    cleanup(&d);
+}
 int main(void)
 {
     HevcDec d = setup();
@@ -117,6 +172,8 @@ int main(void)
     d = setup();
     legacy(&d);
     unsetenv("NVDEC_MAIN10_LOCAL");
+    for (int i=0; i<=local_allocations; i++) allocation_order(i, 3840);
+    allocation_order(0, 1920);
     d = setup();
     gpu.cls = 0xc4b0;
     legacy(&d);

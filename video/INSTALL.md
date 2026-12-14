@@ -170,3 +170,12 @@ clang -fobjc-arc -O2 -Wno-deprecated-declarations tools/video/vt_main10_compare.
   -framework CoreMedia -framework CoreVideo -o /tmp/vt_main10_compare
 /tmp/vt_main10_compare BASE/libnvencvt.dylib NEW/libnvencvt.dylib clip.mov 0
 ```
+
+For local Main10 surfaces the decoder assigns GPU workspace before allocating
+the remaining host buffers. A single ordered copy-engine submission clears
+the reference and scratch regions. The release semaphore is on the final
+transfer. Allocation or initialization failure retains the host-memory path.
+On PCI 2206 with NVDEC C7B0, `python3 tools/video/test_main10_gpu_clear.py
+--overlay-root CODEC` exercises the materialized code on the GPU. It checks
+all 21 regions and both boundaries of every allocation. The test needs
+approximately 453 MiB of free video memory and two host staging buffers.
