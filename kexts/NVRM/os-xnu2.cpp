@@ -89,7 +89,9 @@ void NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits)
     kprintf("NVRM-xnu:   dma address size %u bits\n", bits);
 }
 
-struct nv_xnu_alloc { IOBufferMemoryDescriptor *md; IOMemoryDescriptor *pinMD; void *va; NvU64 page_size; NvU64 bytes; NvU32 page_count; NvBool contig; NvU32 cache;
+struct nv_xnu_upin;
+struct nv_xnu_dma_mapping { IODMACommand *command; nv_xnu_upin *pin; };
+struct nv_xnu_alloc { IOBufferMemoryDescriptor *md; IOMemoryDescriptor *pinMD; nv_xnu_upin *pin; void *va; NvU64 page_size; NvU64 bytes; NvU32 page_count; NvBool contig; NvU32 cache;
                       NvU64 *ptes; NvU32 nptes; SInt32 kmaps; NvBool freed, pinned; int owner_pid; struct nv_xnu_alloc *prev, *next; };
 static nv_xnu_alloc *nv_xnu_live[512]; static int nv_xnu_live_n = 0;
 extern "C" int nv_xnu_kmap_overlap(NvU64 phys, NvU64 len);
@@ -1413,25 +1415,45 @@ static bool nv_dma_segments(IODMACommand *cmd, NvU64 bytes, NvU64 *ptes, bool co
     return true;
 }
 
+static bool nv_upin_hold_dma(nv_xnu_upin *pin);
+static void nv_upin_drop_dma(nv_xnu_upin *pin);
+static void nv_dma_discard_mapping(IODMACommand *cmd, nv_xnu_upin *pin)
+{
+    const IOReturn rc = cmd->clearMemoryDescriptor(true);
+    if (rc != kIOReturnSuccess) {
+        kprintf("NVRM-xnu: DMA cleanup deferred status=0x%x; retaining pinned pages\n", (unsigned)rc);
+        return;
+    }
+    cmd->release();
+    if (pin) nv_upin_drop_dma(pin);
+}
+
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, NvBool contig, NvBool readOnly, void **priv)
 {
     if (!dev || !dev->pci || !va_array || !priv || !*priv || !page_count || page_count > ~0ULL / PAGE_SIZE ||
         dev->bits < PAGE_SHIFT || dev->bits > 64) return NV_ERR_INVALID_ARGUMENT;
     nv_xnu_alloc *a = (nv_xnu_alloc *)*priv;
     IOMemoryDescriptor *md = a->md ? a->md : a->pinMD;
+    nv_xnu_upin *pin = a->pin;
     const NvU64 bytes = page_count * PAGE_SIZE;
     if (!md || bytes > a->bytes || bytes > md->getLength()) return NV_ERR_INVALID_ARGUMENT;
+    if (a->pinMD && !pin) return NV_ERR_INVALID_STATE;
+    if (pin && !nv_upin_hold_dma(pin)) return NV_ERR_INVALID_STATE;
     const bool perDevice = dev->pci->getProperty("iommu-parent") != nullptr;
     IOMapper *mapper = perDevice ? IOMapper::copyMapperForDevice(dev->pci) : IOMapper::gSystem;
-    if (!mapper) return NV_ERR_INVALID_STATE;
+    if (!mapper) { if (pin) nv_upin_drop_dma(pin); return NV_ERR_INVALID_STATE; }
     IODMACommand *cmd = IODMACommand::withSpecification(IODMACommand::OutputHost64, (UInt8)dev->bits, bytes,
                             IODMACommand::kMapped, bytes, PAGE_SIZE, mapper, nullptr);
     if (perDevice) mapper->release();
-    if (!cmd) return NV_ERR_NO_MEMORY;
+    if (!cmd) { if (pin) nv_upin_drop_dma(pin); return NV_ERR_NO_MEMORY; }
+    nv_xnu_dma_mapping *mapping = (nv_xnu_dma_mapping *)kern_os_malloc(sizeof *mapping);
+    if (!mapping) { cmd->release(); if (pin) nv_upin_drop_dma(pin); return NV_ERR_NO_MEMORY; }
+    mapping->command = cmd;
+    mapping->pin = pin;
     IOSubMemoryDescriptor *view = nullptr;
     if (readOnly || md->getLength() != bytes) {
         view = IOSubMemoryDescriptor::withSubRange(md, 0, bytes, readOnly ? kIODirectionOut : md->getDirection());
-        if (!view) { cmd->release(); return NV_ERR_NO_MEMORY; }
+        if (!view) { cmd->release(); kern_os_free(mapping); if (pin) nv_upin_drop_dma(pin); return NV_ERR_NO_MEMORY; }
         md = view;
     }
     IOReturn rc = cmd->setMemoryDescriptor(md, true);
@@ -1440,11 +1462,11 @@ NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, N
     if (rc != kIOReturnSuccess || !nv_dma_segments(cmd, bytes, va_array, contig, dev->bits)) {
         kprintf("NVRM-xnu: DMA map failed pages=%llu contiguous=%u bits=%u status=0x%x\n",
                 page_count, (unsigned)contig, dev->bits, (unsigned)rc);
-        cmd->clearMemoryDescriptor(true);
-        cmd->release();
+        nv_dma_discard_mapping(cmd, pin);
+        kern_os_free(mapping);
         return NV_ERR_INVALID_ADDRESS;
     }
-    *priv = cmd;
+    *priv = mapping;
     static SInt32 logged;
     if (__atomic_load_n(&logged, __ATOMIC_RELAXED) < 8 && __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 8)
         kprintf("NVRM-xnu: DMA mapped pages=%llu contiguous=%u translated=%u\n",
@@ -1455,11 +1477,17 @@ NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, N
 NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *, NvU64, NvU64 *, void **priv)
 {
     if (!priv || !*priv) return NV_ERR_INVALID_ARGUMENT;
-    IODMACommand *cmd = (IODMACommand *)*priv;
+    nv_xnu_dma_mapping *mapping = (nv_xnu_dma_mapping *)*priv;
+    const IOReturn rc = mapping->command->clearMemoryDescriptor(true);
+    if (rc != kIOReturnSuccess) {
+        kprintf("NVRM-xnu: DMA unmap deferred status=0x%x; retaining pinned pages\n", (unsigned)rc);
+        return NV_ERR_INVALID_STATE;
+    }
+    mapping->command->release();
+    if (mapping->pin) nv_upin_drop_dma(mapping->pin);
+    kern_os_free(mapping);
     *priv = nullptr;
-    IOReturn rc = cmd->clearMemoryDescriptor(true);
-    cmd->release();
-    return rc == kIOReturnSuccess ? NV_OK : NV_ERR_INVALID_STATE;
+    return NV_OK;
 }
 
 // What we shipped, by name. The card verifies the signature on a GSP image itself, so this is not an
@@ -2009,10 +2037,13 @@ nv_state_t *NV_API_CALL nv_get_ctl_state(void)
     return &nv_xnu_ctl_state;
 }
 
-struct nv_xnu_upin { NvU32 magic; IOMemoryDescriptor *md; NvU64 page_count; };
+struct nv_xnu_upin { NvU32 magic; IOMemoryDescriptor *md; NvU64 page_count; volatile NvU64 dma_state; };
 struct nv_xnu_ureg { nv_xnu_alloc a; nv_xnu_upin *pin; void *import_priv; };
 static const NvU32 kNvUpinMagic = 0x55504e31u;
 static volatile SInt64 nv_upin_live = 0, nv_upin_pages = 0, nv_upin_total = 0;
+static const NvU64 kNvUpinUnlockPending = 1ULL << 63;
+static const NvU64 kNvUpinFinalizing = 1ULL << 62;
+static const NvU64 kNvUpinDmaCountMask = kNvUpinFinalizing - 1;
 static const NvU64 kNvUpinMaxPages = 1ULL << 20;
 // The most pages all clients may hold pinned together (a quarter of RAM, at least 1 GiB; see nvrm_caller_policy.h).
 // Unprivileged callers may use three quarters of it. A pin over the cap is logged and allowed; boot-arg nvrmpincap=1 refuses it.
@@ -2032,6 +2063,66 @@ static bool nv_upin_enforce(void)
     static int on = -1;
     if (on < 0) { uint32_t v = 0; on = (PE_parse_boot_argn("nvrmpincap", &v, sizeof v) && v == 1) ? 1 : 0; }
     return on != 0;
+}
+
+static void nv_upin_finalize(nv_xnu_upin *pin)
+{
+    NvU64 state = __atomic_load_n(&pin->dma_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!(state & kNvUpinUnlockPending) || (state & kNvUpinDmaCountMask) || (state & kNvUpinFinalizing)) return;
+        const NvU64 next = state | kNvUpinFinalizing;
+        if (__atomic_compare_exchange_n(&pin->dma_state, &state, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    pin->magic = 0;
+    pin->md->complete();
+    pin->md->release();
+    OSDecrementAtomic64(&nv_upin_live);
+    OSAddAtomic64(-(SInt64)pin->page_count, &nv_upin_pages);
+    kern_os_free(pin);
+}
+
+static bool nv_upin_hold_dma(nv_xnu_upin *pin)
+{
+    if (!pin || pin->magic != kNvUpinMagic) return false;
+    NvU64 state = __atomic_load_n(&pin->dma_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (state & (kNvUpinUnlockPending | kNvUpinFinalizing)) return false;
+        if ((state & kNvUpinDmaCountMask) == kNvUpinDmaCountMask) return false;
+        if (__atomic_compare_exchange_n(&pin->dma_state, &state, state + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+    }
+}
+
+static void nv_upin_drop_dma(nv_xnu_upin *pin)
+{
+    if (!pin) return;
+    NvU64 state = __atomic_load_n(&pin->dma_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!(state & kNvUpinDmaCountMask)) {
+            kprintf("NVRM-xnu: pinned DMA reference underflow refused\n");
+            return;
+        }
+        const NvU64 next = state - 1;
+        if (__atomic_compare_exchange_n(&pin->dma_state, &state, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if ((next & kNvUpinUnlockPending) && !(next & kNvUpinDmaCountMask)) nv_upin_finalize(pin);
+            return;
+        }
+    }
+}
+
+static bool nv_upin_defer_unlock(nv_xnu_upin *pin, NvU64 page_count)
+{
+    if (!pin || pin->magic != kNvUpinMagic || pin->page_count != page_count) return false;
+    NvU64 state = __atomic_load_n(&pin->dma_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (state & (kNvUpinUnlockPending | kNvUpinFinalizing)) return false;
+        const NvU64 next = state | kNvUpinUnlockPending;
+        if (__atomic_compare_exchange_n(&pin->dma_state, &state, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (next & kNvUpinDmaCountMask)
+                kprintf("NVRM-xnu: user page release deferred pages=%llu active_dma=%llu\n", page_count, next & kNvUpinDmaCountMask);
+            nv_upin_finalize(pin);
+            return true;
+        }
+    }
 }
 
 NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void **page_array, NvU32 flags)
@@ -2077,7 +2168,7 @@ NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void *
     }
     nv_xnu_upin *p = (nv_xnu_upin *)kern_os_malloc(sizeof *p);
     if (!p) { md->complete(); md->release(); OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages); return NV_ERR_NO_MEMORY; }
-    p->magic = kNvUpinMagic; p->md = md; p->page_count = page_count;
+    p->magic = kNvUpinMagic; p->md = md; p->page_count = page_count; p->dma_state = 0;
     *page_array = p;
     OSIncrementAtomic64(&nv_upin_live);   // nv_upin_pages was counted by the reservation above
     const SInt64 k = OSIncrementAtomic64(&nv_upin_total);
@@ -2111,7 +2202,7 @@ NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, N
     if (!r) return NV_ERR_NO_MEMORY;
     nvx2_memset(r, 0, sizeof *r);
     r->a.bytes = page_count * PAGE_SIZE; r->a.page_count = (NvU32)page_count; r->a.page_size = PAGE_SIZE; r->a.cache = NV_MEMORY_CACHED;
-    r->a.pinMD = p->md; r->pin = p; r->import_priv = import_priv;
+    r->a.pinMD = p->md; r->a.pin = p; r->pin = p; r->import_priv = import_priv;
     *priv_data = r;
     return NV_OK;
 }
@@ -2129,14 +2220,10 @@ void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_count, void
 NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 page_count, void *page_array, NvU32 flags)
 {
     nv_xnu_upin *p = (nv_xnu_upin *)page_array;
-    if (!p || p->magic != kNvUpinMagic) {
+    if (!nv_upin_defer_unlock(p, page_count)) {
         kprintf("NVRM-xnu: os_unlock_user_pages(%llu pages) got %p which is not a pin — NOT unpinned\n", page_count, page_array);
         return NV_ERR_INVALID_ARGUMENT;
     }
-    p->magic = 0;
-    p->md->complete(); p->md->release();
-    OSDecrementAtomic64(&nv_upin_live); OSAddAtomic64(-(SInt64)p->page_count, &nv_upin_pages);
-    kern_os_free(p);
     return NV_OK;
 }
 
