@@ -990,7 +990,7 @@ static const char *otherDisplayHolding(IOPCIDevice *self, uint64_t phys, uint64_
         for (unsigned i = 0, n = d->getDeviceMemoryCount(); i < n && !found; i++) {
             IODeviceMemory *dm = d->getDeviceMemoryWithIndex(i);
             if (!dm) continue;
-            const uint64_t pa = dm->getPhysicalAddress(), len = dm->getLength();
+            const uint64_t pa = dm->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), len = dm->getLength();
             if (phys >= pa && size <= len && phys - pa <= len - size) {
                 strlcpy(name, d->getName(), sizeof name);
                 found = name;
@@ -1531,7 +1531,7 @@ static bool nvrmRangeBusy(UInt64 lo, UInt64 hi, IOPCIDevice *self, IOPCIDevice *
         if (OSArray *mem = d->getDeviceMemory())
             for (unsigned i = 0; i < mem->getCount() && !busy; i++)
                 if (IOMemoryDescriptor *m = OSDynamicCast(IOMemoryDescriptor, mem->getObject(i))) {
-                    UInt64 a = m->getPhysicalAddress(), z = a + m->getLength() - 1;
+                    UInt64 a = m->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), z = a + m->getLength() - 1;
                     if (m->getLength() && a <= hi && z >= lo) { LOG("bar1: 0x%llx-0x%llx is taken by a PCI device's 0x%llx-0x%llx", lo, hi, a, z); busy = true; }
                 }
         if (!busy && (d->configRead8(0x0e) & 0x7f) == 1) {
@@ -1678,8 +1678,9 @@ bool NVRM::placeLargeBar1()
     for (unsigned i = 0; mem && i < mem->getCount(); i++) {
         IOMemoryDescriptor *m = OSDynamicCast(IOMemoryDescriptor, mem->getObject(i));
         if (!m) continue;
-        if (m->getPhysicalAddress() == bar3Old) bar3Size = m->getLength();
-        if (m->getPhysicalAddress() == (lo10 & ~0xFULL)) bar0 = m;
+        const UInt64 pa = m->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        if (pa == bar3Old) bar3Size = m->getLength();
+        if (pa == (lo10 & ~0xFULL)) bar0 = m;
     }
     // A BAR1 the firmware already sized (>= 4 GB, nothing to resize) and placed above 4 GB - so not over the boot screen,
     // which sits below 4 GB - with that aperture already in the nub is left exactly where it is. NVIDIA's own driver does
@@ -1692,7 +1693,7 @@ bool NVRM::placeLargeBar1()
         bool inNub = false;
         for (unsigned i = 0; mem && i < mem->getCount(); i++) {
             IOMemoryDescriptor *m = OSDynamicCast(IOMemoryDescriptor, mem->getObject(i));
-            if (m && m->getPhysicalAddress() == cur1 && m->getLength() >= bar1Size) { inNub = true; break; }
+            if (m && m->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) == cur1 && m->getLength() >= bar1Size) { inNub = true; break; }
         }
         // Only when the boot console is not inside this BAR1 (a hybrid laptop's boot screen on the iGPU, or no console):
         // a console inside BAR1 is why the move exists - RM's VRAM would overlap what macOS still scans out (STABILITY S9).
@@ -1814,7 +1815,7 @@ bool NVRM::placeLargeBar1()
     for (unsigned i = 0; mem && i < mem->getCount(); i++) {
         IOMemoryDescriptor *m = OSDynamicCast(IOMemoryDescriptor, mem->getObject(i));
         if (!m || m == bar0) continue;
-        UInt64 pa = m->getPhysicalAddress();
+        UInt64 pa = m->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
         if (pa == bar3Old || pa == bar1Old) continue;
         if (!arr->setObject(m)) {
             LOG("bar1: preflight could not retain another aperture; firmware BARs untouched");
@@ -1958,14 +1959,14 @@ void NVRM::publishGpuProfile()
 void NVRM::readBARs()
 {
     nv_state_t *nv = &fNv;
-    char table[256]; unsigned tn = 0;
+    char table[256] = {}; unsigned tn = 0;
     unsigned count = fPCI->getDeviceMemoryCount();
     unsigned curNvBar = 0, found = 0;
     for (unsigned i = 0; i < NV_GPU_NUM_BARS; i++) { nv->bars[i].offset = 0; nv->bars[i].cpu_address = 0; nv->bars[i].size = 0; }
     for (unsigned idx = 0; idx < count && found < NV_GPU_NUM_BARS; idx++) {
         IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(idx);
         if (!dm) continue;
-        UInt64 phys = dm->getPhysicalAddress();
+        UInt64 phys = dm->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
         UInt64 size = dm->getLength();
         UInt8 off = 0;
         for (unsigned bar = 0; bar < 6; bar++) {
@@ -1974,7 +1975,7 @@ void NVRM::readBARs()
             bool is64 = ((lo >> 1) & 3) == 2;
             UInt64 a = lo & ~0xFULL;
             if (is64 && bar < 5) a |= (UInt64)fPCI->configRead32(0x14 + bar * 4) << 32;
-            if (a == (phys & ~0xFULL)) { off = 0x10 + bar * 4; break; }
+            if (a && a == (phys & ~0xFULL)) { off = 0x10 + bar * 4; break; }
             if (is64) bar++;
         }
         if (off == 0 || size == 0) { kprintf("NVRM-xnu: aperture idx %u phys 0x%llx size 0x%llx: %s — skipped\n", idx, phys, size, off == 0 ? "no BAR register matches" : "zero length"); continue; }

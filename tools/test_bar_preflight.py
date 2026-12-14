@@ -23,6 +23,7 @@ harness = r'''
 #include <algorithm>
 #include "nvrm_bar_limits.h"
 using UInt64 = unsigned long long;
+constexpr unsigned kIOMemoryMapperNone = 0x800;
 static int live = 0, failRange = 0, rangeCalls = 0, insertCalls = 0, failInsert = 0;
 static bool failArray = false;
 static int hardwareWrites = 0;
@@ -36,7 +37,11 @@ struct Obj {
 struct IOMemoryDescriptor : Obj {
     UInt64 address, length;
     IOMemoryDescriptor(UInt64 a, UInt64 n) : address(a), length(n) {}
-    UInt64 getPhysicalAddress() { return address; }
+    UInt64 getPhysicalSegment(UInt64 offset, UInt64 *size, unsigned flags) {
+        assert(offset == 0 && flags == kIOMemoryMapperNone);
+        if (size) *size = length;
+        return address;
+    }
     UInt64 getLength() { return length; }
 };
 struct IODeviceMemory : IOMemoryDescriptor {
@@ -72,8 +77,8 @@ __STAGING__
     assert(arr->getCount() == 4); // BAR0 + new BAR1 + new BAR3 + unrelated BAR
     for (auto *p : arr->entries) {
         auto *m = dynamic_cast<IOMemoryDescriptor *>(p);
-        assert(m->getPhysicalAddress() != 0x1b0000000ULL); // full old 64-bit BAR1
-        assert(m->getPhysicalAddress() != bar3Old);
+        assert(m->address != 0x1b0000000ULL); // full old 64-bit BAR1
+        assert(m->address != bar3Old);
     }
     return true;
 }
