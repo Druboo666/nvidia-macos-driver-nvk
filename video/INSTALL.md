@@ -119,3 +119,22 @@ See the [initial validation](../docs/VIDEO-CODECS-VALIDATION.json),
 [browser follow-up](../docs/BROWSER-VIDEO-DECODING.json) and the probes in
 [`tools/video`](../tools/video). The probe's `installed` argument checks automatic
 driver loading; a library path checks process-local registration.
+
+### Optional GA10x Main10 session reuse
+
+Set `NVMTL_MAIN10_REUSE=1` in nvrm610.conf to retain a single idle hardware
+allocation for 250 ms after a clean 3840×2160 hvc1 Main10 session drains.
+The option is off by default. Set `NVDEC_MAIN10_REUSE=0` in a test process to
+override it. A matching format can reuse the allocation after clearing the
+decoded planes, scratch buffers and stream state. Each session sets up its own
+output pool. The retained allocation includes 16 reference slots, roughly
+500 MiB of mapped storage. A delayed utility queue may postpone reclamation,
+but cannot extend the interval in which a new session may take the slot.
+
+Build the restart check with
+`clang -O2 -fobjc-arc -Wno-deprecated-declarations tools/video/vt_main10_restart.m -framework AVFoundation -framework CoreMedia -framework Foundation -framework VideoToolbox -framework CoreVideo -o restart`.
+Run `NVENCVT_LOG=1 NVDEC_MAIN10_REUSE=1 ./restart LIBRARY MOVIE` and repeat with
+the option set to 0. Use a 4K Main10 file with at least two IDR groups of 32
+or more samples. Compare the 128 PTS and active-plane SHA-256 rows. Check the
+enabled log for two fresh allocations and two reuses, in the order fresh,
+reuse, reuse, fresh. The final session starts after the reuse window expires.
