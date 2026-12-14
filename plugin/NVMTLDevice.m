@@ -2120,6 +2120,33 @@ static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
     t->_biplanarCompanion = sibling;
     sibling->_biplanarCompanion = t;
 }
+static BOOL nvmtl_ws_snapshot_enabled(void);
+static BOOL nvmtl_ws_stale_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUInteger plane, BOOL fbo)
+{
+    if (!surf || plane || fbo || !nvmtl_ws_snapshot_enabled() ||
+        d.usage != MTLTextureUsageShaderRead || d.textureType != MTLTextureType2D ||
+        d.sampleCount != 1 || d.mipmapLevelCount != 1 || d.arrayLength != 1 || d.depth != 1 ||
+        (d.pixelFormat != MTLPixelFormatBGRA8Unorm && d.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB &&
+         d.pixelFormat != MTLPixelFormatRGBA8Unorm && d.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB)) return NO;
+    const size_t w = d.width, h = d.height;
+    if (!w || !h || !(w & 7u) || w > 16384 || h > 16384 || IOSurfaceGetPlaneCount(surf) > 1 ||
+        IOSurfaceGetWidth(surf) != w || IOSurfaceGetHeight(surf) != h || IOSurfaceGetBytesPerElement(surf) != 4 ||
+        IOSurfaceGetElementWidth(surf) != 1 || IOSurfaceGetElementHeight(surf) != 1) return NO;
+    const size_t row = IOSurfaceGetBytesPerRow(surf);
+    if (row < 4u*w || (row & 31u) || row > (8u << 20)/h || w*h*4u < (256u << 10) ||
+        IOSurfaceGetAllocSize(surf) < (h-1)*row + 4u*w) return NO;
+    const uint32_t seed = IOSurfaceGetSeed(surf);
+    CFStringRef key = nvmtl_vram_tag_key(0);
+    CFTypeRef value = IOSurfaceCopyValue(surf, key);
+    CFRelease(key);
+    if (!value) return NO;
+    nvmtl_vram_tag tag = {0};
+    if (CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)value) == (CFIndex)sizeof tag)
+        memcpy(&tag, CFDataGetBytePtr((CFDataRef)value), sizeof tag);
+    CFRelease(value);
+    return tag.magic == NVMTL_VRAM_MAGIC && !tag.gen && seed != tag.seed && seed == IOSurfaceGetSeed(surf);
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
@@ -2171,7 +2198,17 @@ static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
             return alias;
         }
     }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
+    BOOL snapshotInput = NO;
+    if (!backing && !wantStex && !a8 && bpp == 4 && nvmtl_ws_stale_input(d, surf, plane, t->_fbo)) {
+        nvk_image local = {0};
+        if (!nvmtl_vk_image_create_typed((uint32_t)w, (uint32_t)h, vkf, bpp, 0, 1,
+                                         nvmtl_vk_format_is_storage(vkf), 2u, 1u, &local)) {
+            t->_i = local;
+            ++g_surf_private;
+            snapshotInput = YES;
+        }
+    }
+    if (!snapshotInput && nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_i.is_surface = 1; }

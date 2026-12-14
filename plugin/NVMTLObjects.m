@@ -3843,26 +3843,28 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
             for (unsigned j = 0; eligible && j < nitems; ++j)
                 eligible = nvmtl_ws_snapshot_candidate(texs[item_slot[j]]);
             const uint64_t begin = observe ? mach_absolute_time() : 0;
+            if (observe && nitems == 1) g_ws_stage.active = 1;
             const int result = snapshots && eligible
                 ? nvmtl_vk_ws_snapshot_batch(&cb->_queue->_q, items, nitems)
                 : NVMTL_SURFACE_UPLOAD_FALLBACK;
             if (result == NVMTL_SURFACE_UPLOAD_FALLBACK) {
-                if (observe && nitems == 1) g_ws_stage.active = 1;
                 (void)nvmtl_vk_image_write_host_batch(&cb->_queue->_q, items, nitems, per_rc);
-                if (observe) g_ws_stage.active = 0;
                 for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = per_rc[j];
             } else {
                 submissionFailed = result != NVMTL_SURFACE_UPLOAD_QUEUED;
                 for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = result;
             }
             if (observe) {
+                g_ws_stage.active = 0;
                 const uint64_t end = mach_absolute_time();
                 os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
-                    "event=ws_upload pid=%{public}d cb=%{public}llx count=%{public}u width=%{public}u height=%{public}u shared=%{public}u private_read=%{public}u enabled=%{public}u result=%{public}d ticks=%{public}llu source_pitch=%{public}llu stage_pitch=%{public}u copy_ticks=%{public}llu",
+                    "event=ws_upload pid=%{public}d cb=%{public}llx count=%{public}u width=%{public}u height=%{public}u shared=%{public}u private_read=%{public}u enabled=%{public}u result=%{public}d ticks=%{public}llu source_pitch=%{public}llu stage_pitch=%{public}u copy_ticks=%{public}llu usage=%{public}llu fbo=%{public}u gen=%{public}u",
                     getpid(), nvmtl_global_trace_id(cb), nitems, items[0].img->w, items[0].img->h,
                     (unsigned)texs[item_slot[0]]->_vramOn, (unsigned)eligible, (unsigned)snapshots,
                     result, (unsigned long long)(end - begin), (unsigned long long)items[0].row_bytes,
-                    g_ws_stage.stride, (unsigned long long)g_ws_stage.copyTicks);
+                    g_ws_stage.stride, (unsigned long long)g_ws_stage.copyTicks,
+                    (unsigned long long)texs[item_slot[0]]->_usage, (unsigned)texs[item_slot[0]]->_fbo,
+                    nvmtl_vram_gen(texs[item_slot[0]]->_surf, texs[item_slot[0]]->_plane));
             }
         }
         for (unsigned k = 0; k < chunk; k++) {

@@ -11852,6 +11852,14 @@ int nvmtl_vk_image_write_host_planes_async_traced(nvk_queue *q, nvk_image *const
         if (stage_bytes > SIZE_MAX - plane_bytes[p]) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
         stage_bytes += plane_bytes[p];
     }
+    size_t stride = 0;
+    if (!tag && plane_count == 1 && images[0]->bpp == 4 &&
+        (images[0]->fmt == VK_FORMAT_B8G8R8A8_UNORM || images[0]->fmt == VK_FORMAT_B8G8R8A8_SRGB ||
+         images[0]->fmt == VK_FORMAT_R8G8B8A8_UNORM || images[0]->fmt == VK_FORMAT_R8G8B8A8_SRGB)) {
+        stride = nvmtl_surfin_padded_stride(bases[0], row_bytes[0], tight[0], images[0]->h,
+                                            available_bytes[0], NVMTL_SURFIN_STAGE_ITEM_MAX);
+        if (stride) stage_bytes = plane_bytes[0] = stride * images[0]->h;
+    }
     if (!stage_bytes || stage_bytes > NVMTL_ASYNC_PLANES_MAX_BYTES)
         return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
     pthread_once(&g_asyncplanes_queue_once, nvmtl_asyncplanes_queue_init);
@@ -11881,8 +11889,20 @@ int nvmtl_vk_image_write_host_planes_async_traced(nvk_queue *q, nvk_image *const
         return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
     }
 
-    for (uint32_t p = 0; p < plane_count; p++)
-        nvmtl_p010_copy_plane((uint8_t *)au->stage.map + offsets[p], bases[p], row_bytes[p], tight[p], images[p]->h);
+    const uint64_t copyStart = g_ws_stage.active ? mach_absolute_time() : 0;
+    if (stride && nvmtl_surfin_stream_padded(au->stage.map, au->stage.size, bases[0], available_bytes[0],
+                                             row_bytes[0], tight[0], images[0]->h, stride)) {
+        au->row_lengths[0] = (uint32_t)(stride / 4u);
+    } else {
+        if (stride) au->spans[0] = tight[0] * images[0]->h;
+        stride = 0;
+        for (uint32_t p = 0; p < plane_count; p++)
+            nvmtl_p010_copy_plane((uint8_t *)au->stage.map + offsets[p], bases[p], row_bytes[p], tight[p], images[p]->h);
+    }
+    if (copyStart) {
+        g_ws_stage.copyTicks = mach_absolute_time() - copyStart;
+        g_ws_stage.stride = (uint32_t)(stride ? stride : tight[0]);
+    }
     au->source = (VkBuffer)au->stage.buf;
     return nvmtl_asyncplanes_submit(q, au, images);
 }
