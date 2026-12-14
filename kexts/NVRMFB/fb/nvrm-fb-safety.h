@@ -165,3 +165,139 @@ static inline bool nvrmDdcFastBrightnessRead(const unsigned char *edid, unsigned
     return connectorType == 0x400 && size >= 128 &&
            edid[8] == 0x21 && edid[9] == 0x63 && edid[10] == 0x51 && edid[11] == 0x27;
 }
+
+template <class TryFn, class SleepFn>
+static inline bool nvrmTryUntil(TryFn tryFn, SleepFn sleepFn, unsigned totalMs, unsigned stepMs)
+{
+    if (tryFn()) return true;
+    if (!stepMs) stepMs = 1;
+    while (totalMs) {
+        const unsigned delay = stepMs < totalMs ? stepMs : totalMs;
+        sleepFn(delay);
+        totalMs -= delay;
+        if (tryFn()) return true;
+    }
+    return false;
+}
+
+enum { kNvrmMaxFrameRate = 1000, kNvrmMaxPixelClockMHz = 2700 };
+
+static inline bool nvrmEdidValid(const unsigned char *e, unsigned n)
+{
+    static const unsigned char hdr[8] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+    if (!e || n < 128 || n % 128) return false;
+    for (unsigned i = 0; i < 8; i++) if (e[i] != hdr[i]) return false;
+    if ((n / 128) != (unsigned)e[126] + 1u) return false;
+    for (unsigned b = 0; b < n; b += 128) {
+        unsigned char sum = 0;
+        for (unsigned i = 0; i < 128; i++) sum = (unsigned char)(sum + e[b + i]);
+        if (sum) return false;
+    }
+    return true;
+}
+
+static inline bool nvrmEdidSameDisplay(const unsigned char *a, const unsigned char *b)
+{
+    return a && b && a[8] == b[8] && a[9] == b[9] && a[10] == b[10] && a[11] == b[11];
+}
+
+static inline void nvrmEdidOverrideName(const unsigned char *real, char *out, unsigned size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    if (!real || !out || size < 16) { if (out && size) out[0] = 0; return; }
+    const unsigned char b[4] = { real[8], real[9], real[11], real[10] };
+    unsigned k = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        out[k++] = hex[b[i] >> 4]; out[k++] = hex[b[i] & 15];
+        if (i == 1) out[k++] = '-';
+    }
+    out[k++] = '.'; out[k++] = 'b'; out[k++] = 'i'; out[k++] = 'n'; out[k] = 0;
+}
+
+static inline bool nvrmSmallRastersWanted(bool haveArg, unsigned argValue, bool fileTrusted)
+{
+    return haveArg ? argValue != 0 : fileTrusted;
+}
+
+static inline bool nvrmFileTrusted(unsigned uid, unsigned mode)
+{
+    return uid == 0 && !(mode & 022);
+}
+
+static inline unsigned long long nvrmDscThresholdBps(unsigned hdaConnectorType, bool internal)
+{
+    if (internal || hdaConnectorType == 0x400) return 25920000000ull;
+    if (hdaConnectorType == 0x800) return 42670000000ull;
+    return 0;
+}
+
+static inline unsigned nvrmPickTimings(const unsigned *hz, const unsigned char *must, unsigned count, unsigned budget,
+                                       unsigned char *keep)
+{
+    unsigned kept = 0;
+    for (unsigned i = 0; i < count; i++) keep[i] = 0;
+    for (unsigned i = 0; i < count && kept < budget; i++) if (must && must[i]) { keep[i] = 1; kept++; }
+    while (kept < budget) {
+        unsigned best = 0; bool any = false;
+        for (unsigned i = 0; i < count; i++) if (!keep[i] && (!any || hz[i] > best)) { best = hz[i]; any = true; }
+        if (!any) break;
+        for (unsigned i = 0; i < count && kept < budget; i++) if (!keep[i] && hz[i] == best) { keep[i] = 1; kept++; }
+    }
+    return kept;
+}
+
+enum { kNvrmDsrFactors = 7 };
+static inline unsigned nvrmDsrAxisFactorMilli(unsigned i)
+{
+    static const unsigned f[kNvrmDsrFactors] = { 1095, 1225, 1333, 1414, 1500, 1732, 2000 };
+    return i < kNvrmDsrFactors ? f[i] : 0;
+}
+static inline bool nvrmDsrSize(unsigned nativeW, unsigned nativeH, unsigned i, unsigned maxW, unsigned maxH, unsigned *w, unsigned *h)
+{
+    const unsigned f = nvrmDsrAxisFactorMilli(i);
+    if (!w || !h || !f || !nativeW || !nativeH || nativeW > 65535 || nativeH > 65535) return false;
+    const unsigned dw = (unsigned)(((unsigned long long)nativeW * f + 500) / 1000 + 1) & ~1u, dh = (unsigned)(((unsigned long long)nativeH * f + 500) / 1000 + 1) & ~1u;
+    if (dw > maxW || dh > maxH || dw <= nativeW || dh <= nativeH) return false;
+    *w = dw; *h = dh; return true;
+}
+
+enum { kNvrmRotFactors = 3 };
+static inline bool nvrmRotatedDesktop(unsigned turnedW, unsigned turnedH, unsigned i, unsigned *w, unsigned *h)
+{
+    static const unsigned f[kNvrmRotFactors] = { 800, 667, 500 };
+    if (!w || !h || i >= kNvrmRotFactors || !turnedW || !turnedH) return false;
+    const unsigned dw = ((unsigned)((unsigned long long)turnedW * f[i] / 1000)) & ~1u, dh = ((unsigned)((unsigned long long)turnedH * f[i] / 1000)) & ~1u;
+    if (dw < 640 || dh < 480) return false;
+    *w = dw; *h = dh; return true;
+}
+static inline bool nvrmRotatedDesktopOk(bool enabled, unsigned deskW, unsigned deskH, unsigned turnedW, unsigned turnedH)
+{
+    return deskW == turnedW && deskH == turnedH ? true : (enabled && deskW && deskH && deskW <= turnedW && deskH <= turnedH && !(deskW & 1) && !(deskH & 1));
+}
+
+static inline unsigned long long nvrmScalerLoad(unsigned rasterW, unsigned rasterH, unsigned deskW, unsigned deskH, unsigned hz)
+{
+    const unsigned long long r = (unsigned long long)rasterW * rasterH, d = (unsigned long long)deskW * deskH;
+    const unsigned long long area = r > d ? r : d;
+    return hz && area > ~0ull / hz ? ~0ull : area * hz;
+}
+static inline unsigned long long nvrmScalerLearn(unsigned long long limit, unsigned long long refusedLoad)
+{
+    if (!refusedLoad) return limit;
+    const unsigned long long l = refusedLoad - 1;
+    return (!limit || l < limit) ? l : limit;
+}
+static inline bool nvrmScalerAllows(unsigned long long limit, unsigned long long load) { return !limit || load <= limit; }
+template <class T>
+static inline unsigned long long nvrmScalerSearch(const unsigned long long *loads, unsigned n, T test, unsigned *trials)
+{
+    unsigned lo = 0, hi = n, t = 0;
+    while (lo < hi) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        t++;
+        if (test(loads[mid])) lo = mid + 1; else hi = mid;
+    }
+    if (trials) *trials = t;
+    if (lo == n) return ~0ull;
+    return lo ? loads[lo - 1] : 0;
+}

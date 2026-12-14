@@ -43,6 +43,11 @@ fixture = r'''
 static void nvu_zero(void *p,size_t n){memset(p,0,n);}
 struct Entry { NvKmsKapiDisplayMode mode; bool indexed, explicitValid; };
 static std::vector<Entry> modes;
+struct DpyRec { unsigned hdaConnectorType; };
+static DpyRec gDpy[1] = {};
+static int gNDpy = 1;
+static bool PE_parse_boot_argn(const char *, uint32_t *, size_t) { return false; }
+static bool nvrmRootFile(const char *) { return false; }
 static unsigned queries,validations;
 static bool originalValid,enumerationError,connectorAvailable=true;
 static NvKmsConnectorType connectorType=NVKMS_CONNECTOR_TYPE_DVI_D;
@@ -93,6 +98,8 @@ struct NVRMNVDAFramebuffer {
     void setProperty(const char *k,unsigned long long v,unsigned){properties[k]=v;}
     void validateInitialDviMode();
     bool edidModeFor(const IODetailedTimingInformationV2 *,NvKmsKapiDisplayMode *);
+    bool fInternal=false;
+    unsigned addConnectorModes(unsigned);
     unsigned addKmsRefreshModes(unsigned);
     unsigned addHdrRefreshModes(unsigned, unsigned count) { return count; }
     static void dtToKapi(const IODetailedTimingInformationV2 *, NvKmsKapiDisplayMode *);
@@ -176,7 +183,7 @@ int main(){
         NvKmsKapiDisplayMode out={};auto rejectedTiming=timing(original),goodTiming=timing(accepted);
         assert(fb.edidModeFor(&rejectedTiming,&out)==!dvi);
         assert(fb.edidModeFor(&goodTiming,&out)&&out.timings.pixelClockHz==174570000);
-        unsigned count=fb.addKmsRefreshModes(0);assert(count==(dvi?1u:2u));
+        unsigned count=fb.addConnectorModes(0);assert(count==(dvi?1u:2u));
         if(dvi)assert(fb.fDT[0].pixelClock==174570000);
     }
     connectorType=NVKMS_CONNECTOR_TYPE_DVI_I;testSignalFormat=NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA;
@@ -197,7 +204,8 @@ fixture = fixture.replace('@@METHODS@@', '\n'.join(method(name) for name in [
     'void NVRMNVDAFramebuffer::validateInitialDviMode(',
     'bool NVRMNVDAFramebuffer::edidModeFor(',
     'void NVRMNVDAFramebuffer::dtToKapi(',
-    'unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(']))
+    'unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(',
+    'unsigned NVRMNVDAFramebuffer::addConnectorModes(']))
 includes = [ROOT / 'kexts/NVRMFB/fb'] + [args.ogkm / name for name in [
     'src/nvidia/arch/nvalloc/unix/include',
     'src/nvidia-modeset/kapi/interface', 'src/nvidia-modeset/interface',

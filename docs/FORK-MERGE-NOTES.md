@@ -347,8 +347,7 @@ Kept local or excluded:
 
 Upstream tests of differing fork implementations stay as unqualified fixtures:
 `test_rearm_policy`, `test_bar1_move_quiesce`, `test_nv_rtd3_refusal`,
-`test_accel_registry_props`, `test_derived_rates`, `test_fb_displayid_raster_offer`,
-`test_fb_hidpi_modes_flag`, `test_nvrmfb_rotate_180`, `test_backlight_startup_default`
+`test_accel_registry_props`, `test_derived_rates`, `test_nvrmfb_rotate_180`, `test_backlight_startup_default`
 and `test_vlink_memo`.
 
 `tools/run_all_tests.py` reports these, and every other upstream test of an excluded
@@ -358,6 +357,14 @@ port the remaining upstream fixes behind `NOT_TAKEN`: start-up policy wiring, th
 WindowServer restart-loop guard, BAR recovery, small-BAR1 size classes, refresh-rate
 timing priority, log-volume gating, warning ceilings, host-page leases and Game Mode
 TSG re-prioritisation. Remove an entry when its implementation is adopted.
+
+The later NVRMFB backport incorporates the bounded display gate, timing budget,
+connector-specific DSC, DisplayID bounds, root-owned EDID overrides, high refresh
+ranges, HiDPI flags, rotated desktops, scaler limits and boot raster options from
+8e5351e1. Keep the fork's DVI validation and HDR admission around generic mode
+enumeration. The additional `nvfbderived` mode family remains out of scope.
+The ten corresponding host checks now run by default. See
+[Display validation](DISPLAY-MODE-VALIDATION.md) for opt-in behavior and limits.
 
 Host validation: all components built with zero warnings, NVK exports matched the
 pre-merge renderer and both modeset ABI markers remained. The full suite had no new

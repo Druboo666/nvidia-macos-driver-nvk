@@ -33,9 +33,22 @@ fixture = r'''
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include "nvrm-fb-safety.h"
+struct IORecursiveLock { bool held = false; };
+static IORecursiveLock mutex;
+static unsigned waits, unlocks;
+static IORecursiveLock *startLock() { return &mutex; }
+static bool IORecursiveLockTryLock(IORecursiveLock *p) {
+    if (p->held) return false;
+    p->held = true;
+    return true;
+}
+static void IORecursiveLockUnlock(IORecursiveLock *p) { assert(p->held); p->held = false; ++unlocks; }
+static void IOSleep(unsigned ms) { waits += ms; }
+DISPLAY_GATE
 #define FBLOG(...) do {} while (0)
 typedef unsigned NvU32; typedef unsigned UInt32; typedef int IOReturn; typedef int IODisplayModeID; typedef int IOIndex; typedef int IOPixelAperture;
-enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, kIOReturnNotReady = 3, kIOReturnOffline = 4, kIOFBSystemAperture = 0, kIORGBDirectPixels = 2, kIODynamicRangeHDR10 = 2, kIOScaleRotateFlags = 0xf0 };
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, kIOReturnNotReady = 3, kIOReturnOffline = 4, kIOReturnTimeout = 5, kIOFBSystemAperture = 0, kIORGBDirectPixels = 2, kIODynamicRangeHDR10 = 2, kIOScaleRotateFlags = 0xf0 };
 #define IO32BitDirectPixels "--------RRRRRRRRGGGGGGGGBBBBBBBB"
 #define kIO30BitDirectPixels "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB"
 struct IOPixelInformation { unsigned bytesPerRow, bytesPerPlane, bitsPerPixel, pixelType, componentCount, bitsPerComponent, componentMasks[8]; char pixelFormat[64]; unsigned flags, activeWidth, activeHeight; };
@@ -66,6 +79,14 @@ MAXDEPTH
 METHODS
 int main()
 {
+    {
+        FB f;
+        mutex.held = true;
+        assert(f.setDisplayMode(7, 1) == kIOReturnTimeout && !f.switches && !f.fModeDepth);
+        assert(waits == kModeChangeGateMs && !unlocks && mutex.held);
+        mutex.held = false;
+        assert(f.setDisplayMode(7, 0) == kIOReturnSuccess && unlocks == 1 && !mutex.held);
+    }
     IOPixelInformation p; IODisplayModeID m; IOIndex d;
     { FB f; f.fStandby = true; assert(f.setDisplayMode(7, 1) == kIOReturnOffline && !f.switches); }
     { FB f; f.fDT[0] = {0, 0, 2560, 1440, 1, 0, 0, 7};
@@ -94,10 +115,12 @@ int main()
 
 
 def run(mode, admit=admission):
-    src = fixture.replace('MAXDEPTH', maxdepth).replace('ADMISSION', admit).replace('METHODS', pixel + mode + current)
+    gate_start = fb.index("class NVRMBoundedGate {")
+    gate = fb[gate_start:fb.index("class NVRMRotationAttributesGuard", gate_start)]
+    src = fixture.replace('DISPLAY_GATE', gate).replace('MAXDEPTH', maxdepth).replace('ADMISSION', admit).replace('METHODS', pixel + mode + current)
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d); (d / 't.cpp').write_text(src)
-        subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-fsanitize=address,undefined', str(d / 't.cpp'), '-o', str(d / 't')], check=True)
+        subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-fsanitize=address,undefined', '-I', str(root/'kexts/NVRMFB/fb'), str(d / 't.cpp'), '-o', str(d / 't')], check=True)
         return subprocess.run([str(d / 't')], capture_output=True, text=True)
 
 
