@@ -6,6 +6,7 @@
 
 #include "nv-xnu.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IODMACommand.h>
 
 extern "C" {
 #include "nvtypes.h"
@@ -48,7 +49,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_pages, CTLFLAG_RD | CTLFLAG_LOCKED, (
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_coalesced, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_coalesced, "page-offs copied per run");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_perpage, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_perpage, "page-offs copied per 4 KB page");
 static volatile SInt32 gSsSysctl = 0;
-extern "C" NV_STATUS nvrm_ce_copy_to_pages(void *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
+extern "C" NV_STATUS nvrm_ce_copy_to_pages(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
                                            NvU64 length, NvU64 *pUsec);
 extern "C" NV_STATUS nvrm_ce_copy_memory(void *nv, NvU32 hClient, NvU32 source, NvU32 destination,
                                          NvU64 length, NvBool *issued);
@@ -67,6 +68,52 @@ extern "C" void nvrm_surfshare_copy_memory(NVRMSurfCopyMemory *copy, void *nv)
     else if (issued) copy->result = NVRM_SS_COPY_UNCERTAIN;
 }
 
+static NV_STATUS nvCopySurfacePages(nv_state_t *nv, NvU32 client, NvU32 memory, const NvU64 *pages,
+                                    NvU64 count, NvU64 length, NvU64 *usec)
+{
+    if (!nv) return NV_ERR_INVALID_ARGUMENT;
+    if (!nv->dma_dev)
+        return nvrm_ce_copy_to_pages(nv, client, memory, pages, count, length, usec);
+    if (!pages || !length || !count || count > UINT32_MAX / PAGE_SIZE ||
+        count != 1 + (length - 1) / PAGE_SIZE) return NV_ERR_INVALID_ARGUMENT;
+
+    static bool stopped;
+    if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return NV_ERR_INVALID_STATE;
+    NvU64 *iova = (NvU64 *)kern_os_malloc(count * sizeof(*iova));
+    if (!iova) return NV_ERR_NO_MEMORY;
+    IODMACommand *cmd = nv_xnu_map_pageoff(nv->dma_dev, pages, count, iova);
+    if (!cmd) {
+        kern_os_free(iova);
+        static NvU32 failures;
+        if (__atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED) <= 4)
+            kprintf("NVRM-xnu: pageoff DMA mapping failed pages=%llu\n", count);
+        return NV_ERR_INVALID_ADDRESS;
+    }
+    const NV_STATUS status = nvrm_ce_copy_to_pages(nv, client, memory, iova, count, length, usec);
+    static NvU32 copies;
+    const NvU32 n = __atomic_add_fetch(&copies, 1, __ATOMIC_RELAXED);
+    const bool sample = n <= 8 || !(n & 4095);
+    bool translated = false;
+    NvU32 runs = 1;
+    if (sample) {
+        for (NvU64 i = 0; i < count; ++i) {
+            translated |= iova[i] != pages[i];
+            if (i && iova[i] != iova[i - 1] + PAGE_SIZE) ++runs;
+        }
+    }
+    kern_os_free(iova);
+    if (status == NV_ERR_TIMEOUT || cmd->clearMemoryDescriptor(true) != kIOReturnSuccess) {
+        __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
+        kprintf("NVRM-xnu: pageoff DMA quarantined pages=%llu status=%#x\n", count, status);
+        return NV_ERR_TIMEOUT;
+    }
+    cmd->release();
+    if (sample)
+        kprintf("NVRM-xnu: pageoff DMA pages=%llu translated=%u status=%#x runs=%u total=%u\n",
+                count, (unsigned)translated, status, runs, n);
+    return status;
+}
+
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *p, void *nv)
 {
     if (!p || p->version != NVRM_SS_RM_VERSION) { if (p) p->status = NVRM_SS_BAD_VERSION; return 0; }
@@ -79,7 +126,7 @@ extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *p, void *nv)
         sysctl_register_oid(&sysctl__debug_nvrm_pageoff_coalesced); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_perpage);
     }
     NvU64 us = 0;
-    p->status = nvrm_ce_copy_to_pages(nv, c, m, (const NvU64 *)p->pages, p->pageCount, p->length, &us);
+    p->status = nvCopySurfacePages((nv_state_t *)nv, c, m, (const NvU64 *)p->pages, p->pageCount, p->length, &us);
     p->usec = us;
     return 0;
 }

@@ -33,7 +33,9 @@ struct nv_xnu_pci_slot {
     NvU32 domain; NvU8 bus, slot, function;
     nv_dma_device_t dma;
 };
+class IODMACommand;
 extern "C" {
+IODMACommand *nv_xnu_map_pageoff(nv_dma_device_t *dev, const NvU64 *pages, NvU64 count, NvU64 *iova);
 void nv_xnu_register_pci(IOPCIDevice *pci, NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function);
 void nv_xnu_register_all_pci(void);
 NvBool nvkms_xnu_backlight(NvBool set, NvU32 *percent);   // os-nvkms-xnu.cpp: laptop panel brightness

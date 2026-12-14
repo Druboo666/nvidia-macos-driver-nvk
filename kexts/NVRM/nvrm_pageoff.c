@@ -44,7 +44,8 @@ static NV_STATUS _nvrmCopyRun(OBJGPU *pGpu, struct CeUtils *pCe, MEMORY_DESCRIPT
     return st;
 }
 
-static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount, NvU64 length)
+static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
+                                 NvU64 length, NvBool mapped)
 {
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     RsClient *pClient = NULL;
@@ -66,7 +67,7 @@ static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, con
     NvU64 runs = 1, i;
     for (i = 1; i < pageCount; i++) if (pages[i] != pages[i - 1] + RM_PAGE_SIZE) runs++;
     nvrm_pageoff_last_runs = runs; nvrm_pageoff_last_pages = pageCount;
-    if (runs * 2 <= pageCount) {
+    if (!mapped && runs * 2 <= pageCount) {
         NvU64 off = 0, lastSubmitted = 0, n;
         nvrm_pageoff_coalesced++;
         for (i = 0; off < length && i < pageCount; i += n) {
@@ -90,18 +91,26 @@ static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, con
         }
         return st;
     }
-    nvrm_pageoff_perpage++;
-
-    st = memdescCreate(&pDst, pGpu, pageCount * RM_PAGE_SIZE, 0, NV_FALSE, ADDR_SYSMEM, NV_MEMORY_CACHED, MEMDESC_FLAGS_NONE);
+    const NvBool single = mapped && runs == 1;
+    st = memdescCreate(&pDst, pGpu, pageCount * RM_PAGE_SIZE, 0, single, ADDR_SYSMEM, NV_MEMORY_CACHED, MEMDESC_FLAGS_NONE);
     if (st != NV_OK) return st;
-    memdescFillPages(pDst, 0, (NvU64 *)pages, (NvU32)pageCount, RM_PAGE_SIZE);
+    if (single) {
+        nvrm_pageoff_coalesced++;
+        memdescDescribe(pDst, ADDR_SYSMEM, pages[0], pageCount * RM_PAGE_SIZE);
+    } else {
+        nvrm_pageoff_perpage++;
+        memdescFillPages(pDst, 0, (NvU64 *)pages, (NvU32)pageCount, RM_PAGE_SIZE);
+    }
 
     CEUTILS_MEMCOPY_PARAMS p = {0};
     p.pDstMemDesc = pDst;  p.dstOffset = 0;
     p.pSrcMemDesc = pMemory->pMemDesc;  p.srcOffset = 0;
     p.length = length;
     st = ceutilsMemcopy(pMemoryManager->pCeUtils, &p);
-    if (st == NV_OK) {
+    if (mapped && st != NV_OK) {
+        NV_PRINTF(LEVEL_ERROR, "Mapped pageoff CE completion uncertain: 0x%x\n", st);
+        st = NV_ERR_TIMEOUT;
+    } else if (st == NV_OK && !mapped) {
         NvU32 spins = 0;
         while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < p.submittedWorkId) {
             if (++spins > 200000) { st = NV_ERR_TIMEOUT; break; }
@@ -128,7 +137,7 @@ NV_STATUS nvrm_ce_copy_to_pages(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, co
     t0 = osGetMonotonicTimeNs();
     if ((st = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
         if ((st = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
-            st = _nvrmCopyLocked(pGpu, hClient, hMemory, pages, pageCount, length);
+            st = _nvrmCopyLocked(pGpu, hClient, hMemory, pages, pageCount, length, nv->dma_dev != NULL);
             rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
         }
         rmapiLockRelease();
