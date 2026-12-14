@@ -802,6 +802,10 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned fHudFrames = 0;
     NvU32 fNumHeads = 0, fNumConnectors = 0;
     struct { IOFBInterruptProc proc; OSObject *target; void *ref; } fVbl = {}, fConnect = {};
+#if defined(NVRMFB_VBL_REQUESTS)
+    bool fVblEnabled = true;
+    void deliverRequestedVbl();
+#endif
     // This instance exists because a display appeared after boot (see gNDpyBoot), and its connect handler has already
     // been fired once -- see connectNotifyFire and enableController.
     bool fHotplugBorn = false, fConnectFired = false;
@@ -1163,8 +1167,13 @@ public:
     IOReturn ddcPowerGated(void *on, void *, void *, void *);
     void ddcSetPowered(bool on);
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef) override;
+#if defined(NVRMFB_VBL_REQUESTS)
+    IOReturn unregisterInterrupt(void *interruptRef) override;
+    IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+#else
     IOReturn unregisterInterrupt(void *interruptRef) override { return kIOReturnSuccess; }
     IOReturn setInterruptState(void *interruptRef, UInt32 state) override { return kIOReturnSuccess; }
+#endif
     // While the kernel's text console owns the home scanout it is drawn, and so scanned out, in 8-bit BGRA. A 30-bit mode
     // changes over at the WindowServer's first frame (promoteScanout) and back when the WindowServer goes (demoteScanout).
     bool fScanWant30 = false, fScanDemoted = false, fScanConsole = false;
@@ -3670,6 +3679,75 @@ uint64_t NVRMNVDAFramebuffer::vblPeriodAbs()
     }
     uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;
 }
+#if defined(NVRMFB_VBL_REQUESTS)
+static int gVblRequestMask = NVRMFB_VBL_REQUESTS;
+struct NvrmVblStats {
+    SInt64 enables, disables, forwarded, masked;
+};
+static NvrmVblStats gVblRequests[2];
+
+struct NvrmVblLock {
+    IOSimpleLock *lock;
+    IOInterruptState saved;
+    explicit NvrmVblLock(IOSimpleLock *value) : lock(value) {
+        if (lock) saved = IOSimpleLockLockDisableInterrupt(lock);
+    }
+    ~NvrmVblLock() {
+        if (lock) IOSimpleLockUnlockEnableInterrupt(lock, saved);
+    }
+    NvrmVblLock(const NvrmVblLock &) = delete;
+    NvrmVblLock &operator=(const NvrmVblLock &) = delete;
+};
+
+IOReturn NVRMNVDAFramebuffer::setInterruptState(void *interruptRef, UInt32 state)
+{
+    if (interruptRef != &fVbl) return kIOReturnSuccess;
+    if (state != kDisabledInterruptState && state != kEnabledInterruptState) return kIOReturnBadArgument;
+    NvrmVblLock guard(fFlipCacheLock);
+    if (fVbl.proc) {
+        fVblEnabled = state == kEnabledInterruptState;
+        if (fHead < 2) {
+            auto &stats = gVblRequests[fHead];
+            OSAddAtomic64(1, fVblEnabled ? &stats.enables : &stats.disables);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn NVRMNVDAFramebuffer::unregisterInterrupt(void *interruptRef)
+{
+    if (interruptRef == &fVbl) {
+        NvrmVblLock guard(fFlipCacheLock);
+        fVbl = {};
+        fVblEnabled = false;
+    }
+    return kIOReturnSuccess;
+}
+
+void NVRMNVDAFramebuffer::deliverRequestedVbl()
+{
+    decltype(fVbl) handler = {};
+    {
+        NvrmVblLock guard(fFlipCacheLock);
+        if (!fVbl.proc || fStopping) return;
+        const unsigned mask = (unsigned)__atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED);
+        if (fHead < 2) {
+            auto &stats = gVblRequests[fHead];
+            if (!fVblEnabled && mask <= 3 && (mask & (1u << fHead))) {
+                OSAddAtomic64(1, &stats.masked);
+                return;
+            }
+            OSAddAtomic64(1, &stats.forwarded);
+        }
+        handler = fVbl;
+        if (handler.target) handler.target->retain();
+    }
+    handler.proc(handler.target, handler.ref);
+    if (handler.target) handler.target->release();
+    __atomic_add_fetch(&fVblCalls, 1, __ATOMIC_RELAXED);
+}
+
+#endif
 // The hardware vblank registration is retried every kHwVblRetryTicks ticks of the fallback timer (5 s at 60 Hz, 2 s at
 // 144 Hz), a dozen times per mode set; a refusal that holds that long is taken as final and the timer stays the VBL.
 static const unsigned kHwVblRetryTicks = 300, kHwVblMaxTries = 12;
@@ -3711,7 +3789,11 @@ void NVRMNVDAFramebuffer::hwVblDeliver(thread_call_param_t p0, thread_call_param
                                  me->fHead, traceCount, me->fHwVblTraceEpoch,
                                  "hw", "interrupt_callback");
     if (!me->fHwVblCb) return;
+#if defined(NVRMFB_VBL_REQUESTS)
+    me->deliverRequestedVbl();
+#else
     if (me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; }
+#endif
     if (++me->fHwVblCalls == 1) FBLOG("hw vblank: first VBL from head %u's real vblank (period %llu abs)", me->fHead, me->vblPeriodAbs());
 }
 void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
@@ -3744,12 +3826,21 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     }
     {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
         const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
-        if (!hwLive && me->fVbl.proc) {
+#if defined(NVRMFB_VBL_REQUESTS)
+        if (!hwLive)
+#else
+        if (!hwLive && me->fVbl.proc)
+#endif
+        {
             const bool traceActive = nvrmFrameTraceSlotActive(me->fNmFrameTraceSlots, me->fHead);
             const UInt64 traceTick = traceActive ? mach_absolute_time() : 0;
             const UInt64 traceCount = traceActive
                 ? __atomic_add_fetch(&me->fVblFallbackTraceCount, 1, __ATOMIC_RELAXED) : 0;
+#if defined(NVRMFB_VBL_REQUESTS)
+            me->deliverRequestedVbl();
+#else
             me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++;
+#endif
             if (traceActive)
                 nvrmFrameTraceVblankEmit(&me->fNmFrameTraceVblLines, traceTick, me->fGpuId,
                                          me->fHead, traceCount, me->fHwVblTraceEpoch,
@@ -5407,6 +5498,26 @@ static int gCopyPresentGpu = NVRM_COPY_GPU_DEFAULT != 0;
 static bool gCopyPresentGpuFaulted;
 static SInt64 gCopyPresentGpuCompleted, gCopyPresentGpuQuarantined;
 static SInt64 gCopyPresentGpuUsec, gCopyPresentGpuHead[8];
+#if defined(NVRMFB_VBL_REQUESTS)
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vbl_request_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblRequestMask, 0,
+           "Honor IOGraphics VBL requests for heads selected by bits zero and one");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_enables_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].enables, "VBL enable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_disables_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].disables, "VBL disable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_forwarded_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].forwarded, "VBL notifications sent to IOGraphics");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_masked_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].masked, "VBL notifications suppressed at the consumer request");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_enables_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].enables, "VBL enable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_disables_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].disables, "VBL disable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_forwarded_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].forwarded, "VBL notifications sent to IOGraphics");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_masked_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].masked, "VBL notifications suppressed at the consumer request");
+#endif
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_copy_present_gpu, CTLFLAG_RW | CTLFLAG_LOCKED,
            &gCopyPresentGpu, 0, "copy pitch-matched compositor frames directly into the private scanout");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_gpu_completed, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -5554,6 +5665,17 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu);
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_completed);
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_quarantined);
+#if defined(NVRMFB_VBL_REQUESTS)
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_request_mask);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_enables_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_disables_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_forwarded_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_masked_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_enables_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_disables_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_forwarded_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_masked_h1);
+#endif
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_us);
 #define COPY_HEAD_OIDS(n) &sysctl__debug_nvrmfb_copy_present_latched_h##n, &sysctl__debug_nvrmfb_copy_present_gpu_h##n
     struct sysctl_oid *headCounters[] = {
@@ -8107,7 +8229,17 @@ IOReturn NVRMNVDAFramebuffer::registerForInterruptType(IOSelect type, IOFBInterr
 {
     char t[5] = { (char)(type >> 24), (char)(type >> 16), (char)(type >> 8), (char)type, 0 };
     if (type == kIOFBVBLInterruptType) {
+#if defined(NVRMFB_VBL_REQUESTS)
+        {
+            NvrmVblLock guard(fFlipCacheLock);
+            fVblEnabled = proc != nullptr;
+            fVbl = { proc, target, ref };
+        }
+        if (interruptRef) *interruptRef = &fVbl;
+        fVblReg++;
+#else
         fVbl = { proc, target, ref }; if (interruptRef) *interruptRef = &fVbl; fVblReg++;
+#endif
         FBLOG("registerForInterruptType '%s' -> VBL REGISTERED (proc %s)", t, proc ? "set" : "null");
         return kIOReturnSuccess;
     }
