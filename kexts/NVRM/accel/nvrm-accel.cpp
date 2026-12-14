@@ -1470,6 +1470,7 @@ public:
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
 static SInt64 gCntIopOkHead[kNvMaxFB];
+static SInt64 gCntIopCopyContended;
 static SInt64 gCntIopL10rFlip;
 static SInt64 gCntIopL10r;                 // login/lock frames narrowed to the existing 8-bit scanout
 // Optional Intel-panel copies, adapted from kitsuneislife/nmx-intel. All knobs
@@ -1575,15 +1576,21 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 }
 
 static bool nvAccelIopAsyncBusy(const void *pipe);
+static bool nvAccelCopyInFlight(const NVDisplayPipe *pipe);
+static bool nvAccelCopyHeadBusy(unsigned head);
+static bool nvAccelCopyRetryEnabled();
+static uint64_t nvSurfCopyEpoch(unsigned id);
+static bool nvAccelDeferCopy(NVDisplayPipe *, NVAccel *, IOService *, unsigned, IOSurface *, NVResource *, uint64_t);
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
-    return gNvIop != 0 && !nvAccelIopAsyncBusy(this);
+    return gNvIop != 0 && !nvAccelIopAsyncBusy(this) && !nvAccelCopyInFlight(this);
 }
 
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head, bool strict);
 static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
-                                       NVRMCopyFrameTrace *trace);
+                                       NVRMCopyFrameTrace *trace, bool &contended,
+                                       NVResource *expected = nullptr, uint64_t epoch = 0);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
 static void nvSurfMark(unsigned int id, bool pending);
@@ -1617,6 +1624,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
+    if (nvAccelCopyHeadBusy(head)) return kIOReturnSuccess;
     // Keep the entry writer for copies that may page off. The private VRAM route can
     // resolve a publication made during the wait before selecting its backing.
     const bool traceCopy = nvAccelFrameTraceEnabled() && fb->metaCast("NVRMNVDAFramebuffer");
@@ -1671,7 +1679,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         copyGpuReadyTick = traceCopy && gpuReady ? mach_absolute_time() : 0;
         if ((intelFrame.active() || gopPanel || buffered) && !gpuReady) return kIOReturnSuccess;
         if (buffered && fb->getProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY) == kOSBooleanTrue) {
-            const IOReturn result = nvAccelPresentVramCopy(a, fb, s, &copyTrace);
+            const uint64_t epoch = !traceCopy && res && nvAccelCopyRetryEnabled() ?
+                nvSurfCopyEpoch(s->getSurfaceID()) : 0;
+            bool contended = false;
+            const IOReturn result = nvAccelPresentVramCopy(a, fb, s, &copyTrace, contended);
+            if (contended) {
+                OSAddAtomic64(1, &gCntIopCopyContended);
+                if (epoch && nvAccelDeferCopy(this, a, fb, head, s, res, epoch)) return kIOReturnSuccess;
+            }
             nvAccelFrameTraceCheckCopy(&copyTrace);
             if (result != kIOReturnUnsupported) {
                 if (result == kIOReturnSuccess) {
@@ -1948,6 +1963,15 @@ NVACCEL_CNT(nvaccel_iop_l10r_flips,   gCntIopL10rFlip,    "completed direct l10r
 NVACCEL_CNT(nvaccel_iop_l10r,         gCntIopL10r,        "frames narrowed from 10-bit l10r to the 8-bit scanout");
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
 static SInt64 gCntIopCopySkip;
+static int gIopCopyRetry;
+static SInt64 gCntIopCopyDeferred, gCntIopCopyRecovered, gCntIopCopyExpired, gCntIopCopyRejected, gCntIopCopyOverlap;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "1 = retry contended buffered VRAM copies outside the display transaction");
+NVACCEL_CNT(nvaccel_iop_copy_contended, gCntIopCopyContended, "buffered VRAM copies that found the accelerator lock busy on first lookup");
+NVACCEL_CNT(nvaccel_iop_copy_deferred, gCntIopCopyDeferred, "buffered VRAM copies deferred on accelerator lock contention");
+NVACCEL_CNT(nvaccel_iop_copy_recovered, gCntIopCopyRecovered, "deferred VRAM copies accepted by the framebuffer");
+NVACCEL_CNT(nvaccel_iop_copy_expired, gCntIopCopyExpired, "deferred VRAM copies held after the retry limit");
+NVACCEL_CNT(nvaccel_iop_copy_rejected, gCntIopCopyRejected, "deferred VRAM copies held after revalidation or framebuffer refusal");
+NVACCEL_CNT(nvaccel_iop_copy_overlap, gCntIopCopyOverlap, "new display transactions held behind a pending VRAM copy");
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 static int    gIopFlip = 0;
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
@@ -2009,6 +2033,7 @@ static uint64_t nvSurfStaleDeadline()
 struct NVSurfPending { unsigned int id; unsigned int seq; uint64_t stale; };
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
+static uint64_t gSurfCopyEpoch[256];
 static IOLock *gSurfPendLock;
 // IDs evicted from the wait table remain here until their READY mark arrives or kSurfHoldStaleMs passes; a GPU that has
 // not completed a mark in twenty times the swap wait limit is hung and its READY is not coming. This table is bounded;
@@ -2078,6 +2103,20 @@ static bool nvSurfTraceIdentitySafe(unsigned int id)
         if (gSurfPendOverflow[i] == id) safe = false;
     IOLockUnlock(l);
     return safe;
+}
+
+static uint64_t nvSurfCopyEpoch(unsigned id)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l || !id) return 0;
+    IOLockLock(l);
+    nvSurfPendOverflowReapLocked();
+    bool ready = gSurfGpuOn && !gSurfPendOverflowUnknownUntil;
+    for (unsigned i = 0; ready && i < 32; ++i) if (gSurfPend[i].id == id) ready = false;
+    for (unsigned i = 0; ready && i < kSurfPendOverflowSlots; ++i) if (gSurfPendOverflow[i] == id) ready = false;
+    const uint64_t epoch = ready ? gSurfCopyEpoch[id & 255u] + 1 : 0;
+    IOLockUnlock(l);
+    return epoch;
 }
 
 // Writer tokens are independent of IOSurface IDs: WindowServer reuses surface IDs and can have several command buffers
@@ -2611,6 +2650,7 @@ static bool nvSurfMarkIf(unsigned int id, bool pending, bool untracedOnly)
             evicted = gSurfPend[slot].id;
             nvSurfPendOverflowAddLocked(evicted);
         }
+        ++gSurfCopyEpoch[id & 255u];
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
         gSurfPend[slot].stale = nvSurfStaleDeadline();
     } else if (slot < 32 && gSurfPend[slot].id == id) {
@@ -2702,6 +2742,7 @@ static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS
     IOLockLock(l);
     const int prior = __atomic_exchange_n(&gSurfGpuOn, value, __ATOMIC_ACQ_REL);
     if (prior != value) {
+        for (auto &epoch : gSurfCopyEpoch) ++epoch;
         if (!value) {
             for (unsigned i = 0; i < 32; i++) {
                 nvSurfPendOverflowAddLocked(gSurfPend[i].id);
@@ -2785,6 +2826,15 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL)
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_retry);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_contended);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deferred);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_recovered);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_expired);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rejected);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_overlap);
+#endif
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_nmframe_trace);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
@@ -3723,8 +3773,10 @@ static void nvAccelSurfScanoutSync(IOSurface *s)
 // presentation can keep the prior complete frame until the new copy is ready.
 static unsigned gIopCopyHeld[kNvMaxFB];
 static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
-                                       NVRMCopyFrameTrace *trace)
+                                       NVRMCopyFrameTrace *trace, bool &contended,
+                                       NVResource *expected, uint64_t epoch)
 {
+    contended = false;
     const auto width = s->getWidth(), height = s->getHeight(), pitch = s->getBytesPerRow();
     const unsigned id = s->getSurfaceID();
     if (s->getPixelFormat() != NV_IOP_FMT_BGRA || !width || !height ||
@@ -3735,7 +3787,7 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
     // A group may have published while this transaction waited. Sample before looking
     // up the allocation. The post-copy check rejects a successor during lookup or copy.
     const unsigned writer = trace ? nvSurfWriterForCopy(id, trace->writerToken) : 0;
-    if (!nvFamLock(a, true)) return kIOReturnUnsupported;
+    if (!nvFamLock(a, true)) { contended = true; return kIOReturnUnsupported; }
     void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(a, s, 0);
     OSObject *object = cache ? *reinterpret_cast<OSObject *volatile *>(static_cast<unsigned char *>(cache) + 0x20) : nullptr;
     auto *resource = OSDynamicCast(NVResource, object);
@@ -3744,7 +3796,8 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
         *reinterpret_cast<unsigned short *volatile *>(reinterpret_cast<volatile unsigned char *>(resource) + 0x30) : nullptr;
     NVRMCopyVramPresentRequest request = {NVRM_COPY_PRESENT_ABI_VERSION, (unsigned)width, (unsigned)height,
                                            (unsigned)pitch, nullptr, 0};
-    if (memory && memory->fRmHandle && !memory->fScanout && memory->fBytes >= pitch * height &&
+    if ((!expected || expected == resource) && memory && memory->fRmHandle &&
+        !memory->fScanout && memory->fBytes >= pitch * height &&
         valid && !(valid[0] & 1u) && (valid[6] & 1u) && nvAccelResPluginWrote(resource)) {
         request.sourceMemory = memory->fRmHandle;
         request.allocationCookie = memory->fAllocationCookie;
@@ -3752,6 +3805,7 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
     if (cache) static_cast<OSObject *>(cache)->release();
     nvFamUnlock(a);
     if (!request.sourceMemory || !request.allocationCookie) return kIOReturnUnsupported;
+    if (expected && (!epoch || nvSurfCopyEpoch(id) != epoch || !nvSVPend(id, 2))) return kIOReturnUnsupported;
     // The framebuffer validates the cookie before using the pointer. Drop the
     // family lock before entering the framebuffer's allocation and display gate.
     const OSSymbol *present = OSSymbol::withCStringNoCopy(NVRM_COPY_PRESENT_VRAM_FN);
@@ -3761,6 +3815,8 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
     present->release();
     return result;
 }
+
+#include "nvaccel_copy_retry.h"
 
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head, bool strict)
 {

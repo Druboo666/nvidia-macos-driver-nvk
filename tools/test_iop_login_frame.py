@@ -110,7 +110,7 @@ struct IOAccelDisplayPipeTransaction2 {
 };
 struct IOService : OSObject {
     bool intel = false, gop = false, blocked = false, legacy = false, leased = false;
-    bool buffered = false;
+    bool buffered = false, fastCopy = false;
     int begins = 0, ends = 0, cancels = 0;
     unsigned reports = 0;
     unsigned managedCopies = 0;
@@ -121,6 +121,7 @@ struct IOService : OSObject {
     IOReturn endResult = kIOReturnSuccess;
     NMIntelFBFrame frame = {};
     const void *getProperty(const char *key) const {
+        if (fastCopy && !strcmp(key, NVRM_COPY_PRESENT_VRAM_PROPERTY)) return kOSBooleanTrue;
         return buffered && !strcmp(key, NVRM_COPY_PRESENT_PROPERTY) ? kOSBooleanTrue : nullptr;
     }
     bool metaCast(const char *name) { return (!intel && !gop && !strcmp(name, "NVRMNVDAFramebuffer")) || (intel && !strcmp(name, "NMIntelFB")) || (gop && !strcmp(name, NVRM_GOP_PANEL)); }
@@ -221,7 +222,22 @@ struct NVAccel {
 };
 NVAccel *NVAccel::gAccel;
 static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *) { return kIOReturnUnsupported; }
-static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *, void *) { return kIOReturnUnsupported; }
+static SInt64 gCntIopCopyContended;
+static bool retryEnabled, retryBusy;
+static unsigned tryCount, queuedCount;
+static bool nvAccelCopyHeadBusy(unsigned) { return retryBusy; }
+static bool nvAccelCopyRetryEnabled() { return retryEnabled; }
+static uint64_t nvSurfCopyEpoch(unsigned id) { assert(id == 77); return 12; }
+static bool nvAccelDeferCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVResource *r, uint64_t epoch) {
+    assert(pipe && a && fb == a->fb && !head && s && r && epoch == 12);
+    ++queuedCount;
+    return true;
+}
+static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *, void *, bool &contended) {
+    ++tryCount;
+    contended = true;
+    return kIOReturnUnsupported;
+}
 static void nvAccelFrameTraceCheckCopy(const void *) {}
 static bool ready = true, current = true, allowFlip = false, directDone = false;
 static int waits, copyChecks, homes, memcpyCalls;
@@ -276,7 +292,11 @@ int main(int argc, char **argv) {
     const bool managed = test == "managed-copy" || test == "managed-stale";
     const std::string kind = test.compare(0, 6, "intel-") == 0 ? test.substr(6) : test;
     NMGopFB fb; fb.intel = intel; fb.gop = gop;
-    if (test == "buffered-bgra-route") fb.buffered = true;
+    retryEnabled = test.find("retry-bgra-") == 0;
+    retryBusy = test == "retry-bgra-busy";
+    if (retryEnabled || test == "buffered-bgra-route") fb.buffered = true;
+    if (retryEnabled) fb.fastCopy = true;
+    if (test == "retry-bgra-not-ready") ready = false;
     if (test == "intel-blocked") fb.blocked = true;
     if (test == "intel-legacy") fb.legacy = true;
     if (test == "intel-finish-refused") fb.endResult = kIOReturnBusy;
@@ -317,7 +337,7 @@ int main(int argc, char **argv) {
     fb.frame.width = s.width; fb.frame.height = s.height; fb.frame.pitch = dpitch;
     NVAccel::gAccel = &a;
     IOReturn expected = kIOReturnSuccess; bool copied = true;
-    if (test == "buffered-bgra-route") copied = false;
+    if (retryEnabled || test == "buffered-bgra-route") copied = false;
     if (kind == "unknown-format") { s.fmt = 0x52474241; expected = kIOReturnUnsupported; }
     if (test == "short-source") { s.pitch = 16; expected = kIOReturnBadArgument; }
     if (test == "unaligned-source") { s.pitch = 23; expected = kIOReturnBadArgument; }
@@ -355,12 +375,17 @@ int main(int argc, char **argv) {
     memcpy(fields + 0xb0, &rw, sizeof rw); memcpy(fields + 0xb2, &rh, sizeof rh);
     memcpy(fields + 0xb8, &s.pitch, sizeof s.pitch);
     IOAccelDisplayPipeTransaction2 txn{test == "resource" ? nullptr : &s,
-                                     test == "resource" ? &resource : nullptr};
+                                     (retryEnabled || test == "resource") ? &resource : nullptr};
     traceOn = test == "trace-copy" || test == "trace-copy-rewritten" || test == "bgra-flip" ||
               test == "buffered-bgra-route";
     changeWriter = test == "trace-copy-rewritten";
     const IOReturn result = pipe.performTransaction(&txn);
-    if (traceOn && test == "buffered-bgra-route") {
+    if (retryEnabled) {
+        const bool eligible = test == "retry-bgra-contended";
+        CHECK(tryCount == unsigned(eligible) && queuedCount == unsigned(eligible) && gCntIopCopyContended == int(eligible));
+        CHECK(waits == int(!retryBusy) && !copyChecks && !homes && !bufferedPresentCalls && !gCntIopOk);
+        CHECK(!md.wired && !writerReads && !cookies);
+    } else if (traceOn && test == "buffered-bgra-route") {
         CHECK(cookies == 1 && writerReads == 1);
         CHECK(bufferedPresentCalls == 1 && copyLog.empty());
         CHECK(bufferedLastRequest.version == NVRM_COPY_PRESENT_ABI_VERSION &&
@@ -414,6 +439,7 @@ int main(int argc, char **argv) {
 '''
 
 CASES = (
+    "retry-bgra-contended", "retry-bgra-not-ready", "retry-bgra-busy",
     "trace-copy", "trace-copy-rewritten", "buffered-bgra-route", "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
     "hdr-copy", "hdr-copy-wrong-dimensions",
     "managed-copy", "managed-stale",

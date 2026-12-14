@@ -39,7 +39,7 @@ assert "trace->surfaceID != id" in present and "trace->version != NVRM_COPY_FRAM
 )
 
 transaction = function(text, "IOReturn NVDisplayPipe::performTransaction(")
-gpu_route = transaction.index("nvAccelPresentVramCopy(a, fb, s, &copyTrace)")
+gpu_route = transaction.index("nvAccelPresentVramCopy(a, fb, s, &copyTrace, contended)")
 queued_writer = transaction.index("unsigned copyWriter0 =", 0, gpu_route)
 copy_writer_init = transaction.index("unsigned copyWriter = 0", queued_writer, gpu_route)
 trace_snapshot = transaction.index("copyTrace.writerToken = copyWriter0;", copy_writer_init, gpu_route)
@@ -168,12 +168,18 @@ static bool nvSVPend(unsigned id, unsigned mode)
 {
     return id == kSurface && mode == 2;
 }
+static uint64_t generation = 1;
+static uint64_t nvSurfCopyEpoch(unsigned id) { assert(id == kSurface); return generation; }
+static bool lockAvailable = true;
+static bool changeAtUnlock = false;
+static bool contended;
 static bool nvFamLock(NVAccel *, bool)
 {
-    return true;
+    return lockAvailable;
 }
 static void nvFamUnlock(NVAccel *)
 {
+    if (changeAtUnlock) ++generation;
 }
 static void * _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *, void *surface, unsigned)
 {
@@ -263,7 +269,7 @@ int main()
     mutateWriterDuringCopy = false;
     NVRMCopyFrameTrace frame = trace();
     assert(frame.writerToken == kQueuedWriter);
-    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame) == kIOReturnSuccess);
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame, contended, nullptr, 0) == kIOReturnSuccess);
     assert(helperCalls == 1 && rejectedHelperCalls == 0 && cacheCalls == 1 && presentCalls == 1);
     assert(frame.writerToken == sealedWriter && currentWriter == sealedWriter);
     nvAccelFrameTraceCheckCopy(&frame);
@@ -274,7 +280,7 @@ int main()
     // A publication after the sealed snapshot makes the existing post-copy check fail.
     reset();
     frame = trace();
-    const IOReturn result = nvAccelPresentVramCopy(&accel, &fb, &surface, &frame);
+    const IOReturn result = nvAccelPresentVramCopy(&accel, &fb, &surface, &frame, contended, nullptr, 0);
     assert(result == kIOReturnSuccess);
     assert(helperCalls == 1 && rejectedHelperCalls == 0 && cacheCalls == 1 && presentCalls == 1);
     assert(frame.writerToken == sealedWriter);
@@ -292,7 +298,7 @@ int main()
     reset();
     sealedWriter = 0;
     frame = trace();
-    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame) == kIOReturnSuccess);
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame, contended, nullptr, 0) == kIOReturnSuccess);
     assert(helperCalls == 1 && presentCalls == 1 && frame.writerToken == 0);
     nvAccelFrameTraceCheckCopy(&frame);
     assert(copyCheck.find("writer=0") != std::string::npos);
@@ -305,7 +311,7 @@ int main()
     mutateWriterDuringCopy = false;
     frame = trace();
     frame.writerToken = kStaleWriter;
-    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame) == kIOReturnSuccess);
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame, contended, nullptr, 0) == kIOReturnSuccess);
     assert(helperCalls == 1 && rejectedHelperCalls == 1);
     assert(cacheCalls == 1 && presentCalls == 1 && frame.writerToken == 0);
     nvAccelFrameTraceCheckCopy(&frame);
@@ -318,7 +324,7 @@ int main()
     reset();
     tracingEnabled = false;
     requireSealCall = false;
-    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr) == kIOReturnSuccess);
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, nullptr, 0) == kIOReturnSuccess);
     assert(helperCalls == 0 && currentWriterCalls == 0);
     assert(cacheCalls == 1 && presentCalls == 1);
     std::puts("PASS trace-off uses the old copy path without writer queries");
@@ -334,7 +340,7 @@ int main()
             off.surfaceID = kSurface + 1;
         }
         requireSealCall = false;
-        assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &off) == kIOReturnSuccess);
+        assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &off, contended, nullptr, 0) == kIOReturnSuccess);
         assert(helperCalls == 0 && currentWriterCalls == 0);
         assert(cacheCalls == 1 && presentCalls == 1);
         nvAccelFrameTraceCheckCopy(&off);
@@ -348,9 +354,31 @@ int main()
     sealedWriter = 12;
     presentResult = kIOReturnUnsupported;
     frame = trace();
-    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame) == kIOReturnUnsupported);
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, &frame, contended, nullptr, 0) == kIOReturnUnsupported);
     assert(helperCalls == 1 && rejectedHelperCalls == 0 && frame.writerToken == sealedWriter);
     std::puts("PASS refused VRAM route returns without claiming a successful copy");
+    reset();
+    requireSealCall = false;
+    lockAvailable = false;
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, nullptr, 0) == kIOReturnUnsupported);
+    assert(contended && cacheCalls == 0 && presentCalls == 0);
+    lockAvailable = true;
+    NVResource other;
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, &other, generation) == kIOReturnUnsupported);
+    assert(!contended && presentCalls == 0);
+    validBits[0] = 1;
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, &resource, generation) == kIOReturnUnsupported);
+    validBits[0] = 0;
+    memory.fAllocationCookie = 0;
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, &resource, generation) == kIOReturnUnsupported);
+    memory.fAllocationCookie = 0xabcdef01ull;
+    changeAtUnlock = true;
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, &resource, generation) == kIOReturnUnsupported);
+    changeAtUnlock = false;
+    assert(!contended && presentCalls == 0);
+    assert(nvAccelPresentVramCopy(&accel, &fb, &surface, nullptr, contended, &resource, generation) == kIOReturnSuccess);
+    assert(!contended && presentCalls == 1);
+    std::puts("PASS contended lookup is distinct from invalid, replaced and rewritten deferred sources");
 }
 """
 

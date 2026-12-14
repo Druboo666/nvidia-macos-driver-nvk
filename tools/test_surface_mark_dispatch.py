@@ -461,11 +461,13 @@ static void overflowRecovery() {
     assert(identitySafe(1000) && !gSurfPendOverflow[0]);
     assert(!sendMark(client,33,1));
     assert(!identitySafe(1) && identitySafe(1000));
+    assert(!nvSurfCopyEpoch(1) && nvSurfCopyEpoch(1000));
     assert(!sendMark(client,1,0) && identitySafe(1));
     for (unsigned id=34; id<=97; id++) assert(!sendMark(client,id,1));
     assert(identitySafe(1000) && !identitySafe(2));
     assert(setTrace(1)==EBUSY && !gNmFrameTrace);
     assert(!sendMark(client,98,1));
+    assert(!nvSurfCopyEpoch(1000));
     assert(!identitySafe(1000) && !identitySafe(2));
     assert(setTrace(1)==EBUSY && !gNmFrameTrace);
     assert(!sendMark(client,98,0) && !identitySafe(1000));
@@ -538,6 +540,20 @@ int main(int argc,char **argv) {
     } else if (!std::strcmp(mode,"dispatch")) dispatchChecks();
     else if (!std::strcmp(mode,"transition-lock")) transitionLockOnlyWhenNeeded();
     else if (!std::strcmp(mode,"trace-off")) inertWhenTraceDisabled();
+    else if (!std::strcmp(mode,"copy-epoch")) {
+        NVRMUserClient client;
+        assert(!nvSurfCopyEpoch(0));
+        assert(!sendMark(client,77,1) && !nvSurfCopyEpoch(77));
+        assert(!sendMark(client,77,0));
+        const uint64_t first=nvSurfCopyEpoch(77);
+        assert(first && !sendMark(client,78,1) && nvSurfCopyEpoch(77)==first);
+        assert(!sendMark(client,78,0) && !sendMark(client,77,1) && !nvSurfCopyEpoch(77));
+        assert(!sendMark(client,77,0) && nvSurfCopyEpoch(77)!=first);
+        const uint64_t second=nvSurfCopyEpoch(77);
+        assert(!setGpuOn(0) && !nvSurfCopyEpoch(77));
+        assert(!setGpuOn(1) && nvSurfCopyEpoch(77) && nvSurfCopyEpoch(77)!=second);
+        puts("PASS: in-flight writers and GPU policy changes invalidate queued copies");
+    }
     else if (!std::strcmp(mode,"overflow-recovery")) overflowRecovery();
     else if (!std::strcmp(mode,"stale-holds")) staleHolds();
     else if (!std::strcmp(mode,"cycle")) {
@@ -577,5 +593,5 @@ with tempfile.TemporaryDirectory(prefix='nv-surface-mark-') as directory:
                     '-fsanitize=' + args.sanitizer, '-fno-sanitize-recover=all',
                     '-I' + str(ROOT / 'kexts/NVRM'), str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
     for mode in ('cache', 'dispatch', 'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol',
-                 'transition-lock', 'trace-off', 'overflow-recovery', 'stale-holds'):
+                 'transition-lock', 'trace-off', 'copy-epoch', 'overflow-recovery', 'stale-holds'):
         subprocess.run([str(path / 'test'), mode], check=True, timeout=20)
