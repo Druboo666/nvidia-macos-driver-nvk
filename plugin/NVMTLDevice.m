@@ -2121,7 +2121,7 @@ static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
     sibling->_biplanarCompanion = t;
 }
 static BOOL nvmtl_ws_snapshot_enabled(void);
-static BOOL nvmtl_ws_stale_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUInteger plane, BOOL fbo)
+static BOOL nvmtl_ws_cpu_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUInteger plane, BOOL fbo)
 {
     if (!surf || plane || fbo || !nvmtl_ws_snapshot_enabled() ||
         d.usage != MTLTextureUsageShaderRead || d.textureType != MTLTextureType2D ||
@@ -2138,8 +2138,23 @@ static BOOL nvmtl_ws_stale_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSU
     const uint32_t seed = IOSurfaceGetSeed(surf);
     CFStringRef key = nvmtl_vram_tag_key(0);
     CFTypeRef value = IOSurfaceCopyValue(surf, key);
+    if (!value) {
+        const uint32_t format = IOSurfaceGetPixelFormat(surf);
+        const IOSurfaceLockOptions options = kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync;
+        uint32_t begin = 0, end = 0;
+        if (!seed || (format != 0x42475241u && format != 0x52474241u) ||
+            IOSurfaceLock(surf, options, &begin) != kIOReturnSuccess) {
+            CFRelease(key);
+            return NO;
+        }
+        const BOOL mapped = IOSurfaceGetBaseAddress(surf) != NULL;
+        const kern_return_t unlocked = IOSurfaceUnlock(surf, options, &end);
+        CFTypeRef changed = IOSurfaceCopyValue(surf, key);
+        CFRelease(key);
+        if (changed) { CFRelease(changed); return NO; }
+        return mapped && unlocked == kIOReturnSuccess && begin == seed && end == seed && IOSurfaceGetSeed(surf) == seed;
+    }
     CFRelease(key);
-    if (!value) return NO;
     nvmtl_vram_tag tag = {0};
     if (CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)value) == (CFIndex)sizeof tag)
         memcpy(&tag, CFDataGetBytePtr((CFDataRef)value), sizeof tag);
@@ -2199,7 +2214,7 @@ static BOOL nvmtl_ws_stale_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSU
         }
     }
     BOOL snapshotInput = NO;
-    if (!backing && !wantStex && !a8 && bpp == 4 && nvmtl_ws_stale_input(d, surf, plane, t->_fbo)) {
+    if (!backing && !wantStex && !a8 && bpp == 4 && nvmtl_ws_cpu_input(d, surf, plane, t->_fbo)) {
         nvk_image local = {0};
         if (!nvmtl_vk_image_create_typed((uint32_t)w, (uint32_t)h, vkf, bpp, 0, 1,
                                          nvmtl_vk_format_is_storage(vkf), 2u, 1u, &local)) {
