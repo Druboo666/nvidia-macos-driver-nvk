@@ -3735,6 +3735,12 @@ static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t) 
     }
 }
 
+static __thread struct {
+    uint64_t copyTicks;
+    uint32_t stride;
+    int active;
+} g_ws_stage;
+
 static BOOL nvmtl_ws_snapshot_enabled(void) {
     if (!g_process_is_windowserver) return NO;
     static dispatch_once_t once;
@@ -3831,6 +3837,7 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
         BOOL submissionFailed = NO;
         if (nitems) {
             const BOOL observe = nvmtl_compositor_wait_trace_enabled();
+            if (observe) { g_ws_stage.copyTicks = 0; g_ws_stage.stride = 0; }
             const BOOL snapshots = nvmtl_ws_snapshot_enabled();
             BOOL eligible = (snapshots || observe) && nitems <= 2;
             for (unsigned j = 0; eligible && j < nitems; ++j)
@@ -3840,7 +3847,9 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
                 ? nvmtl_vk_ws_snapshot_batch(&cb->_queue->_q, items, nitems)
                 : NVMTL_SURFACE_UPLOAD_FALLBACK;
             if (result == NVMTL_SURFACE_UPLOAD_FALLBACK) {
+                if (observe && nitems == 1) g_ws_stage.active = 1;
                 (void)nvmtl_vk_image_write_host_batch(&cb->_queue->_q, items, nitems, per_rc);
+                if (observe) g_ws_stage.active = 0;
                 for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = per_rc[j];
             } else {
                 submissionFailed = result != NVMTL_SURFACE_UPLOAD_QUEUED;
@@ -3849,10 +3858,11 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
             if (observe) {
                 const uint64_t end = mach_absolute_time();
                 os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
-                    "event=ws_upload pid=%{public}d cb=%{public}llx count=%{public}u width=%{public}u height=%{public}u shared=%{public}u private_read=%{public}u enabled=%{public}u result=%{public}d ticks=%{public}llu",
+                    "event=ws_upload pid=%{public}d cb=%{public}llx count=%{public}u width=%{public}u height=%{public}u shared=%{public}u private_read=%{public}u enabled=%{public}u result=%{public}d ticks=%{public}llu source_pitch=%{public}llu stage_pitch=%{public}u copy_ticks=%{public}llu",
                     getpid(), nvmtl_global_trace_id(cb), nitems, items[0].img->w, items[0].img->h,
                     (unsigned)texs[item_slot[0]]->_vramOn, (unsigned)eligible, (unsigned)snapshots,
-                    result, (unsigned long long)(end - begin));
+                    result, (unsigned long long)(end - begin), (unsigned long long)items[0].row_bytes,
+                    g_ws_stage.stride, (unsigned long long)g_ws_stage.copyTicks);
             }
         }
         for (unsigned k = 0; k < chunk; k++) {

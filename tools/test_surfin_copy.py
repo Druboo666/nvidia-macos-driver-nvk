@@ -86,6 +86,44 @@ static void check_copy(size_t pitch, size_t tight, size_t rows)
     release_guarded(&input);
 }
 
+static void check_padded(size_t tight, size_t rows)
+{
+    const size_t stride = (tight + 31u) & ~(size_t)31u;
+    const size_t pitch = stride + 32u;
+    const size_t span = (rows - 1) * pitch + tight;
+    const size_t capacity = stride * rows;
+    guarded_buffer in = guarded(span), out = guarded(capacity);
+    memset(in.data, 0x72, span);
+    memset(out.data, 0xca, capacity);
+    for (size_t y = 0; y < rows; ++y) {
+        for (size_t x = 0; x < tight; ++x) in.data[pitch*y+x] = pattern(y,x);
+        SURFIN_POISON(in.data + pitch*y + tight, y + 1 == rows ? stride - tight : pitch - tight);
+    }
+    assert(nvmtl_surfin_padded_stride(in.data,pitch,tight,rows,span,capacity)==stride);
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch,tight,rows,span-1,capacity));
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch,tight,rows,span,capacity-1));
+    assert(!nvmtl_surfin_padded_stride(in.data+1,pitch,tight,rows,span,capacity));
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch-1,tight,rows,span,capacity));
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch,tight,1,span,capacity));
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch,stride,rows,span,capacity));
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch,tight-1,rows,span,capacity));
+    assert(!nvmtl_surfin_padded_stride(in.data,pitch,tight,SIZE_MAX,span,SIZE_MAX));
+    assert(!nvmtl_surfin_padded_stride((void *)(uintptr_t)(UINTPTR_MAX-31u),pitch,tight,rows,span,capacity));
+    assert(!nvmtl_surfin_stream_padded(out.data+1,capacity,in.data,span,pitch,tight,rows,stride));
+    assert(!nvmtl_surfin_stream_padded(out.data,capacity-1,in.data,span,pitch,tight,rows,stride));
+    assert(!nvmtl_surfin_stream_padded(out.data,capacity,in.data,span,pitch,tight,rows,stride+32u));
+    assert(!nvmtl_surfin_stream_padded(out.data,capacity,in.data,span-1,pitch,tight,rows,stride));
+    for (size_t i=0;i<capacity;i++) assert(out.data[i]==0xca);
+    assert(nvmtl_surfin_stream_padded(out.data,capacity,in.data,span,pitch,tight,rows,stride));
+    for (size_t y=0;y<rows;y++) {
+        assert(!memcmp(out.data+stride*y,in.data+pitch*y,tight));
+        for(size_t x=tight;x<stride;++x) assert(out.data[stride*y+x]==0);
+    }
+    SURFIN_UNPOISON(in.data, (size_t)(in.limit - in.data));
+    release_guarded(&in);
+    release_guarded(&out);
+}
+
 static void check_rejected(void *dst, const void *src, size_t pitch, size_t tight, size_t rows)
 {
     assert(nvmtl_surfin_stream_rows(dst, src, pitch, tight, rows) == 0);
@@ -146,6 +184,9 @@ int main(int argc, char **argv)
     const size_t large = 256u * 1024u;
     check_copy(4128, 4096, 65);
     check_copy(262181, 262181, 1);
+    check_padded(1810u*4u,875);
+    for (size_t tail=4;tail<32;tail+=4) check_padded(4096u+tail,65);
+    puts("PASS: single image padded staging reads only visible bytes and zeroes each tail");
 
     guarded_buffer input = guarded(large);
     guarded_buffer output = guarded(large);

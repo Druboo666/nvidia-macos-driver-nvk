@@ -10747,9 +10747,12 @@ int nvmtl_vk_image_write_host_pair_traced(nvk_queue *q, const nvmtl_host_plane p
 #define NVMTL_SURFIN_STAGE_BATCH_MAX (24u << 20)
 static pthread_once_t g_surfin_stage_batch_once = PTHREAD_ONCE_INIT;
 static int g_surfin_stage_batch_enabled;
+static int g_surfin_pad_rows = -1;
 static void nvmtl_surfin_stage_batch_init(void)
 {
     const char *e = getenv("NVMTL_SURFIN_STAGE_BATCH");
+    const char *pad = getenv("NVMTL_SURFIN_PAD_ROWS");
+    if (pad && (!strcmp(pad, "1") || !strcmp(pad, "0"))) g_surfin_pad_rows = pad[0] == '1';
     g_surfin_stage_batch_enabled = !(e && e[0] == '0');
     nvlog("vk: staged surface-in batch %s (NVMTL_SURFIN_STAGE_BATCH=%s)",
           g_surfin_stage_batch_enabled ? "ON" : "OFF", e ? e : "unset");
@@ -10787,7 +10790,20 @@ static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *i
                                    const unsigned *idxs, const size_t *offs, const size_t *tights,
                                    unsigned n, size_t total_stage, int *per_rc)
 {
-    nvmtl_upstage *sl = nvmtl_upstage_get(total_stage);
+    const int stream = nvmtl_ws_snapshot_enabled();
+    size_t stride = 0;
+    if ((g_surfin_pad_rows < 0 ? stream : g_surfin_pad_rows) && n == 1 && !offs[0]) {
+        const nvmtl_host_upload_item *it = &items[idxs[0]];
+        if (it->img->bpp == 4 && tights[0] == (size_t)it->img->w * 4u)
+            stride = nvmtl_surfin_padded_stride(it->base, it->row_bytes, tights[0], it->img->h,
+                                                it->bytes, NVMTL_SURFIN_STAGE_ITEM_MAX);
+    }
+    const size_t capacity = stride ? stride * items[idxs[0]].img->h : total_stage;
+    nvmtl_upstage *sl = nvmtl_upstage_get(capacity);
+    if (stride && (!sl || !sl->buf.map)) {
+        stride = 0;
+        sl = nvmtl_upstage_get(total_stage);
+    }
     if (!sl || !sl->buf.map) return 1;
     for (unsigned j = 0; j < n; j++) {
         const unsigned k = idxs[j];
@@ -10796,11 +10812,23 @@ static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *i
         uint8_t *dst = (uint8_t *)sl->buf.map + offs[j];
         const uint8_t *src = (const uint8_t *)items[k].base;
         const size_t tight = tights[j];
-        if (nvmtl_ws_snapshot_enabled() &&
-            nvmtl_surfin_stream_rows(dst, src, items[k].row_bytes, tight, img->h)) continue;
-        if (items[k].row_bytes == tight) nvmtl_copy_from_surface(dst, src, tight * (size_t)img->h);
-        else for (uint32_t y = 0; y < img->h; y++)
-            nvmtl_copy_from_surface(dst + (size_t)y * tight, src + (size_t)y * items[k].row_bytes, tight);
+        const uint64_t start = g_ws_stage.active ? mach_absolute_time() : 0;
+        int copied = 0;
+        if (stride) {
+            copied = nvmtl_surfin_stream_padded(dst, sl->buf.size, src, items[k].bytes,
+                                                items[k].row_bytes, tight, img->h, stride);
+            if (!copied) stride = 0;
+        }
+        if (!copied && stream) copied = nvmtl_surfin_stream_rows(dst, src, items[k].row_bytes, tight, img->h);
+        if (!copied) {
+            if (items[k].row_bytes == tight) nvmtl_copy_from_surface(dst, src, tight * (size_t)img->h);
+            else for (uint32_t y = 0; y < img->h; y++)
+                nvmtl_copy_from_surface(dst + (size_t)y * tight, src + (size_t)y * items[k].row_bytes, tight);
+        }
+        if (start) {
+            g_ws_stage.copyTicks = mach_absolute_time() - start;
+            g_ws_stage.stride = (uint32_t)(stride ? stride : tight);
+        }
     }
     int rc = -1;
     if (!nvmtl_vk_cmd_begin(q, &sl->cb)) {
@@ -10828,7 +10856,7 @@ static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *i
         for (unsigned j = 0; j < n; j++) {
             const unsigned k = idxs[j];
             nvk_image *img = items[k].img;
-            VkBufferImageCopy bic = { (VkDeviceSize)offs[j], 0, 0,
+            VkBufferImageCopy bic = { (VkDeviceSize)offs[j], (uint32_t)(stride / 4u), 0,
                                       { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
             pvkCmdCopyBufferToImage(sl->cb.cb, (VkBuffer)sl->buf.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
         }
