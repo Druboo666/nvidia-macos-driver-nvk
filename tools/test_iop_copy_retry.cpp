@@ -18,7 +18,25 @@ static void OSAddAtomic64(SInt64 delta, SInt64 *v) { __atomic_add_fetch(v, delta
 static bool nvAccelFrameTraceEnabled() { return tracing; }
 static uint64_t mach_absolute_time() { return ticks; }
 static void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *t) { *t = ticks + n*scale; }
-static uint64_t nvSurfCopyEpoch(unsigned id) { return epochs[id]; }
+static bool pending[3], held, dirty=true, changed, neverReady;
+static unsigned gpuWaits, unlocks;
+static SInt64 gCntIopCopyFbBusy, gCntIopCopyGpuDeferred, gCntIopCopyContended;
+static uint64_t nvSurfCopyState(unsigned id, bool *out) {
+    if (out) *out = pending[id];
+    return !out && pending[id] ? 0 : epochs[id];
+}
+static uint64_t nvSurfCopyEpoch(unsigned id) { return nvSurfCopyState(id,nullptr); }
+static bool nvSurfWaitReady(unsigned id, bool keep) {
+    assert(pending[id] && keep);
+    ++gpuWaits;
+    ticks+=6000000;
+    if (neverReady) return false;
+    if (changed) ++epochs[id];
+    pending[id]=false;
+    return true;
+}
+static bool nvSVPend(unsigned id,unsigned op) { assert(id && op==2); return dirty; }
+static constexpr uint32_t NV_IOP_FMT_BGRA = 0x42475241;
 
 struct OSObject {
     unsigned refs = 1;
@@ -36,6 +54,11 @@ struct NVResource:OSObject {};
 struct IOSurface:OSObject {
     unsigned id = 1;
     unsigned getSurfaceID() const { return id; }
+    unsigned format=NV_IOP_FMT_BGRA, pitch=4096;
+    unsigned getPixelFormat() const { return format; }
+    unsigned getWidth() const { return 1024; }
+    unsigned getHeight() const { return 512; }
+    unsigned getBytesPerRow() const { return pitch; }
 };
 struct NVAccel:IOService {
     static NVAccel *gAccel;
@@ -43,6 +66,8 @@ struct NVAccel:IOService {
     IOService *pipeFramebuffer(NVDisplayPipe *p, unsigned *h) { *h = p->head; return fb[*h]; }
 };
 NVAccel *NVAccel::gAccel;
+static bool nvFamLock(NVAccel *,bool attempt) { assert(attempt); return !held; }
+static void nvFamUnlock(NVAccel *) { assert(!held); ++unlocks; }
 struct thread_call {
     void (*fn)(void *,void *);
     void *arg;
@@ -69,7 +94,7 @@ static int reply = kIOReturnSuccess;
 static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s, void *trace, bool &busy, NVResource *res, uint64_t epoch)
 {
     assert(!trace && a->refs > 1 && !a->inactive && fb->refs > 1 && res->refs > 1 && s->refs > 1);
-    assert(epoch && epochs[s->id] == epoch);
+    assert(epoch && epochs[s->id] == epoch && !pending[s->id]);
     ++submits;
     if (lockMiss[s->id]) { --lockMiss[s->id]; busy = true; return kIOReturnUnsupported; }
     busy = false;
@@ -102,7 +127,7 @@ int main() {
         s[i].id = i+1;
         accel.fb[i] = f+i;
     }
-    auto arm = [&](unsigned i) { return nvAccelDeferCopy(p+i, &accel, f+i, i, s+i, r+i, epochs[i+1]); };
+    auto arm = [&](unsigned i) { return nvAccelDeferCopy(p+i, &accel, f+i, i, s+i, r+i, epochs[i+1], false); };
     auto check = [&] {
         assert(accel.refs == 1);
         for (unsigned i = 0; i < 2; ++i) {
@@ -110,7 +135,7 @@ int main() {
             assert(!nvAccelCopyInFlight(p+i) && !nvAccelCopyHeadBusy(i));
         }
         assert(gCntIopCopyDeferred == p[0].signals+p[1].signals);
-        assert(gCntIopCopyDeferred == gCntIopCopyRecovered + gCntIopCopyExpired + gCntIopCopyRejected);
+        assert(gCntIopCopyDeferred == gCntIopCopyRecovered + gCntIopCopyExpired + gCntIopCopyRejected + gCntIopCopyFbBusy);
         assert(gCntIopCopyRecovered == gCntIopOk && gCntIopSrcSurf == gCntIopOk && gCntIopOk == gCntIopOkHead[0]+gCntIopOkHead[1]);
         assert(gCntIopCopySkip == gCntIopCopyRejected + gCntIopCopyExpired + gCntIopCopyOverlap);
     };
@@ -119,12 +144,12 @@ int main() {
     gIopAsync=0; assert(!arm(0)); gIopAsync=1;
     gNvIop=0; assert(!arm(0)); gNvIop=1;
     failAlloc=true; assert(!arm(0)); failAlloc=false;
-    assert(!nvAccelDeferCopy(p,&accel,f,0,s,r,0));
-    assert(nvAccelDeferCopy(p,&accel,f,0,s,r,2));
+    assert(!nvAccelDeferCopy(p,&accel,f,0,s,r,0,false));
+    assert(nvAccelDeferCopy(p,&accel,f,0,s,r,2,false));
     assert(gCntIopCopySkip == 1 && !gCntIopCopyDeferred && !nvAccelCopyInFlight(p));
     gCntIopCopySkip=0;
-    assert(!nvAccelDeferCopy(p,&accel,f,0,s,nullptr,1));
-    assert(!nvAccelDeferCopy(p,&accel,f,kNvMaxFB,s,r,1));
+    assert(!nvAccelDeferCopy(p,&accel,f,0,s,nullptr,1,false));
+    assert(!nvAccelDeferCopy(p,&accel,f,kNvMaxFB,s,r,1,false));
     check();
     assert(arm(0) && arm(1) && !submits);
     assert(nvAccelCopyInFlight(p) && nvAccelCopyInFlight(p+1));
@@ -157,7 +182,7 @@ int main() {
     assert(arm(0)); p[0].inactive=true; run(0); p[0].inactive=false;
     assert(gCntIopCopyRejected==9 && submits==before+12);
     assert(arm(0)); reply=kIOReturnBusy; run(0); reply=kIOReturnSuccess;
-    assert(gCntIopCopyRejected==10 && gCntIopCopyRecovered==2);
+    assert(gCntIopCopyRejected==9 && gCntIopCopyFbBusy==1 && gCntIopCopyRecovered==2);
     check();
     std::puts("PASS stale writers, detached pipes, inactive displays, disabled policy and framebuffer refusal do not claim copies");
     for (unsigned i=0; i<1000; ++i) {
@@ -169,4 +194,36 @@ int main() {
     assert(allocated == 2 && gCntIopCopyRecovered == 1002 && gCntIopCopyOverlap == 1002);
     check();
     std::puts("PASS 1000 paired concurrent producers reuse one slot per head without double completion or leaked references");
+    auto early=[&]{ return nvAccelDeferPendingCopy(p,&accel,f,0,s,r); };
+    pending[1]=true;
+    assert(!early() && !gpuWaits);
+    gIopCopyRetry=2;
+    assert(!early() && unlocks==1);
+    held=true;
+    dirty=false; assert(!early()); dirty=true;
+    s->format=0; assert(!early()); s->format=NV_IOP_FMT_BGRA;
+    s->pitch=4095; assert(!early()); s->pitch=4096;
+    pending[1]=false; assert(!early());
+    pending[1]=true;
+    const unsigned prior=submits;
+    assert(early() && !gpuWaits && submits==prior && nvAccelCopyInFlight(p));
+    lockMiss[1]=1;
+    run(0);
+    assert(gpuWaits==1 && !pending[1] && submits==prior+1 && nvAccelCopyInFlight(p));
+    run(0);
+    assert(gpuWaits==1 && !nvAccelCopyInFlight(p) && gCntIopCopyRecovered==1003);
+    pending[1]=true;
+    assert(early()); pending[1]=false; run(0);
+    assert(gpuWaits==1 && gCntIopCopyRecovered==1004);
+    pending[1]=true;
+    assert(early()); ++epochs[1]; run(0);
+    assert(gpuWaits==1 && gCntIopCopyRejected==10);
+    assert(early()); changed=true; run(0); changed=false;
+    assert(gpuWaits==2 && gCntIopCopyRejected==11);
+    pending[1]=true;
+    assert(early()); neverReady=true; run(0);
+    assert(gpuWaits==3 && pending[1] && gCntIopCopyExpired==3);
+    assert(gCntIopCopyGpuDeferred==5 && gCntIopCopyContended==5 && gCntIopCopyRecovered==1004);
+    check();
+    std::puts("PASS only contended pending BGRA frames wait on the worker, GPU holds and successor epochs survive timeouts");
 }

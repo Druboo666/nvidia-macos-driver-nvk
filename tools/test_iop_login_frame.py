@@ -225,10 +225,17 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *) { re
 static SInt64 gCntIopCopyContended;
 static bool retryEnabled, retryBusy;
 static unsigned tryCount, queuedCount;
+static bool earlyQueue;
+static bool nvAccelDeferPendingCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVResource *r) {
+    assert(pipe && a && fb == a->fb && !head && s && r);
+    if (earlyQueue) ++queuedCount;
+    return earlyQueue;
+}
 static bool nvAccelCopyHeadBusy(unsigned) { return retryBusy; }
 static bool nvAccelCopyRetryEnabled() { return retryEnabled; }
 static uint64_t nvSurfCopyEpoch(unsigned id) { assert(id == 77); return 12; }
-static bool nvAccelDeferCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVResource *r, uint64_t epoch) {
+static bool nvAccelDeferCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVResource *r, uint64_t epoch, bool waitForGpu) {
+    assert(!waitForGpu);
     assert(pipe && a && fb == a->fb && !head && s && r && epoch == 12);
     ++queuedCount;
     return true;
@@ -294,6 +301,7 @@ int main(int argc, char **argv) {
     NMGopFB fb; fb.intel = intel; fb.gop = gop;
     retryEnabled = test.find("retry-bgra-") == 0;
     retryBusy = test == "retry-bgra-busy";
+    earlyQueue = test == "retry-bgra-pending";
     if (retryEnabled || test == "buffered-bgra-route") fb.buffered = true;
     if (retryEnabled) fb.fastCopy = true;
     if (test == "retry-bgra-not-ready") ready = false;
@@ -382,8 +390,8 @@ int main(int argc, char **argv) {
     const IOReturn result = pipe.performTransaction(&txn);
     if (retryEnabled) {
         const bool eligible = test == "retry-bgra-contended";
-        CHECK(tryCount == unsigned(eligible) && queuedCount == unsigned(eligible) && gCntIopCopyContended == int(eligible));
-        CHECK(waits == int(!retryBusy) && !copyChecks && !homes && !bufferedPresentCalls && !gCntIopOk);
+        CHECK(tryCount == unsigned(eligible) && queuedCount == unsigned(eligible || earlyQueue) && gCntIopCopyContended == int(eligible));
+        CHECK(waits == int(!retryBusy && !earlyQueue) && !copyChecks && !homes && !bufferedPresentCalls && !gCntIopOk);
         CHECK(!md.wired && !writerReads && !cookies);
     } else if (traceOn && test == "buffered-bgra-route") {
         CHECK(cookies == 1 && writerReads == 1);
@@ -439,7 +447,7 @@ int main(int argc, char **argv) {
 '''
 
 CASES = (
-    "retry-bgra-contended", "retry-bgra-not-ready", "retry-bgra-busy",
+    "retry-bgra-pending", "retry-bgra-contended", "retry-bgra-not-ready", "retry-bgra-busy",
     "trace-copy", "trace-copy-rewritten", "buffered-bgra-route", "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
     "hdr-copy", "hdr-copy-wrong-dimensions",
     "managed-copy", "managed-stale",

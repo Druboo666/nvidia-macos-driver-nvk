@@ -544,8 +544,12 @@ int main(int argc,char **argv) {
         NVRMUserClient client;
         assert(!nvSurfCopyEpoch(0));
         assert(!sendMark(client,77,1) && !nvSurfCopyEpoch(77));
+        bool pending=false;
+        const uint64_t held=nvSurfCopyState(77,&pending);
+        assert(held && pending);
         assert(!sendMark(client,77,0));
         const uint64_t first=nvSurfCopyEpoch(77);
+        assert(held==first && nvSurfCopyState(77,&pending)==first && !pending);
         assert(first && !sendMark(client,78,1) && nvSurfCopyEpoch(77)==first);
         assert(!sendMark(client,78,0) && !sendMark(client,77,1) && !nvSurfCopyEpoch(77));
         assert(!sendMark(client,77,0) && nvSurfCopyEpoch(77)!=first);

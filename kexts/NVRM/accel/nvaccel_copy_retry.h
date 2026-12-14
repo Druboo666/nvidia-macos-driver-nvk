@@ -11,6 +11,7 @@ struct NVIopCopyRetry {
     uint64_t deadline;
     uint64_t epoch;
     unsigned attempts;
+    bool waitForGpu;
 };
 
 static NVIopCopyRetry gIopCopyRetrySlots[kNvMaxFB];
@@ -32,9 +33,23 @@ static bool nvAccelCopyHeadBusy(unsigned head)
 
 static bool nvAccelCopyRetryEnabled()
 {
-    return __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE) == 1 &&
+    const int mode = __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE);
+    return (mode == 1 || mode == 2) &&
            __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE) && __atomic_load_n(&gNvIop, __ATOMIC_ACQUIRE) &&
            !nvAccelFrameTraceEnabled();
+}
+
+static bool nvAccelCopyRetryReady(NVIopCopyRetry *slot)
+{
+    const unsigned id = slot->surface->getSurfaceID();
+    if (slot->waitForGpu) {
+        bool pending = false;
+        if (nvSurfCopyState(id, &pending) != slot->epoch) return false;
+        if (pending && !nvSurfWaitReady(id, true)) return false;
+        slot->waitForGpu = false;
+        clock_interval_to_deadline(4000, kMicrosecondScale, &slot->deadline);
+    }
+    return nvSurfCopyEpoch(id) == slot->epoch;
 }
 
 static void nvAccelRunCopyRetry(void *context, void *)
@@ -50,11 +65,11 @@ static void nvAccelRunCopyRetry(void *context, void *)
     bool contended = false;
     IOReturn result = kIOReturnNotReady;
     if (nvAccelCopyRetryEnabled() && mach_absolute_time() < slot->deadline &&
+        nvAccelCopyRetryReady(slot) && nvAccelCopyRetryEnabled() &&
         a == NVAccel::gAccel && !a->isInactive() && !fb->isInactive() && !pipe->isInactive() &&
         a->pipeFramebuffer(pipe, &current) == fb && current == head &&
         fb->getProperty(NVRM_COPY_PRESENT_PROPERTY) == kOSBooleanTrue &&
-        fb->getProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY) == kOSBooleanTrue &&
-        nvSurfCopyEpoch(s->getSurfaceID()) == slot->epoch) {
+        fb->getProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY) == kOSBooleanTrue) {
         result = nvAccelPresentVramCopy(a, fb, s, nullptr, contended, resource, slot->epoch);
         if (contended && ++slot->attempts < 12) {
             uint64_t next = 0;
@@ -70,6 +85,8 @@ static void nvAccelRunCopyRetry(void *context, void *)
         OSAddAtomic64(1, &gCntIopOk);
         OSAddAtomic64(1, &gCntIopOkHead[head]);
         OSAddAtomic64(1, &gCntIopCopyRecovered);
+    } else if (result == kIOReturnBusy) {
+        OSAddAtomic64(1, &gCntIopCopyFbBusy);
     } else {
         OSAddAtomic64(1, &gCntIopCopySkip);
         if (contended || mach_absolute_time() >= slot->deadline) OSAddAtomic64(1, &gCntIopCopyExpired);
@@ -89,11 +106,12 @@ static void nvAccelRunCopyRetry(void *context, void *)
 }
 
 static bool nvAccelDeferCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head,
-                             IOSurface *s, NVResource *resource, uint64_t epoch)
+                             IOSurface *s, NVResource *resource, uint64_t epoch, bool waitForGpu)
 {
     if (head >= kNvMaxFB || !pipe || !a || !fb || !s || !resource || !nvAccelCopyRetryEnabled()) return false;
     if (!epoch) return false;
-    if (nvSurfCopyEpoch(s->getSurfaceID()) != epoch) {
+    bool pending = false;
+    if (nvSurfCopyState(s->getSurfaceID(), waitForGpu ? &pending : nullptr) != epoch) {
         OSAddAtomic64(1, &gCntIopCopySkip);
         return true;
     }
@@ -120,9 +138,32 @@ static bool nvAccelDeferCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, uns
     slot->resource = resource;
     slot->epoch = epoch;
     slot->attempts = 0;
+    slot->waitForGpu = pending;
+    if (waitForGpu) OSAddAtomic64(1, &gCntIopCopyGpuDeferred);
     clock_interval_to_deadline(4000, kMicrosecondScale, &slot->deadline);
     OSAddAtomic64(1, &gCntIopCopyDeferred);
     thread_call_enter(slot->call);
+    return true;
+}
+
+static bool nvAccelDeferPendingCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head,
+                                    IOSurface *s, NVResource *resource)
+{
+    if (__atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE) != 2 || !nvAccelCopyRetryEnabled() ||
+        head >= kNvMaxFB || !pipe || !a || !fb || !s || !resource || s->getPixelFormat() != NV_IOP_FMT_BGRA) return false;
+    const unsigned id = s->getSurfaceID();
+    bool pending = false;
+    const uint64_t epoch = nvSurfCopyState(id, &pending);
+    if (!epoch || !pending || !nvSVPend(id, 2)) return false;
+    const auto width = s->getWidth(), height = s->getHeight(), pitch = s->getBytesPerRow();
+    if (!width || !height || width > 16384 || height > 16384 || pitch < width * 4 ||
+        pitch > 16384ull * 8 || (pitch & 3)) return false;
+    if (nvFamLock(a, true)) {
+        nvFamUnlock(a);
+        return false;
+    }
+    if (!nvAccelDeferCopy(pipe, a, fb, head, s, resource, epoch, true)) return false;
+    OSAddAtomic64(1, &gCntIopCopyContended);
     return true;
 }
 
