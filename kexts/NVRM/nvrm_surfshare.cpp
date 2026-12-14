@@ -50,7 +50,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_coalesced, CTLFLAG_RD | CTLFLAG_LOCKE
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_perpage, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_perpage, "page-offs copied per 4 KB page");
 static volatile SInt32 gSsSysctl = 0;
 extern "C" NV_STATUS nvrm_ce_copy_to_pages(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
-                                           NvU64 length, NvU64 *pUsec);
+                                           NvU64 length, NvU64 *pUsec, NvBool *mappedUncertain);
 extern "C" NV_STATUS nvrm_ce_copy_memory(void *nv, NvU32 hClient, NvU32 source, NvU32 destination,
                                          NvU64 length, NvBool *issued);
 
@@ -73,7 +73,7 @@ static NV_STATUS nvCopySurfacePages(nv_state_t *nv, NvU32 client, NvU32 memory, 
 {
     if (!nv) return NV_ERR_INVALID_ARGUMENT;
     if (!nv->dma_dev)
-        return nvrm_ce_copy_to_pages(nv, client, memory, pages, count, length, usec);
+        return nvrm_ce_copy_to_pages(nv, client, memory, pages, count, length, usec, nullptr);
     if (!pages || !length || !count || count > UINT32_MAX / PAGE_SIZE ||
         count != 1 + (length - 1) / PAGE_SIZE) return NV_ERR_INVALID_ARGUMENT;
 
@@ -89,7 +89,8 @@ static NV_STATUS nvCopySurfacePages(nv_state_t *nv, NvU32 client, NvU32 memory, 
             kprintf("NVRM-xnu: pageoff DMA mapping failed pages=%llu\n", count);
         return NV_ERR_INVALID_ADDRESS;
     }
-    const NV_STATUS status = nvrm_ce_copy_to_pages(nv, client, memory, iova, count, length, usec);
+    NvBool uncertain = NV_FALSE;
+    const NV_STATUS status = nvrm_ce_copy_to_pages(nv, client, memory, iova, count, length, usec, &uncertain);
     static NvU32 copies;
     const NvU32 n = __atomic_add_fetch(&copies, 1, __ATOMIC_RELAXED);
     const bool sample = n <= 8 || !(n & 4095);
@@ -102,7 +103,7 @@ static NV_STATUS nvCopySurfacePages(nv_state_t *nv, NvU32 client, NvU32 memory, 
         }
     }
     kern_os_free(iova);
-    if (status == NV_ERR_TIMEOUT || cmd->clearMemoryDescriptor(true) != kIOReturnSuccess) {
+    if (uncertain || cmd->clearMemoryDescriptor(true) != kIOReturnSuccess) {
         __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
         kprintf("NVRM-xnu: pageoff DMA quarantined pages=%llu status=%#x\n", count, status);
         return NV_ERR_TIMEOUT;
