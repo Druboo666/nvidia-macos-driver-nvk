@@ -16,7 +16,11 @@ source = r'''
 #include <assert.h>
 #include <stdio.h>
 #include <stdint.h>
-#define os_log_with_type(...) ((void)0)
+#include <unistd.h>
+static unsigned logged;
+static void acceptLog(const char *format, ...) { if (strstr(format, "event=ws_idle_submit ")) ++logged; }
+static uint64_t nvmtl_global_trace_id(id cb) { return (uint64_t)(uintptr_t)(__bridge const void *)cb; }
+#define os_log_with_type(channel,level,...) acceptLog(__VA_ARGS__)
 enum { MTLCommandBufferStatusCommitted = 2 };
 static BOOL nvmtl_idle_submitting, nvmtl_pumping;
 static _Atomic int gsub_inflight, nvmtl_ws_marks_on;
@@ -24,7 +28,7 @@ static BOOL server, late, allowAhead, failSubmit, raiseError;
 static unsigned directCalls, pumps, state;
 static NSMutableArray *nvmtl_pending_buffers;
 static _Thread_local const void *nvmtl_waiting_submit;
-static BOOL nvmtl_compositor_wait_trace_enabled(void) {return NO;}
+static BOOL nvmtl_compositor_wait_trace_enabled(void) {return YES;}
 static void nvmtl_flush_surfin_batch(id obj) {assert(state==0);state=1;}
 static void nvmtl_gpu_uses_raise(id obj,id part) {assert(state==1);state=2;}
 static void nvmtl_ws_mark_pending(id obj) {assert(state==2);state=3;}
@@ -92,7 +96,7 @@ int main(void) {
         p->copyInputs=@[b];
         cb->_parts=[NSMutableArray arrayWithObject:p];
         nvmtl_pending_buffers=[NSMutableArray new];
-        state=directCalls=pumps=0;
+        state=directCalls=pumps=logged=0;
         nvmtl_waiting_submit=(__bridge const void *)cb;
         server=allowAhead=YES;late=nvmtl_idle_submitting=nvmtl_pumping=raiseError=failSubmit=NO;
         atomic_store(&gsub_inflight,0);atomic_store(&nvmtl_ws_marks_on,1);
@@ -127,6 +131,7 @@ int main(void) {
         @catch(NSException *e){assert([e.name isEqual:@"test"]);threw=YES;}
         assert(threw==raiseError);
         assert(directCalls==(unsigned)(arm==0||arm>=23));
+        assert(logged==(unsigned)(arm==0||arm==23));
         assert(pumps==1 && nvmtl_idle_submitting==(arm==21));
         [nvmtl_pending_buffers removeAllObjects];
     }
@@ -137,5 +142,5 @@ with tempfile.TemporaryDirectory() as tmp:
     d=Path(tmp)
     (d/'test.m').write_text(source)
     subprocess.run(['xcrun','clang','-O2','-fobjc-arc','-fblocks','-fsanitize=address,undefined','-Wall',
-                    '-Wno-unused-but-set-variable','-Werror','-framework','Foundation',str(d/'test.m'),'-o',str(d/'test')],check=True)
+                    '-Werror','-framework','Foundation',str(d/'test.m'),'-o',str(d/'test')],check=True)
     subprocess.run([str(d/'test')],check=True,timeout=15)
