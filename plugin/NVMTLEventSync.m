@@ -129,6 +129,8 @@ BOOL nvmtl_frame_trace_source_writer_lookup(NVMTLCommandBuffer *consumer, NVMTLT
 // through NVK's surface escape because WindowServer's sandbox denies sysctl writes. A mark the kernel does not take (an
 // older NVAccel, debug.nvaccel_surface_gpu_on=0) keeps WindowServer's own wait; that answer is re-read every second.
 static _Atomic int nvmtl_ws_marks_on = -1;
+static _Thread_local const void *nvmtl_waiting_submit;
+static BOOL nvmtl_idle_submit_allowed;
 static _Atomic uint64_t nvmtl_ws_marks_checked;
 enum { NVMTL_WS_WAIT_DEFAULT, NVMTL_WS_WAIT_COMPLETION, NVMTL_WS_WAIT_TRACE_MARKS };
 static dispatch_once_t nvmtl_ws_config_once;
@@ -137,6 +139,8 @@ static void nvmtl_ws_configure(void) {
     dispatch_once(&nvmtl_ws_config_once, ^{
         const char *process = getprogname();
         nvmtl_ws_process_is_server = process && !strcmp(process, "WindowServer");
+        const char *selected = getenv("NVMTL_WS_IDLE_SUBMIT");
+        nvmtl_idle_submit_allowed = selected && *selected && process && !strcmp(selected, process);
         const char *value = getenv("NVMTL_WS_WAIT_COMPLETION");
         // Preserve the historical presence-means-completion contract for every value except this explicit WindowServer mode.
         nvmtl_ws_policy_value = !value ? NVMTL_WS_WAIT_DEFAULT : !strcmp(value, "trace-marks")
@@ -731,6 +735,7 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
 
 static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
 static BOOL nvmtl_pumping;
+static BOOL nvmtl_idle_submitting;
 static void nvmtl_pump_buffers(void);
 static BOOL nvmtl_native_shared_event(id event) {
     return [event respondsToSelector:@selector(notifyListener:atValue:block:)] &&
@@ -1237,6 +1242,14 @@ static void nvmtl_gsub_ahead_pass(void) {
     }
 }
 static void nvmtl_gsub_ahead_pass1(void) {
+    if (nvmtl_idle_submit_allowed && nvmtl_pending_buffers.count == 1) {
+        NVMTLCommandBuffer *cb = nvmtl_pending_buffers.firstObject;
+        if (cb->_queue && cb->_reservation && cb->_queue->_reservations.count == 1 &&
+            cb->_queue->_reservations.firstObject == cb->_reservation && ((NVMTLQueueReservation *)cb->_reservation)->buffer == cb) {
+            [cb nvmtlSubmitAhead];
+            return;
+        }
+    }
     NSMutableSet *queues = [NSMutableSet new];
     for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
         id q = cb->_queue;
@@ -1405,12 +1418,52 @@ static void nvmtl_gsub_ahead_pass1(void) {
     nvmtl_ws_mark_pending(self);
     const uint64_t afterMarks = measureCommit ? mach_absolute_time() : 0;
     _scheduleAfterPublish = nvmtl_surface_schedule_after_publish(self);
+    const BOOL requested = nvmtl_waiting_submit == (__bridge const void *)self;
+    const BOOL measureIdle = requested && nvmtl_compositor_wait_trace_enabled();
+    NSUInteger inputBytes = 0, largeInputs = 0;
+    BOOL direct = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
-        nvmtl_pump_buffers();
+        if (requested && !nvmtl_idle_submitting && !nvmtl_pumping && nvmtl_pending_buffers.count == 1 &&
+            _queue && _reservation && _queue->_reservations.count == 1 && _queue->_reservations.firstObject == _reservation &&
+            _parts.count == 1 && !_nextPart && !_nextSubmit && !_executionDone && !_partsRetiring && !_cbError &&
+            !_scheduleAfterPublish && nvmtl_gsub_ahead_on() && !atomic_load(&gsub_inflight) &&
+            (!nvmtl_ws_is_windowserver() || atomic_load(&nvmtl_ws_marks_on) == 1)) {
+            NVMTLSubmissionPart *part = _parts.firstObject;
+            if ([part isKindOfClass:[NVMTLSubmissionPart class]] && part->commands.cb && part->encoders &&
+                !part->claimed && !part->inflight && !part->aheadFailed && !part->queueSubmitted &&
+                !part->waitEvent && !part->signalEvent && !part->signals.count) {
+                nvmtl_prepare_submission_copies(part);
+                direct = YES;
+                for (NVMTLBuffer *b in part->copyInputs) {
+                    if (b->_swc || b->_shadow.map) { direct = NO; break; }
+                    if (measureIdle && b->_hostPtr) {
+                        inputBytes += b->_hostLen;
+                        largeInputs += b->_hostLen >= (1u << 20);
+                    }
+                }
+            }
+        }
+        if (direct) nvmtl_idle_submitting = YES;
+        else nvmtl_pump_buffers();
+    }
+    if (direct) {
+        BOOL accepted = NO;
+        @try { accepted = [self nvmtlSubmitAhead]; }
+        @finally {
+            @synchronized ([NVMTLCommandBuffer class]) {
+                nvmtl_idle_submitting = NO;
+                nvmtl_pump_buffers();
+            }
+        }
+        if (measureIdle)
+            os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+                "event=ws_idle_submit pid=%{public}d cb=%{public}llx accepted=%{public}d input_bytes=%{public}llu large_inputs=%{public}llu",
+                getpid(), nvmtl_global_trace_id(self), (int)accepted,
+                (unsigned long long)inputBytes, (unsigned long long)largeInputs);
     }
     if (measureCommit) {
         const uint64_t end = mach_absolute_time();
@@ -1478,11 +1531,12 @@ static void nvmtl_pump_buffers(void) {
     if (async) dispatch_once(&once, ^{
         dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        nvmtl_ws_configure();
         worker = dispatch_queue_create("nvmtl.execution", attributes);
     });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
-        if (!nvmtl_pending_buffers.count) return;
+        if (!nvmtl_pending_buffers.count || nvmtl_idle_submitting) return;
         ++nvmtl_pump_generation;
         if (nvmtl_pumping) {
             // the worker may be blocked on an earlier part; without this the commit is scheduled only after that wait
@@ -1493,13 +1547,20 @@ static void nvmtl_pump_buffers(void) {
         dispatch_async(worker, ^{
             for (;;) { @autoreleasepool {
                 nvmtl_vk_clock_refresh();
-                NSArray *batch; uint64_t generation;
+                NSArray *batch = nil;
+                NVMTLCommandBuffer *sole = nil;
+                uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
                     if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass();
-                    batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
+                    if (nvmtl_idle_submit_allowed && nvmtl_pending_buffers.count == 1)
+                        sole = nvmtl_pending_buffers.firstObject;
+                    else batch = [nvmtl_pending_buffers copy];
+                    generation = nvmtl_pump_generation;
                 }
                 BOOL progress = NO;
-                for (NVMTLCommandBuffer *cb in batch) {
+                const NSUInteger count = sole ? 1 : batch.count;
+                for (NSUInteger i = 0; i < count; ++i) {
+                    NVMTLCommandBuffer *cb = sole ?: batch[i];
                     BOOL eligible;
                     @synchronized ([NVMTLCommandBuffer class]) {
                         NSMutableArray *reservations = cb->_queue->_reservations;
@@ -1518,7 +1579,8 @@ static void nvmtl_pump_buffers(void) {
                     }
                 }
                 @synchronized ([NVMTLCommandBuffer class]) {
-                    if (!progress && generation == nvmtl_pump_generation) {
+                    if ((!progress && generation == nvmtl_pump_generation) ||
+                        (nvmtl_idle_submit_allowed && !nvmtl_pending_buffers.count)) {
                         nvmtl_pumping = NO; return;
                     }
                 }

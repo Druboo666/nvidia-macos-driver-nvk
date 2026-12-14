@@ -10114,7 +10114,12 @@ static void nvmtl_late_present(void) {
 - (BOOL)commitAndWaitUntilSubmitted {
     const BOOL observe = nvmtl_compositor_wait_trace_enabled();
     const uint64_t entryMach = observe ? mach_absolute_time() : 0;
-    [self commit];
+    nvmtl_ws_configure();
+    if (nvmtl_idle_submit_allowed && !nvmtl_waiting_submit && nvmtl_ws_wait_policy() == NVMTL_WS_WAIT_DEFAULT) {
+        nvmtl_waiting_submit = (__bridge const void *)self;
+        @try { [self commit]; }
+        @finally { nvmtl_waiting_submit = NULL; }
+    } else [self commit];
     const uint64_t commitReturnMach = observe ? mach_absolute_time() : 0;
     const BOOL waitForCompletion = nvmtl_ws_waits_for_gpu_completion();
     if (waitForCompletion) [self waitUntilCompleted]; else [self waitUntilScheduled];

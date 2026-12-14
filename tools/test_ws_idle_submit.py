@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+events = (root / 'plugin/NVMTLEventSync.m').read_text()
+start = events.index('- (void)nvmtlSubmitWithEvents {')
+method = events[start:events.index('\n}\n', start)+3]
+pump = events[events.index('static void nvmtl_pump_buffers(void) {'):]
+assert pump.index('|| nvmtl_idle_submitting) return;') < pump.index('nvmtl_pumping = YES;')
+source = r'''
+#import <Foundation/Foundation.h>
+#import <mach/mach_time.h>
+#include <stdatomic.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdint.h>
+#define os_log_with_type(...) ((void)0)
+enum { MTLCommandBufferStatusCommitted = 2 };
+static BOOL nvmtl_idle_submitting, nvmtl_pumping;
+static _Atomic int gsub_inflight, nvmtl_ws_marks_on;
+static BOOL server, late, allowAhead, failSubmit, raiseError;
+static unsigned directCalls, pumps, state;
+static NSMutableArray *nvmtl_pending_buffers;
+static _Thread_local const void *nvmtl_waiting_submit;
+static BOOL nvmtl_compositor_wait_trace_enabled(void) {return NO;}
+static void nvmtl_flush_surfin_batch(id obj) {assert(state==0);state=1;}
+static void nvmtl_gpu_uses_raise(id obj,id part) {assert(state==1);state=2;}
+static void nvmtl_ws_mark_pending(id obj) {assert(state==2);state=3;}
+static BOOL nvmtl_surface_schedule_after_publish(id obj) {return late;}
+static void nvmtl_surface_register_writes(id obj) {assert(state==3);state=4;}
+static BOOL nvmtl_gsub_ahead_on(void) {return allowAhead;}
+static BOOL nvmtl_ws_is_windowserver(void) {return server;}
+static NSUInteger nvmtl_ep_enter(void) {return 1;}
+static void nvmtl_pump_buffers(void) {assert(state>=4);++pumps;}
+@interface NVMTLQueue : NSObject { @public NSMutableArray *_reservations; }
+@end
+@implementation NVMTLQueue @end
+@interface NVMTLBuffer : NSObject {
+@public void *_swc,*_hostPtr; NSUInteger _hostLen; struct {void *map;} _shadow;
+}
+@end
+@implementation NVMTLBuffer @end
+@interface NVMTLSubmissionPart : NSObject {
+@public struct {void *cb;} commands;
+unsigned encoders;
+BOOL claimed, inflight, aheadFailed, queueSubmitted;
+id waitEvent, signalEvent;
+NSArray *signals,*copyInputs;
+}
+@end
+@implementation NVMTLSubmissionPart @end
+static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part){assert(state==4);}
+@interface NVMTLCommandBuffer : NSObject {
+@public NVMTLQueue *_queue;
+BOOL _committed,_commitMarking,_recordingUnavailable,_executionDone,_partsRetiring,_scheduleAfterPublish;
+NSUInteger _rep,_nextPart,_nextSubmit,_cbstatus;
+NSCondition *_completionCondition;
+id _reservation,_cbError;
+NSMutableArray *_parts;
+}
+@end
+@implementation NVMTLCommandBuffer
+- (void)nvmtlReserveQueue { assert(!_committed); }
+- (void)nvmtlSealPartWithSignal:(id)e value:(NSUInteger)v restart:(BOOL)b {assert(_commitMarking);}
+- (BOOL)nvmtlSubmitAhead {
+    assert(state==4 && nvmtl_idle_submitting && !_commitMarking && _committed);
+    assert(nvmtl_pending_buffers.count==1 && nvmtl_pending_buffers.firstObject==self);
+    ++directCalls;
+    dispatch_semaphore_t proof=dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
+        @synchronized([NVMTLCommandBuffer class]) {
+            assert(nvmtl_idle_submitting);
+            dispatch_semaphore_signal(proof);
+        }
+    });
+    assert(!dispatch_semaphore_wait(proof,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC)));
+    if(raiseError) [NSException raise:@"test" format:@"injected"];
+    return !failSubmit;
+}
+''' + method + r'''
+@end
+int main(void) {
+    for(int arm=0;arm<25;arm++)@autoreleasepool{
+        NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
+        cb->_queue=[NVMTLQueue new];cb->_reservation=[NSObject new];
+        cb->_queue->_reservations=[NSMutableArray arrayWithObject:cb->_reservation];
+        NVMTLSubmissionPart *p=[NVMTLSubmissionPart new];
+        p->encoders=1;p->commands.cb=(void *)1;
+        NVMTLBuffer *b=[NVMTLBuffer new];
+        p->copyInputs=@[b];
+        cb->_parts=[NSMutableArray arrayWithObject:p];
+        nvmtl_pending_buffers=[NSMutableArray new];
+        state=directCalls=pumps=0;
+        nvmtl_waiting_submit=(__bridge const void *)cb;
+        server=allowAhead=YES;late=nvmtl_idle_submitting=nvmtl_pumping=raiseError=failSubmit=NO;
+        atomic_store(&gsub_inflight,0);atomic_store(&nvmtl_ws_marks_on,1);
+        switch(arm){
+          case 1: nvmtl_waiting_submit=NULL;break;
+          case 2: nvmtl_pumping=YES;break;
+          case 3: [nvmtl_pending_buffers addObject:@3];break;
+          case 4: [cb->_queue->_reservations addObject:@4];break;
+          case 5: [cb->_parts addObject:p];break;
+          case 6: allowAhead=NO;break;
+          case 7: late=YES;break;
+          case 8: atomic_store(&gsub_inflight,1);break;
+          case 9: atomic_store(&nvmtl_ws_marks_on,0);break;
+          case 10:p->waitEvent=@1;break;
+          case 11:p->signalEvent=@1;break;
+          case 12:p->signals=@[@1];break;
+          case 13:p->claimed=YES;break;
+          case 14:p->inflight=YES;break;
+          case 15:p->aheadFailed=YES;break;
+          case 16:p->encoders=0;break;
+          case 17:b->_swc=(void*)1;break;
+          case 18:b->_shadow.map=(void*)1;break;
+          case 19:cb->_cbError=@1;break;
+          case 20:p->queueSubmitted=YES;break;
+          case 21:nvmtl_idle_submitting=YES;break;
+          case 22:cb->_partsRetiring=YES;break;
+          case 23:failSubmit=YES;break;
+          case 24:raiseError=YES;break;
+        }
+        BOOL threw=NO;
+        @try{[cb nvmtlSubmitWithEvents];}
+        @catch(NSException *e){assert([e.name isEqual:@"test"]);threw=YES;}
+        assert(threw==raiseError);
+        assert(directCalls==(unsigned)(arm==0||arm>=23));
+        assert(pumps==1 && nvmtl_idle_submitting==(arm==21));
+        [nvmtl_pending_buffers removeAllObjects];
+    }
+    puts("PASS idle submission guard, lock handoff, refusals and error cleanup");
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    d=Path(tmp)
+    (d/'test.m').write_text(source)
+    subprocess.run(['xcrun','clang','-O2','-fobjc-arc','-fblocks','-fsanitize=address,undefined','-Wall',
+                    '-Wno-unused-but-set-variable','-Werror','-framework','Foundation',str(d/'test.m'),'-o',str(d/'test')],check=True)
+    subprocess.run([str(d/'test')],check=True,timeout=15)

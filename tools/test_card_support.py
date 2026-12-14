@@ -105,6 +105,7 @@ static void nvmtl_compositor_wait_trace_cpu(uint64_t cbToken, uint64_t entryMach
     (void)cbToken; (void)entryMach; (void)commitReturnMach; (void)waitEndMach; (void)waitMode;
 }
 // an NVAccel without frame marks: WindowServer keeps its own wait for each composite
+POLICY
 static BOOL nvmtl_ws_kernel_waits(void) { return NO; }
 static BOOL nvmtl_ws_waits_for_gpu_completion(void) {
     return getprogname() && !strcmp(getprogname(), "WindowServer") && !nvmtl_ws_kernel_waits();
@@ -164,12 +165,14 @@ with tempfile.TemporaryDirectory(prefix="nullmoth-card-tests-") as directory:
     run("xcrun", "clang", "-I" + str(ROOT / "plugin"), str(tmp / "log.c"), "-o", str(tmp / "log"))
     print(run(str(tmp / "log")))
     submit = snippet("plugin/NVMTLObjects.m", "- (BOOL)commitAndWaitUntilSubmitted {", "- (void)commit {\n    if (nvmtl_cbt_on()")
-    (tmp / "submit.m").write_text(SUBMIT.replace("PRODUCTION", submit))
+    options = snippet("plugin/NVMTLEventSync.m", "static _Thread_local const void *nvmtl_waiting_submit;", "static BOOL nvmtl_ws_nmframe_trace_enabled(")
+    submit_fixture = SUBMIT.replace("POLICY", options)
+    (tmp / "submit.m").write_text(submit_fixture.replace("PRODUCTION", submit))
     run("xcrun", "clang", "-fobjc-arc", str(tmp / "submit.m"), "-framework", "Foundation", "-o", str(tmp / "submit"))
     for program in ("WindowServer", "mediaanalysisd", ""):
         print(run(str(tmp / "submit"), program))
     old = "- (BOOL)commitAndWaitUntilSubmitted { [self commit]; [self waitUntilScheduled]; return self.status != MTLCommandBufferStatusError; }"
-    (tmp / "mutant.m").write_text(SUBMIT.replace("PRODUCTION", old))
+    (tmp / "mutant.m").write_text(submit_fixture.replace("PRODUCTION", old))
     run("xcrun", "clang", "-fobjc-arc", str(tmp / "mutant.m"), "-framework", "Foundation", "-o", str(tmp / "mutant"))
     assert subprocess.run([str(tmp / "mutant"), "WindowServer"]).returncode == 42
     print("PASS original submission race rejected by the display test")
