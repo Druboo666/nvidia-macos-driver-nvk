@@ -51,7 +51,8 @@ static void nvmtl_pump_buffers(void) {assert(state>=4);++pumps;}
 unsigned encoders;
 BOOL claimed, inflight, aheadFailed, queueSubmitted;
 id waitEvent, signalEvent;
-NSArray *signals,*copyInputs;
+NSArray *signals,*copyInputs,*surfaces,*scratch;
+NSSet *resources;
 }
 @end
 @implementation NVMTLSubmissionPart @end
@@ -68,7 +69,8 @@ NSMutableArray *_parts;
 @implementation NVMTLCommandBuffer
 - (void)nvmtlReserveQueue { assert(!_committed); }
 - (void)nvmtlSealPartWithSignal:(id)e value:(NSUInteger)v restart:(BOOL)b {assert(_commitMarking);}
-- (BOOL)nvmtlSubmitAhead {
+- (BOOL)nvmtlSubmitAheadBefore:(NSUInteger)end {
+    assert(end==1);
     assert(state==4 && nvmtl_idle_submitting && !_commitMarking && _committed);
     assert(nvmtl_pending_buffers.count==1 && nvmtl_pending_buffers.firstObject==self);
     ++directCalls;
@@ -86,7 +88,7 @@ NSMutableArray *_parts;
 ''' + method + r'''
 @end
 int main(void) {
-    for(int arm=0;arm<25;arm++)@autoreleasepool{
+    for(int arm=0;arm<35;arm++)@autoreleasepool{
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
         cb->_queue=[NVMTLQueue new];cb->_reservation=[NSObject new];
         cb->_queue->_reservations=[NSMutableArray arrayWithObject:cb->_reservation];
@@ -125,13 +127,32 @@ int main(void) {
           case 22:cb->_partsRetiring=YES;break;
           case 23:failSubmit=YES;break;
           case 24:raiseError=YES;break;
+          case 25:p->signalEvent=@1;[cb->_parts addObject:[NVMTLSubmissionPart new]];break;
+          case 26:p->signals=@[@1];[cb->_parts addObject:p];break;
+          case 27:p->signals=@[@1];[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->waitEvent=@2;break;
+          case 28:cb->_queue->_reservations=[NSMutableArray arrayWithObjects:@2,cb->_reservation,nil];break;
+          case 29:p->signals=@[@1];[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->scratch=@[@1];break;
+          case 30:p->signalEvent=@1;[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->signals=@[@2];break;
+          case 31:p->signalEvent=@1;[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->surfaces=@[@2];break;
+          case 32:p->signalEvent=@1;[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->resources=[NSSet setWithObject:b];break;
+          case 33:p->signals=@[@1];p->resources=[NSSet setWithObject:b];[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->resources=[NSSet setWithObject:b];break;
+          case 34:p->signals=@[@1];p->resources=[NSSet setWithObject:b];[cb->_parts addObject:[NVMTLSubmissionPart new]];
+                  ((NVMTLSubmissionPart *)cb->_parts.lastObject)->resources=[NSSet setWithObject:[NVMTLBuffer new]];break;
         }
         BOOL threw=NO;
         @try{[cb nvmtlSubmitWithEvents];}
         @catch(NSException *e){assert([e.name isEqual:@"test"]);threw=YES;}
         assert(threw==raiseError);
-        assert(directCalls==(unsigned)(arm==0||arm>=23));
-        assert(logged==(unsigned)(arm==0||arm==23));
+        const BOOL expected = (arm==0 || arm==4 || arm==11 || arm==12 || arm==18 ||
+                                arm==23 || arm==24 || arm==25 || arm==33);
+        assert(directCalls==(unsigned)expected);
+        assert(logged==(unsigned)(expected && !raiseError));
         assert(pumps==1 && nvmtl_idle_submitting==(arm==21));
         [nvmtl_pending_buffers removeAllObjects];
     }

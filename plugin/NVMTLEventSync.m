@@ -1174,10 +1174,13 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     part->copyInputsPrepared = YES;
 }
 - (BOOL)nvmtlSubmitAhead {
+    return [self nvmtlSubmitAheadBefore:NSUIntegerMax];
+}
+- (BOOL)nvmtlSubmitAheadBefore:(NSUInteger)end {
     // a commit still putting its kernel marks in (nvmtlSubmitWithEvents) must not reach the GPU before them
     if (_executionDone || _partsRetiring || _cbError || !_committed || _commitMarking) return NO;
     if (_nextSubmit < _nextPart) _nextSubmit = _nextPart;
-    while (_nextSubmit < _parts.count) {
+    while (_nextSubmit < _parts.count && _nextSubmit < end) {
         if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return NO;
         const NSUInteger submitPartIndex = _nextSubmit;
         NVMTLSubmissionPart *part = _parts[submitPartIndex];
@@ -1214,17 +1217,19 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
             ? nvmtl_vk_submit_begin_observed_at(&part->commands, f, __func__,
                                                nvmtl_global_trace_id(self), submitPartIndex)
             : nvmtl_vk_submit_begin(&part->commands, f);
-        _nextSubmit++;
-        if (r) {
-            nvmtl_vk_inflight_free(f);
-            part->aheadFailed = r;
-            return NO;
+        @synchronized ([NVMTLCommandBuffer class]) {
+            _nextSubmit++;
+            if (r) {
+                nvmtl_vk_inflight_free(f);
+                part->aheadFailed = r;
+                return NO;
+            }
+            part->inflight = f;
+            part->queueSubmitted = YES;
+            nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq);
+            [self nvmtlMarkScheduled]; // vkQueueSubmit accepted the work
+            nvmtl_evfold_promise_part(part);
         }
-        part->inflight = f;
-        part->queueSubmitted = YES;
-        nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq);
-        [self nvmtlMarkScheduled]; // vkQueueSubmit accepted the work
-        nvmtl_evfold_promise_part(part);
         const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
         if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
         atomic_fetch_add(&gsub_ahead, 1);
@@ -1420,46 +1425,79 @@ static void nvmtl_gsub_ahead_pass1(void) {
     _scheduleAfterPublish = nvmtl_surface_schedule_after_publish(self);
     const BOOL requested = nvmtl_waiting_submit == (__bridge const void *)self;
     const BOOL measureIdle = requested && nvmtl_compositor_wait_trace_enabled();
-    NSUInteger inputBytes = 0, largeInputs = 0;
+    NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
+    unsigned flags = 0;
     BOOL direct = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
-        if (requested && !nvmtl_idle_submitting && !nvmtl_pumping && nvmtl_pending_buffers.count == 1 &&
-            _queue && _reservation && _queue->_reservations.count == 1 && _queue->_reservations.firstObject == _reservation &&
-            _parts.count == 1 && !_nextPart && !_nextSubmit && !_executionDone && !_partsRetiring && !_cbError &&
-            !_scheduleAfterPublish && nvmtl_gsub_ahead_on() && !atomic_load(&gsub_inflight) &&
-            (!nvmtl_ws_is_windowserver() || atomic_load(&nvmtl_ws_marks_on) == 1)) {
-            NVMTLSubmissionPart *part = _parts.firstObject;
-            if ([part isKindOfClass:[NVMTLSubmissionPart class]] && part->commands.cb && part->encoders &&
-                !part->claimed && !part->inflight && !part->aheadFailed && !part->queueSubmitted &&
-                !part->waitEvent && !part->signalEvent && !part->signals.count) {
-                nvmtl_prepare_submission_copies(part);
-                direct = YES;
-                for (NVMTLBuffer *b in part->copyInputs) {
-                    if (b->_swc || b->_shadow.map) { direct = NO; break; }
-                    if (measureIdle && b->_hostPtr) {
-                        inputBytes += b->_hostLen;
-                        largeInputs += b->_hostLen >= (1u << 20);
+        if (requested) {
+            enum {
+                busy = 1u, reserved = 2u, retired = 4u, publishFirst = 8u, unavailable = 16u,
+                complexParts = 32u, workingCopy = 64u, withSignal = 256u, withShadow = 512u,
+                unavailableMask = busy | reserved | retired | publishFirst | unavailable | complexParts | workingCopy
+            };
+            pending = nvmtl_pending_buffers.count;
+            reservations = _queue ? _queue->_reservations.count : 0;
+            pieces = _parts.count;
+            if (nvmtl_idle_submitting || nvmtl_pumping || pending != 1 || atomic_load(&gsub_inflight)) flags |= busy;
+            if (!_queue || !_reservation || !reservations || _queue->_reservations.firstObject != _reservation) flags |= reserved;
+            if (!_committed || _nextPart || _nextSubmit || _executionDone || _partsRetiring || _cbError) flags |= retired;
+            if (_scheduleAfterPublish || !nvmtl_gsub_ahead_on() ||
+                (nvmtl_ws_is_windowserver() && atomic_load(&nvmtl_ws_marks_on) != 1)) flags |= publishFirst;
+            NVMTLSubmissionPart *first = _parts.firstObject;
+            if (![first isKindOfClass:[NVMTLSubmissionPart class]] || !first->commands.cb || !first->encoders ||
+                first->claimed || first->inflight || first->aheadFailed || first->queueSubmitted || first->waitEvent) flags |= unavailable;
+            if (pieces != 1) {
+                NVMTLSubmissionPart *tail = _parts.lastObject;
+                if (pieces != 2 || (flags & unavailable) || (!first->signalEvent && !first->signals.count) ||
+                    ![tail isKindOfClass:[NVMTLSubmissionPart class]] || tail->waitEvent || tail->signalEvent || tail->signals.count ||
+                    tail->encoders || tail->surfaces.count || tail->scratch.count ||
+                    tail->claimed || tail->inflight || tail->aheadFailed || tail->queueSubmitted) flags |= complexParts;
+                if (!(flags & unavailableMask) && tail->resources.count) {
+                    if (tail->resources.count != first->resources.count) flags |= complexParts;
+                    else for (id retained in tail->resources) {
+                        if ([first->resources member:retained] != retained) { flags |= complexParts; break; }
                     }
                 }
             }
+            if (!(flags & unavailable)) {
+                if (first->signalEvent || first->signals.count) flags |= withSignal;
+                if (!(flags & unavailableMask)) {
+                    nvmtl_prepare_submission_copies(first);
+                    for (NVMTLBuffer *b in first->copyInputs) {
+                        if (b->_swc) flags |= workingCopy;
+                        if (b->_shadow.map) flags |= withShadow;
+                        if (measureIdle && b->_hostPtr) {
+                            inputBytes += b->_hostLen;
+                            largeInputs += b->_hostLen >= (1u << 20);
+                        }
+                    }
+                }
+            }
+            direct = !(flags & unavailableMask);
         }
         if (direct) nvmtl_idle_submitting = YES;
         else nvmtl_pump_buffers();
     }
+    BOOL accepted = NO;
     if (direct) {
-        BOOL accepted = NO;
-        @try { accepted = [self nvmtlSubmitAhead]; }
+        @try { accepted = [self nvmtlSubmitAheadBefore:1]; }
         @finally {
             @synchronized ([NVMTLCommandBuffer class]) {
                 nvmtl_idle_submitting = NO;
                 nvmtl_pump_buffers();
             }
         }
-        if (measureIdle)
+    }
+    if (measureIdle) {
+        os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+            "event=ws_submit_route pid=%{public}d cb=%{public}llx flags=%{public}u pending=%{public}llu reservations=%{public}llu parts=%{public}llu",
+            getpid(), nvmtl_global_trace_id(self), flags, (unsigned long long)pending,
+            (unsigned long long)reservations, (unsigned long long)pieces);
+        if (direct)
             os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
                 "event=ws_idle_submit pid=%{public}d cb=%{public}llx accepted=%{public}d input_bytes=%{public}llu large_inputs=%{public}llu",
                 getpid(), nvmtl_global_trace_id(self), (int)accepted,
