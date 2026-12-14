@@ -10742,6 +10742,7 @@ int nvmtl_vk_image_write_host_pair_traced(nvk_queue *q, const nvmtl_host_plane p
 // one synchronous copy batch, avoiding per-surface RM host-page pin/VA/GMMU
 // import and teardown while keeping completion strictly before IOSurfaceUnlock
 // and nvmtl_vram_tag_set. NVMTL_SURFIN_STAGE_BATCH=0 restores host-import only.
+#include "nvmtl_surfin_copy.h"
 #define NVMTL_SURFIN_STAGE_ITEM_MAX  (8u << 20)
 #define NVMTL_SURFIN_STAGE_BATCH_MAX (24u << 20)
 static pthread_once_t g_surfin_stage_batch_once = PTHREAD_ONCE_INIT;
@@ -10795,6 +10796,8 @@ static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *i
         uint8_t *dst = (uint8_t *)sl->buf.map + offs[j];
         const uint8_t *src = (const uint8_t *)items[k].base;
         const size_t tight = tights[j];
+        if (nvmtl_ws_snapshot_enabled() &&
+            nvmtl_surfin_stream_rows(dst, src, items[k].row_bytes, tight, img->h)) continue;
         if (items[k].row_bytes == tight) nvmtl_copy_from_surface(dst, src, tight * (size_t)img->h);
         else for (uint32_t y = 0; y < img->h; y++)
             nvmtl_copy_from_surface(dst + (size_t)y * tight, src + (size_t)y * items[k].row_bytes, tight);
@@ -10913,6 +10916,37 @@ static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *ite
     }
     return rc;
 }
+int nvmtl_vk_ws_snapshot_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count)
+{
+    if (!q || !items || !count || count > 2 || !nvmtl_surfin_stage_batch_on() || !nvmtl_surfin_ordered_on())
+        return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    nvk_image *images[2] = {0};
+    const void *bases[2] = {0};
+    size_t pitches[2] = {0}, spans[2] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        const nvmtl_host_upload_item *it = &items[i];
+        nvk_image *img = it->img;
+        size_t tight, pack, alignment;
+        if (!nvmtl_surfin_item_stageable(it, &tight, &pack, &alignment) ||
+            img->linear || (img->placed && (!img->pool || !img->poollen)) || img->sparse || img->bpp != 4 ||
+            img->mips > 1 || img->layers > 1 || !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+            img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+            (i && img->img == images[0]->img))
+            return NVMTL_SURFACE_UPLOAD_FALLBACK;
+        switch (img->fmt) {
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+            case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: break;
+            default: return NVMTL_SURFACE_UPLOAD_FALLBACK;
+        }
+        images[i] = img;
+        bases[i] = it->base;
+        pitches[i] = it->row_bytes;
+        spans[i] = it->bytes;
+    }
+    for (unsigned i = 0; i < count; ++i) nvmtl_vk_image_upload_barrier(images[i]);
+    return nvmtl_vk_image_write_host_planes_async(q, images, bases, pitches, spans, count);
+}
+
 int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc)
 {
     if (!items || !count || count > 64u) return -1;

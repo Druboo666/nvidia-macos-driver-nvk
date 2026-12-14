@@ -1383,7 +1383,10 @@ static void nvmtl_gsub_ahead_pass1(void) {
     return YES;
 }
 - (void)nvmtlSubmitWithEvents {
+    const BOOL measureCommit = nvmtl_compositor_wait_trace_enabled();
+    const uint64_t start = measureCommit ? mach_absolute_time() : 0;
     nvmtl_flush_surfin_batch(self);
+    const uint64_t uploaded = measureCommit ? mach_absolute_time() : 0;
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];
@@ -1398,7 +1401,9 @@ static void nvmtl_gsub_ahead_pass1(void) {
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
+    const uint64_t beforeMarks = measureCommit ? mach_absolute_time() : 0;
     nvmtl_ws_mark_pending(self);
+    const uint64_t afterMarks = measureCommit ? mach_absolute_time() : 0;
     _scheduleAfterPublish = nvmtl_surface_schedule_after_publish(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
@@ -1406,6 +1411,14 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
         nvmtl_pump_buffers();
+    }
+    if (measureCommit) {
+        const uint64_t end = mach_absolute_time();
+        os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+            "event=ws_commit pid=%{public}d cb=%{public}llx upload_ticks=%{public}llu seal_ticks=%{public}llu mark_ticks=%{public}llu publish_ticks=%{public}llu",
+            getpid(), nvmtl_global_trace_id(self), (unsigned long long)(uploaded - start),
+            (unsigned long long)(beforeMarks - uploaded), (unsigned long long)(afterMarks - beforeMarks),
+            (unsigned long long)(end - afterMarks));
     }
 }
 @end

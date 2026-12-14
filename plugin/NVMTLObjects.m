@@ -3735,6 +3735,22 @@ static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t) 
     }
 }
 
+static BOOL nvmtl_ws_snapshot_enabled(void) {
+    if (!g_process_is_windowserver) return NO;
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("NVMTL_WS_SNAPSHOT");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+static BOOL nvmtl_ws_snapshot_candidate(NVMTLTexture *r) {
+    return r && r->_surf && !r->_vramOn && !r->_surfaceLinear.img && !r->_plane &&
+           r->_usage == MTLTextureUsageShaderRead && IOSurfaceGetPlaneCount(r->_surf) <= 1;
+}
+
 void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
     if (!cb || !cb->_surfInPending.count) return;
     NSMutableArray *pending = cb->_surfInPending;
@@ -3812,9 +3828,32 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
                 nitems++;
             }
         }
+        BOOL submissionFailed = NO;
         if (nitems) {
-            (void)nvmtl_vk_image_write_host_batch(&cb->_queue->_q, items, nitems, per_rc);
-            for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = per_rc[j];
+            const BOOL observe = nvmtl_compositor_wait_trace_enabled();
+            const BOOL snapshots = nvmtl_ws_snapshot_enabled();
+            BOOL eligible = (snapshots || observe) && nitems <= 2;
+            for (unsigned j = 0; eligible && j < nitems; ++j)
+                eligible = nvmtl_ws_snapshot_candidate(texs[item_slot[j]]);
+            const uint64_t begin = observe ? mach_absolute_time() : 0;
+            const int result = snapshots && eligible
+                ? nvmtl_vk_ws_snapshot_batch(&cb->_queue->_q, items, nitems)
+                : NVMTL_SURFACE_UPLOAD_FALLBACK;
+            if (result == NVMTL_SURFACE_UPLOAD_FALLBACK) {
+                (void)nvmtl_vk_image_write_host_batch(&cb->_queue->_q, items, nitems, per_rc);
+                for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = per_rc[j];
+            } else {
+                submissionFailed = result != NVMTL_SURFACE_UPLOAD_QUEUED;
+                for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = result;
+            }
+            if (observe) {
+                const uint64_t end = mach_absolute_time();
+                os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+                    "event=ws_upload pid=%{public}d cb=%{public}llx count=%{public}u width=%{public}u height=%{public}u shared=%{public}u private_read=%{public}u enabled=%{public}u result=%{public}d ticks=%{public}llu",
+                    getpid(), nvmtl_global_trace_id(cb), nitems, items[0].img->w, items[0].img->h,
+                    (unsigned)texs[item_slot[0]]->_vramOn, (unsigned)eligible, (unsigned)snapshots,
+                    result, (unsigned long long)(end - begin));
+            }
         }
         for (unsigned k = 0; k < chunk; k++) {
             NVMTLTexture *r = texs[k];
@@ -3830,7 +3869,7 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
             }
             if (!locked[k]) continue;
             int rc = slot_rc[k];
-            if (rc) {
+            if (rc && !submissionFailed) {
                 const uint32_t savedLayout = r->_i.layout;
                 rc = (bases[k] && rows[k]) ? nvmtl_vk_image_write(r->_q, &r->_i, bases[k], rows[k]) : -1;
                 r->_i.layout = savedLayout;
@@ -3852,6 +3891,7 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
             if (r->_vramOn && !r->_surfaceLinear.img) nvmtl_vram_tag_set(r->_surf, r->_plane, seeds[k]);
         }
         while (nmons) objc_sync_exit(mons[--nmons]);
+        if (submissionFailed) return;
     }
 }
 
