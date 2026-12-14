@@ -181,3 +181,34 @@ On PCI 2206 with NVDEC C7B0, `python3 tools/video/test_main10_gpu_clear.py
 --overlay-root CODEC` exercises the materialized code on the GPU. It checks
 all 21 regions and both boundaries of every allocation. The test needs
 approximately 453 MiB of free video memory and two host staging buffers.
+
+## Optional output pool for local Main10 playback
+
+With local references enabled, `NVMTL_MAIN10_POOL_CACHE=1` allows a direct
+client requesting only Core Animation compatibility to use a decoder-owned
+video-range P010 output pool. A clean, drained decoder can park one pool
+per process for up to 250 ms. A subsequent open must match both the format
+description and the normalized Core Video pixel-buffer attributes. Explicit
+pixel formats and scaled or full-range requests keep their existing paths.
+The cache excludes the VideoToolbox services, WindowServer and WebKit GPU
+processes. `NVDEC_MAIN10_POOL_CACHE=0` overrides the setting locally.
+
+The private pool uses a 24-buffer allocation threshold. If a checkout fails
+the decoder tries the session pool. Each recycled picture still passes
+through the P010 marker check and normal upload-fence lifetime tracking.
+The existing WindowServer mapping budget is unchanged.
+
+Use `python3 tools/video/test_main10_output_pool.py` to exercise the client,
+format, lifetime and expiry checks. To check held pictures on hardware,
+build the probe below and use a Main10 clip with at least two keyframes,
+each followed by at least 31 samples. Compare the printed timestamps and
+plane hashes with an unmodified reference decoder.
+
+```sh
+clang -O2 -fobjc-arc -Wno-deprecated-declarations tools/video/vt_main10_pool_holds.m \
+  -framework Foundation -framework AVFoundation -framework CoreMedia \
+  -framework CoreVideo -framework VideoToolbox -framework IOSurface \
+  -o /tmp/vt_main10_pool_holds
+NVDEC_MAIN10_POOL_CACHE=1 NVDEC_MAIN10_LOCAL=1 NVENCVT_LOG=1 HOLD_FRAMES=30 \
+  /tmp/vt_main10_pool_holds NEW/libnvencvt.dylib clip.mov
+```
