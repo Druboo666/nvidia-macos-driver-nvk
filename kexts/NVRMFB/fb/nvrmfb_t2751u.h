@@ -111,6 +111,35 @@ static inline void nvrmT2751UClock(Timing &t, bool exact, bool trim = false)
 }
 
 template <class Detail>
+static inline bool nvrmT2751UTrimRaster(const Detail &d)
+{
+    return d.pixelClock == kT2751UTrimClock &&
+        d.horizontalActive == 3840 && d.horizontalBlanking == 160 &&
+        d.horizontalSyncOffset == 48 && d.horizontalSyncPulseWidth == 32 &&
+        d.verticalActive == 2160 && d.verticalBlanking == 62 &&
+        d.verticalSyncOffset == 3 && d.verticalSyncPulseWidth == 5 &&
+        (d.horizontalSyncConfig & 1) && !(d.verticalSyncConfig & 1) &&
+        !(d.signalConfig & ~1u);
+}
+
+template <class Detail>
+static inline bool nvrmT2751UMeasuredVbl(Detail &d)
+{
+    if (!nvrmT2751UTrimRaster(d) || d.minPixelClock != d.pixelClock ||
+        d.maxPixelClock != d.pixelClock) return false;
+    d.minPixelClock = d.maxPixelClock = kT2751UClock60;
+    return true;
+}
+
+template <class Detail>
+static inline void nvrmT2751URestoreVblInput(Detail &d)
+{
+    if (nvrmT2751UTrimRaster(d) && d.minPixelClock == kT2751UClock60 &&
+        d.maxPixelClock == kT2751UClock60)
+        d.minPixelClock = d.maxPixelClock = d.pixelClock;
+}
+
+template <class Detail>
 static inline bool nvrmT2751UDetail(Detail &d, bool exact, bool trim = false)
 {
     const unsigned active = trim ? kT2751UTrimClock : kT2751UClock60;

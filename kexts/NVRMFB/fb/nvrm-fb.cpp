@@ -5645,6 +5645,9 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
         if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) { bad++; continue; }
         nvu_copy(&fDT[n++], data->getBytesNoCopy(), sizeof(IODetailedTimingInformationV2));
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
+#if defined(NVRMFB_T2751U_VBL_CALIBRATION) && NVRMFB_T2751U_VBL_CALIBRATION
+        if (fT2751UAttempted && !fHead && !fIndex) nvrmT2751URestoreVblInput(fDT[n - 1]);
+#endif
         if (fT2751UAttempted) nvrmT2751UDetail(fDT[n - 1], fT2751UActive, fT2751UTrimmed);
 #endif
     }
@@ -5809,6 +5812,13 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
 {
     if (!info) return kIOReturnUnsupportedMode;
     const bool rotated = fRotationEnabled && (fTransform & kIOScaleRotateFlags) != 0;
+#if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60 && defined(NVRMFB_T2751U_VBL_CALIBRATION) && NVRMFB_T2751U_VBL_CALIBRATION
+    const bool calibrated = fT2751UAttempted && fT2751UActive && fT2751UTrimmed &&
+        mode == fCurId && !fIndex && !fHead && !rotated && !fInternal && !fStandby &&
+        !fDpyLost && !fHeadSlept && !fHidden && !fConsoleAperture && !fSurActive &&
+        !fSurBuilding && !fVrrOn && !fHdrActive && !fSubmissionFaulted &&
+        nvrmT2751UTiming(fMode.timings, true, true);
+#endif
     if (mode != kModeId) {
         const bool grouped = inSurroundMode(mode);
         int i = grouped ? -1 : dtIndex(mode);
@@ -5826,6 +5836,9 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive;
         }
         info->flags = kIODetailedTimingValid | ((d.horizontalScaled && d.verticalScaled) ? kIOScalingInfoValid : 0);
+#if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60 && defined(NVRMFB_T2751U_VBL_CALIBRATION) && NVRMFB_T2751U_VBL_CALIBRATION
+        if (calibrated && !grouped) nvrmT2751UMeasuredVbl(d);
+#endif
         nvu_copy(&info->detailedInfo.v2, &d, sizeof d);
         return kIOReturnSuccess;
     }
@@ -5845,6 +5858,9 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             d.detailedTimingModeID = (UInt32)kModeId;
             info->flags = kIODetailedTimingValid;
             if (rotated) { d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive; info->flags |= kIOScalingInfoValid; }
+#if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60 && defined(NVRMFB_T2751U_VBL_CALIBRATION) && NVRMFB_T2751U_VBL_CALIBRATION
+            if (calibrated) nvrmT2751UMeasuredVbl(d);
+#endif
             nvu_copy(&info->detailedInfo.v2, &d, sizeof d);
             FBLOG("getTimingInfoForDisplayMode(%d) -> detailed %ux%u pclk %u Hz total %ux%u (%u mHz)", (int)mode,
                   t.hVisible, t.vVisible, t.pixelClockHz, t.hTotal, t.vTotal, t.refreshRate);
