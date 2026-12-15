@@ -263,6 +263,8 @@ static BOOL nvmtl_ws_surface_wait(void) {
 // ABI is available) one producer epoch membership per eligible BGRA surface.
 @interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early;
     NSMutableDictionary *writerGroups, *writerMembers;
+    uint32_t singleID;
+    NVMTLTexture *singleDirty;
 } @end
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
@@ -450,10 +452,11 @@ static void nvmtl_ws_group_ready_locked(NVMTLWSWriterGroupMember *member, BOOL s
 static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled, BOOL successful) {
     NSNumber *n = @(sid);
     @synchronized (nvmtl_ws_lock()) {
-        if (![holds->ids containsObject:n]) return;
+        if (holds->singleID ? holds->singleID != sid : ![holds->ids containsObject:n]) return;
         NVMTLWSWriterGroupMember *member = holds->writerMembers[n];
         if (member) nvmtl_ws_group_ready_locked(member, successful);
-        [holds->ids removeObject:n];
+        if (holds->singleID) __atomic_store_n(&holds->singleID, 0, __ATOMIC_RELEASE);
+        else [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
         if (member && !member->surfaceReleased) {
             member->surfaceReleased = YES;
@@ -636,6 +639,29 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
     }
     return ok;
 }
+static BOOL nvmtl_ws_single_surface_on(void);
+static BOOL nvmtl_ws_mark_single(NVMTLCommandBuffer *cb) {
+    if (!nvmtl_ws_single_surface_on() || cb->_parts.count != 1) return NO;
+    NVMTLSubmissionPart *part = cb->_parts.firstObject;
+    if (![part isKindOfClass:[NVMTLSubmissionPart class]] || part->surfaceCopyRecorded ||
+        part->surfaces.count != 1 || !nvmtl_ws_surface_wait() || nvmtl_frame_trace_enabled()) return NO;
+    NVMTLTexture *texture = part->surfaces.anyObject;
+    if (!texture || texture->_parent || !texture->_surf || !texture->_vramOn || texture->_surfaceLinear.img) return NO;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(texture->_surf);
+    if (!sid) return NO;
+    NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
+    if (!holds) return NO;
+    holds->early = YES;
+    holds->singleID = sid;
+    if (!nvmtl_vk_surface_dirty(sid, (uint32_t)texture->_plane)) holds->singleDirty = texture;
+    @synchronized (nvmtl_ws_lock()) {
+        if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
+        [nvmtl_ws_pending_holds addObject:@(sid)];
+        nvmtl_ws_mark(sid, YES);
+    }
+    objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
 // Commit, OUTSIDE the command-buffer class lock and before the pending-write records are stamped: the surfaces this
 // command buffer writes are marked pending in the kernel before commit returns, so WindowServer's swap that follows finds
 // the marks; with the early ordering their shared VRAM is first marked newest.
@@ -654,7 +680,7 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
 // at 90 frames a second.
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
-    if (!nvmtl_ws_kernel_waits()) return;
+    if (!nvmtl_ws_kernel_waits() || nvmtl_ws_mark_single(cb)) return;
     NSMutableSet *ids = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
@@ -744,14 +770,15 @@ static BOOL nvmtl_ws_publish_single(NVMTLCommandBuffer *cb, NSUInteger index, NV
     if (!holds || !holds->early || holds->writerMembers || holds->writerGroups) return NO;
     NVMTLTexture *texture = part->surfaces.anyObject;
     if (!texture || texture->_parent || !texture->_surf || !texture->_vramOn || texture->_surfaceLinear.img ||
-        ![holds->dirtied containsObject:texture]) return NO;
+        (holds->singleDirty != texture && ![holds->dirtied containsObject:texture])) return NO;
     const uint32_t sid = (uint32_t)IOSurfaceGetID(texture->_surf);
     if (!sid) return NO;
     NSNumber *key = @(sid);
     @synchronized (nvmtl_ws_lock()) {
-        if (holds->ids.count != 1 || ![holds->ids containsObject:key] ||
+        if ((holds->singleID ? holds->singleID != sid : holds->ids.count != 1 || ![holds->ids containsObject:key]) ||
             [nvmtl_ws_pending_holds countForObject:key] != 1 || nvmtl_ws_deferred[key] || nvmtl_ws_writer_groups[key]) return NO;
-        [holds->ids removeObject:key];
+        if (holds->singleID) __atomic_store_n(&holds->singleID, 0, __ATOMIC_RELEASE);
+        else [holds->ids removeObject:key];
         [nvmtl_ws_pending_holds removeObject:key];
         nvmtl_ws_mark(sid, NO);
     }
@@ -789,7 +816,7 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
         }
         NVMTLWSWriterGroupMember *member = holds->writerMembers[@(sid)];
         // defer before the release below, so the release that turns out to be the last one publishes it
-        nvmtl_ws_defer(cb, index, t, [holds->dirtied containsObject:t], sid, !later, member);
+        nvmtl_ws_defer(cb, index, t, holds->singleDirty == t || [holds->dirtied containsObject:t], sid, !later, member);
         if (!later) {
             nvmtl_ws_group_note_final_part(member, cb, index, part);
             if (count < localReleases) last[count++] = sid;
@@ -809,7 +836,8 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     if (!holds) return;
     NSArray *ids = nil;
     @synchronized (nvmtl_ws_lock()) {
-        if (holds->ids.count) ids = holds->ids.allObjects;
+        if (holds->singleID) ids = @[@(holds->singleID)];
+        else if (holds->ids.count) ids = holds->ids.allObjects;
     }
     NSMutableArray *settled = ids.count ? [NSMutableArray new] : nil;
     for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled, NO);
@@ -1054,9 +1082,12 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
                 (policy == 2 || IOSurfaceGetPlaneCount(r->_surf) > 1))) return YES;
             continue;
         }
-        if (!r->_vramOn || !holds || !holds->early ||
-            ![holds->ids containsObject:@(IOSurfaceGetID(r->_surf))] ||
-            ![holds->dirtied containsObject:s]) return YES;
+        if (!r->_vramOn || !holds || !holds->early) return YES;
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+        const uint32_t single = __atomic_load_n(&holds->singleID, __ATOMIC_ACQUIRE);
+        if (single) {
+            if (single != sid || holds->singleDirty != s) return YES;
+        } else if (![holds->ids containsObject:@(sid)] || ![holds->dirtied containsObject:s]) return YES;
     }
     return NO;
 }

@@ -24,7 +24,7 @@ static unsigned IOSurfaceGetPlaneCount(Surface *s) { return s->planes; }
 @implementation NVMTLSubmissionPart @end
 @interface NVMTLCommandBuffer : NSObject { @public NSArray *_parts; NVMTLTexture *_present; } @end
 @implementation NVMTLCommandBuffer @end
-@interface NVMTLSurfaceHolds : NSObject { @public NSSet *ids, *dirtied; BOOL early; } @end
+@interface NVMTLSurfaceHolds : NSObject { @public NSSet *ids, *dirtied; BOOL early; uint32_t singleID; NVMTLTexture *singleDirty; } @end
 @implementation NVMTLSurfaceHolds @end
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
 '''
@@ -64,6 +64,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     holds->ids=[NSSet set]; check(c,YES); holds->ids=[NSSet setWithObject:@11];
     holds->dirtied=[NSSet set]; check(c,YES); // refused early dirty mark must not expose old CPU pixels
     holds->dirtied=[NSSet setWithObject:shared];
+    holds->ids=nil;holds->dirtied=nil;holds->singleID=11;holds->singleDirty=shared;
+    check(c,NO);
+    holds->singleID=12;check(c,YES);
+    holds->singleID=11;holds->singleDirty=nil;check(c,YES);
+    holds->singleDirty=texture(shared->_surf,YES);check(c,YES);
+    holds->singleID=0;holds->singleDirty=shared;check(c,YES);
+    holds->singleDirty=nil;holds->ids=[NSSet setWithObject:@11];holds->dirtied=[NSSet setWithObject:shared];
     NVMTLSubmissionPart *extra=[NVMTLSubmissionPart new]; extra->surfaces=@[nv12];
     c->_parts=[c->_parts arrayByAddingObject:extra]; check(c,YES); // one unfenced output holds the handoff
     c=command(@[shared]); c->_present=shared; check(c,NO);

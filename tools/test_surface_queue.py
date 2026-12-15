@@ -305,6 +305,12 @@ int main(void){@autoreleasepool{
    if(i==8)job->_parts=@[only,[NVMTLSubmissionPart new]];
    [markLog removeAllObjects];surfaceOuts=0;
    COMMIT(job);
+   NVMTLSurfaceHolds *hold=objc_getAssociatedObject(job,nvmtl_ws_marks_key);
+   BOOL compact=active && i!=2 && i!=3 && i!=5 && i!=7 && i!=8;
+   if(compact){
+     assert(hold->singleID==211 && !hold->ids && !hold->dirtied);
+     assert(hold->singleDirty==(i==6?nil:one));
+   }else assert(!hold->singleID && !hold->singleDirty);
    NVMTLCommandBuffer *peer=nil;
    if(i==9||i==10) {
     peer=writer(other,texture(&target));COMMIT(peer);
@@ -354,6 +360,28 @@ int main(void){@autoreleasepool{
    assert(surfaceOuts==2 && !nvmtl_ws_pending_holds.count && !nvmtl_ws_deferred.count);
    assert(([markLog isEqualToArray:@[@"217:1",@"217:0",@"217:1",@"217:0"]]));
    printf("PASS successor marks while publication is blocked outside the handoff lock\n");
+  }
+  if(active) {
+   frameTracing=0;refuseSingle=0;refuseSurfaceOut=0;
+   struct __IOSurface target={227,1};
+   [markLog removeAllObjects];
+   NVMTLTexture *one=texture(&target);
+   NVMTLCommandBuffer *job=writer(q,one);COMMIT(job);
+   NVMTLSurfaceHolds *hold=objc_getAssociatedObject(job,nvmtl_ws_marks_key);
+   assert(hold->singleID==227 && hold->singleDirty==one);
+   nvmtl_surface_finish_writes(job);nvmtl_surface_finish_writes(job);
+   assert(!hold->singleID && !nvmtl_ws_pending_holds.count);
+   assert(([markLog isEqualToArray:@[@"227:1",@"227:0"]]));
+   [markLog removeAllObjects];frameTracing=1;
+   struct __IOSurface duplicate={4,1};
+   NVMTLTexture *otherTexture=texture(&duplicate);
+   NVMTLCommandBuffer *traced=writer(q,otherTexture);COMMIT(traced);
+   hold=objc_getAssociatedObject(traced,nvmtl_ws_marks_key);
+   assert(!hold->singleID && [hold->ids containsObject:@4] && [hold->dirtied containsObject:otherTexture]);
+   nvmtl_surface_finish_writes(traced);
+   assert(!nvmtl_ws_pending_holds.count);
+   frameTracing=0;
+   printf("PASS inline hold cancellation, duplicate cleanup and traced fallback\n");
   }
   printf("PASS single surface %d: fallback, prior owners, trace, refusal, exact release\n",active);
  }
@@ -406,6 +434,10 @@ stamp=commit.index('nvmtl_surface_register_writes(self);')
 assert first_lock_end<marks<second_lock<stamp, 'commit order: (class lock) seal, (unlocked) kernel marks, (class lock) records'
 assert commit.index('_commitMarking = YES')<first_lock_end and second_lock<commit.index('_commitMarking = NO'), 'no submit-ahead while marking'
 assert commit.count('nvmtl_vk_surface_dirty')==0
+single=function(source,'static BOOL nvmtl_ws_mark_single(')
+assert single.index('nvmtl_vk_surface_dirty(')<single.index('@synchronized (nvmtl_ws_lock())')<single.index('nvmtl_ws_mark(sid, YES)')
+assert single.count('nvmtl_vk_surface_dirty(')==1 and single.count('nvmtl_ws_mark(sid, YES)')==1
+assert 'nvmtl_frame_trace_enabled()' in single and 'part->surfaces.count != 1' in single
 pend=source[source.index('static void nvmtl_ws_mark_pending('):]
 pend=pend[:pend.index('\n}\n')]
 assert pend.index('nvmtl_vk_surface_dirty(')<pend.index('nvmtl_ws_mark(n.unsignedIntValue, YES)'), 'VRAM marks before pending marks'
