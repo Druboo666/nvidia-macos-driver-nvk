@@ -8,7 +8,7 @@ parser.add_argument('--sanitizer',choices=('address','thread'),default='address'
 args=parser.parse_args()
 s=(repo/'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 declarations=s[s.index('static int gSurfGpuOn ='):s.index('static IOLock *gSurfTransitionLock;')]
-pieces=['static void nvSurfPendOverflowReapLocked()', 'static void nvSurfPendOverflowAddLocked(', 'static bool nvSurfPendOverflowRemoveLocked(', 'static bool nvSurfMarkIf(', 'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{','static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS\n{']
+pieces=['static bool nvSurfOtherSleeping(','static void nvSurfPendOverflowReapLocked()', 'static void nvSurfPendOverflowAddLocked(', 'static bool nvSurfPendOverflowRemoveLocked(', 'static bool nvSurfMarkIf(', 'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{','static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS\n{']
 operations='\n'.join(method(s,k) for k in pieces)
 program=r'''
 #include <cassert>
@@ -29,6 +29,7 @@ struct IOLock {std::mutex m;};
 static IOLock lock,transition;
 static IOLock *nvSurfLock(){return &lock;}
 static IOLock *nvSurfTransitionLock(){return &transition;}
+static bool IOLockTryLock(IOLock *l){return l->m.try_lock();}
 static void IOLockLock(IOLock *l){l->m.lock();}
 static void IOLockUnlock(IOLock *l){l->m.unlock();}
 static void OSAddAtomic64(SInt64 d,SInt64 *p){__atomic_fetch_add(p,d,__ATOMIC_RELAXED);}
@@ -79,7 +80,26 @@ static void fresh(){
     sleeps=0;wakes=0;
 }
 int main(){
+    assert(!nvSurfOtherSleeping(1));
     gSurfPendLock=&lock;
+    fresh();setMode(1);
+    mark(17,true);assert(!nvSurfOtherSleeping(2));
+    std::thread peer([]{assert(nvSurfWaitReady(17,true));});
+    until(1);
+    assert(!nvSurfOtherSleeping(0) && !nvSurfOtherSleeping(17) && !nvSurfOtherSleeping(273));
+    assert(nvSurfOtherSleeping(2));
+    IOLockLock(&lock);
+    std::thread blocked([]{assert(!nvSurfOtherSleeping(2));});
+    blocked.join();
+    gSurfPendOverflowUnknownUntil=3000;
+    IOLockUnlock(&lock);
+    assert(!nvSurfOtherSleeping(2));
+    IOLockLock(&lock);gSurfPendOverflowUnknownUntil=0;IOLockUnlock(&lock);
+    setMode(0);assert(!nvSurfOtherSleeping(2));setMode(1);
+    ticks+=3000000000ull;assert(!nvSurfOtherSleeping(2));ticks-=3000000000ull;
+    mark(17,false);peer.join();
+    assert(!nvSurfOtherSleeping(2));
+    puts("PASS distinct GPU waiter required, lock contention, same bucket, disabled policy and overflow decline");
     for(int mode=0;mode<2;mode++){
         fresh();setMode(mode);
         const auto prior=gCntSurfAgain;

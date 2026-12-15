@@ -1974,9 +1974,16 @@ static int gIopCopyRetry = NVACCEL_BUFFERED_RETRY_DEFAULT;
 static int gIopCopyRetry;
 #endif
 static SInt64 gCntIopCopyGpuDeferred, gCntIopCopyFbBusy;
+static SInt64 gCntIopCopyPeerCheck, gCntIopCopyPeer, gCntIopCopyPeerOk, gCntIopCopyPeerLateOk, gCntIopCopyPeerBusy, gCntIopCopyPeerExpired;
 static SInt64 gCntIopCopyFirstLate, gCntIopCopyRearmLate, gCntIopCopyLimit, gCntIopCopyDeep, gCntIopCopyDeepOk, gCntIopCopyDeadline, gCntIopCopyRearms;
 static SInt64 gCntIopCopyDeferred, gCntIopCopyRecovered, gCntIopCopyExpired, gCntIopCopyRejected, gCntIopCopyOverlap;
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "0 = synchronous, 1 = retry contended VRAM copies, 2 = also defer pending GPU waits, 3 = pace late lock retries within the original deadline");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "0 = synchronous, 1 = retry contended VRAM copies, 2 = also defer pending GPU waits, 3 = pace late lock retries within the original deadline, 4 = space the last three attempts across a concurrent GPU wait");
+NVACCEL_CNT(nvaccel_iop_copy_peer_check, gCntIopCopyPeerCheck, "copies reaching the concurrent GPU waiter check");
+NVACCEL_CNT(nvaccel_iop_copy_peer, gCntIopCopyPeer, "contended copies extended while another surface has a GPU waiter");
+NVACCEL_CNT(nvaccel_iop_copy_peer_ok, gCntIopCopyPeerOk, "extended copies accepted by the framebuffer");
+NVACCEL_CNT(nvaccel_iop_copy_peer_late_ok, gCntIopCopyPeerLateOk, "extended copies accepted from callbacks starting after the ordinary deadline");
+NVACCEL_CNT(nvaccel_iop_copy_peer_busy, gCntIopCopyPeerBusy, "extended copies receiving a busy framebuffer result");
+NVACCEL_CNT(nvaccel_iop_copy_peer_expired, gCntIopCopyPeerExpired, "extended copies expiring after the last attempt or deadline");
 NVACCEL_CNT(nvaccel_iop_copy_gpu_deferred, gCntIopCopyGpuDeferred, "contended VRAM copies deferred before the GPU wait");
 NVACCEL_CNT(nvaccel_iop_copy_fb_busy, gCntIopCopyFbBusy, "framebuffer reported busy on retry, including copies queued for a later latch");
 NVACCEL_CNT(nvaccel_iop_copy_contended, gCntIopCopyContended, "buffered VRAM copies that found the accelerator lock busy on first lookup");
@@ -3941,6 +3948,26 @@ static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s,
     const IOReturn result = fb->callPlatformFunction(present, false, &request, trace, nullptr, nullptr);
     present->release();
     return result;
+}
+
+static bool nvSurfOtherSleeping(unsigned id)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l || !id || !nvSurfScoped() || !IOLockTryLock(l)) return false;
+    bool other = false;
+    if (gSurfGpuOn && gSurfSleepCount && !gSurfPendOverflowUnknownUntil) {
+        const unsigned slot = id & (kSurfCommon - 1);
+        const uint64_t now = mach_absolute_time();
+        for (const auto &entry : gSurfPend) {
+            const unsigned bucket = entry.id & (kSurfCommon - 1);
+            if (entry.id && entry.stale > now && bucket != slot && gSurfSleepers[bucket]) {
+                other = true;
+                break;
+            }
+        }
+    }
+    IOLockUnlock(l);
+    return other;
 }
 
 #include "nvaccel_copy_retry.h"

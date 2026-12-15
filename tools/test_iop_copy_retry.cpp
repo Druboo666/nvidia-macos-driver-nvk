@@ -22,6 +22,9 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns=t; }
 static void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *t) { *t = ticks + n*scale; }
 static bool pending[3], held, dirty=true, changed, neverReady;
 static unsigned gpuWaits, unlocks;
+static SInt64 gCntIopCopyPeerCheck, gCntIopCopyPeer, gCntIopCopyPeerOk, gCntIopCopyPeerLateOk, gCntIopCopyPeerBusy, gCntIopCopyPeerExpired;
+static bool peerWaiting;
+static bool nvSurfOtherSleeping(unsigned id) { assert(id && id<3); return peerWaiting; }
 static SInt64 gCntIopCopyFirstLate, gCntIopCopyRearmLate, gCntIopCopyLimit, gCntIopCopyDeep, gCntIopCopyDeepOk, gCntIopCopyDeadline, gCntIopCopyRearms;
 static SInt64 gCntIopCopyFbBusy, gCntIopCopyGpuDeferred, gCntIopCopyContended;
 static uint64_t nvSurfCopyState(unsigned id, bool *out) {
@@ -320,4 +323,107 @@ int main() {
     assert(gCntIopCopyRejected==savedRejected+2);
     check();
     std::puts("PASS paced retry respects the deadline, stale epochs and one completion per transaction");
+    auto competing = [&](int mode, unsigned head, unsigned holdUs, uint64_t lag, bool peer) {
+        gIopCopyRetry=mode;
+        peerWaiting=peer;
+        const uint64_t start=ticks;
+        const auto ok=gCntIopCopyRecovered;
+        const auto marked=gCntIopCopyPeer;
+        const auto attempts=submits;
+        lockedThrough=start+uint64_t(holdUs)*1000;
+        assert(arm(head));
+        auto &slot=gIopCopyRetrySlots[head];
+        unsigned callbacks=0;
+        do {
+            auto *c=slot.call;
+            assert(c->queued && ++callbacks<=12);
+            auto bound=slot.extended?slot.peerDeadline:slot.deadline;
+            assert(bound<=start+12000000 && c->when<bound);
+            ticks=c->when+lag;
+            auto count=submits;
+            run(head);
+            if(ticks>=bound)assert(count==submits);
+        }while(nvAccelCopyInFlight(p+head));
+        assert(submits-attempts<=12);
+        if(!peer || mode!=4)assert(gCntIopCopyPeer==marked);
+        if(ok<gCntIopCopyRecovered)assert(ticks>=lockedThrough && ticks-start<12000000);
+        lockedThrough=0;
+        check();
+        return ok<gCntIopCopyRecovered;
+    };
+    for(unsigned us=0;us<=12000;us++){
+        const bool fixed=competing(3,us&1,us,0,true);
+        assert(fixed==(us<=3600));
+        assert(fixed==competing(4,us&1,us,0,false));
+        assert(competing(4,us&1,us,0,true)==(us<=11600));
+    }
+    assert(gCntIopCopyPeerOk && gCntIopCopyPeerLateOk==8000 && gCntIopCopyPeerExpired==400);
+    assert(gCntIopCopyPeer==gCntIopCopyPeerOk+gCntIopCopyPeerExpired);
+    std::puts("PASS 12001 lock durations on both heads with and without a second GPU waiter, 12 attempts maximum");
+    for(unsigned lag=0;lag<=4000;lag++){
+        assert(!competing(4,lag&1,12500,lag*1000ull,true));
+        assert(!competing(4,lag&1,4200,lag*1000ull,false));
+    }
+    std::puts("PASS 4001 callback delays cannot start work beyond either deadline");
+    for(unsigned trial=0;trial<4096;++trial){
+        const unsigned h=trial&1;
+        const auto before=submits;
+        const auto origin=ticks;
+        gIopCopyRetry=4;
+        peerWaiting=true;
+        assert(arm(h));
+        auto &slot=gIopCopyRetrySlots[h];
+        lockMiss[h+1]=12;
+        unsigned n=0;
+        while(nvAccelCopyInFlight(p+h)){
+            auto *q=slot.call;
+            const uint64_t boundary=origin+(slot.extended?12000000:4000000);
+            assert(q->queued && q->when<boundary && ++n<=12);
+            random=random*1664525u+1013904223u;
+            ticks=q->when+random%(n<=9?110000:1600000);
+            peerWaiting=n<=9 || (random&4);
+            const auto previous=submits;
+            run(h);
+            if(ticks>=boundary)assert(previous==submits);
+            if(nvAccelCopyInFlight(p+h))assert(q->when>=ticks+200000);
+        }
+        lockMiss[h+1]=0;
+        assert(submits-before<=12);
+        check();
+    }
+    assert(gCntIopCopyPeer<=gCntIopCopyPeerCheck);
+    std::puts("PASS 4096 varying wake delays and disappearing peers remain bounded");
+    auto extend=[&](unsigned h){
+        gIopCopyRetry=4;
+        peerWaiting=true;
+        assert(arm(h));
+        lockMiss[h+1]=9;
+        for(int i=0;i<9;i++)run(h);
+        assert(nvAccelCopyInFlight(p+h)&&gIopCopyRetrySlots[h].extended);
+    };
+    for(int k=0;k<10;++k) {
+        extend(0);
+        const auto n=submits;
+        if(k==0)++epochs[1];
+        if(k==1)pending[1]=true;
+        if(k==2)gIopCopyRetry=1;
+        if(k==3)gIopCopyRetry=3;
+        if(k==4)tracing=true;
+        if(k==5)f[0].gpu=false;
+        if(k==6)accel.fb[0]=f+1;
+        if(k==7)ticks=gIopCopyRetrySlots[0].peerDeadline;
+        if(k==8)f[0].inactive=true;
+        if(k==9)p[0].inactive=true;
+        run(0);assert(n==submits);
+        pending[1]=tracing=f[0].inactive=p[0].inactive=false;
+        f[0].gpu=true;accel.fb[0]=f;
+        check();
+    }
+    extend(0);peerWaiting=false;lockMiss[1]=1;run(0);
+    assert(gIopCopyRetrySlots[0].call->when==ticks+200000);
+    reply=kIOReturnBusy;run(0);reply=kIOReturnSuccess;
+    assert(gCntIopCopyPeerBusy==1);
+    extend(1);assert(arm(0));run(0);run(1);
+    check();
+    std::puts("PASS post-extension validation, policy transitions, independent heads, disappeared peer and busy framebuffer");
 }
