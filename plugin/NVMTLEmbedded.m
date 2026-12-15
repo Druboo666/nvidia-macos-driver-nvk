@@ -318,14 +318,16 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
         return;
     }
-    const uint8_t fixed = __atomic_load_n(&fn->_bindingFixedSlotPlusOne, __ATOMIC_ACQUIRE);
+    const uint8_t fixed = __atomic_load_n(&fn->_bindingFixedCount, __ATOMIC_ACQUIRE);
     if (fixed) {
-        const uint32_t slot = fixed - 1u;
-        __unsafe_unretained NVMTLSamplerState *sampler = fn->_bindingFixedSampler;
-        nvmtl_vk_parked_samplers_keep(&cb->_c, set, 1u << slot);
-        nvmtl_retain_resource(cb, sampler);
-        if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, &sampler->_s))
-            nvlog("static sampler slot %@: bind FAILED", @(slot));
+        nvmtl_vk_parked_samplers_keep(&cb->_c, set, fn->_bindingFixedMask);
+        for (unsigned i = 0; i < fixed; ++i) {
+            const uint32_t slot = fn->_bindingFixedSlots[i];
+            __unsafe_unretained NVMTLSamplerState *sampler = fn->_bindingFixedSamplers[i];
+            nvmtl_retain_resource(cb, sampler);
+            if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, &sampler->_s))
+                nvlog("static sampler slot %@: bind FAILED", @(slot));
+        }
         return;
     }
     NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
@@ -335,14 +337,25 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
         return;
     }
-    if (!embedded.count && statics.count == 1) {
-        NSArray *pair = statics[0];
-        const uint32_t slot = [pair[0] unsignedIntValue];
-        if (slot < 32) {
-            @synchronized (fn) {
-                if (!__atomic_load_n(&fn->_bindingFixedSlotPlusOne, __ATOMIC_RELAXED)) {
-                    fn->_bindingFixedSampler = pair[1];
-                    __atomic_store_n(&fn->_bindingFixedSlotPlusOne, (uint8_t)(slot + 1u), __ATOMIC_RELEASE);
+    if (!embedded.count && statics.count <= NVMTL_FIXED_SAMPLER_CAPACITY) {
+        @synchronized (fn) {
+            if (!__atomic_load_n(&fn->_bindingFixedCount, __ATOMIC_RELAXED)) {
+                uint8_t slots[NVMTL_FIXED_SAMPLER_CAPACITY];
+                uint32_t mask = 0;
+                unsigned count = 0;
+                for (NSArray *pair in statics) {
+                    const uint32_t slot = [pair[0] unsignedIntValue];
+                    if (slot >= 32) break;
+                    slots[count++] = (uint8_t)slot;
+                    mask |= 1u << slot;
+                }
+                if (count == statics.count) {
+                    for (unsigned i = 0; i < count; ++i) {
+                        fn->_bindingFixedSlots[i] = slots[i];
+                        fn->_bindingFixedSamplers[i] = statics[i][1];
+                    }
+                    fn->_bindingFixedMask = mask;
+                    __atomic_store_n(&fn->_bindingFixedCount, (uint8_t)count, __ATOMIC_RELEASE);
                 }
             }
         }
@@ -458,7 +471,7 @@ void nvmtl_bind_embedded_enc(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction
 {
     NVMTLBuffer *bufs[NVMTL_NBUFAT] = { nil }; NSUInteger offs[NVMTL_NBUFAT] = { 0 };
     if (e && fn && !__atomic_load_n(&fn->_bindingMetadataEmpty, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&fn->_bindingFixedSlotPlusOne, __ATOMIC_ACQUIRE) && nvmtl_embedded_plan(fn).count)
+        !__atomic_load_n(&fn->_bindingFixedCount, __ATOMIC_ACQUIRE) && nvmtl_embedded_plan(fn).count)
         for (NSUInteger i = 0; i < NVMTL_NBUFAT; i++)
             if (e->_baN[i] && e->_baObj[i]) { bufs[i] = e->_baObj[i]; offs[i] = e->_baOff[i]; }
     nvmtl_bind_embedded(cb, set, fn, bufs, offs);

@@ -82,11 +82,14 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 @end
 BOOL nvmtl_p010_windowserver_texture(NVMTLTexture *texture);
 
+enum { NVMTL_FIXED_SAMPLER_CAPACITY = 4 };
 @class NVMTLSamplerState;
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   uint8_t _bindingMetadataEmpty; // Atomic, monotonic cache of empty immutable binding metadata.
-  uint8_t _bindingFixedSlotPlusOne; NVMTLSamplerState *_bindingFixedSampler;
+  uint8_t _bindingFixedCount, _bindingFixedSlots[NVMTL_FIXED_SAMPLER_CAPACITY];
+  uint32_t _bindingFixedMask;
+  NVMTLSamplerState *_bindingFixedSamplers[NVMTL_FIXED_SAMPLER_CAPACITY];
   id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
