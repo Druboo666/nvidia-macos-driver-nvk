@@ -12,11 +12,41 @@ objects = (root / "plugin/NVMTLObjects.m").read_text()
 add_handlers = objects[objects.index("- (void)addCompletedHandler:") : objects.index("- (void)enqueue", objects.index("- (void)addCompletedHandler:"))]
 waits = objects[objects.index("- (void)waitUntilCompleted") : objects.index("- (MTLCommandBufferStatus)status", objects.index("- (void)waitUntilCompleted"))]
 
+submit_start = objects.index("- (BOOL)commitAndWaitUntilSubmitted {")
+submit = objects[submit_start:objects.index("\n- (void)commit {", submit_start)]
 fixture = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
+#include <unistd.h>
+#import <mach/mach_time.h>
+static _Thread_local const void *nvmtl_waiting_submit;
+static _Thread_local dispatch_block_t __strong *nvmtl_ordered_wait;
+static BOOL trace, waitCompletion, raiseOnCommit, failAllocation;
+static unsigned joined;
+static BOOL nvmtl_idle_submit_allowed = YES;
+static BOOL nvmtl_ordered_wait_allowed = YES;
+enum { NVMTL_WS_WAIT_DEFAULT = 0, MTLCommandBufferStatusError = 5 };
+static void nvmtl_ws_configure(void) {}
+static int nvmtl_ws_wait_policy(void) { return NVMTL_WS_WAIT_DEFAULT; }
+static BOOL nvmtl_ws_waits_for_gpu_completion(void) { return waitCompletion; }
+static BOOL nvmtl_compositor_wait_trace_enabled(void) { return trace; }
+static long checkedWait(dispatch_block_t task, dispatch_time_t deadline) {
+    assert(!nvmtl_waiting_submit && !nvmtl_ordered_wait && task && deadline == DISPATCH_TIME_FOREVER);
+    ++joined;
+    long rc = dispatch_block_wait(task, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    assert(!rc);
+    return rc;
+}
+static dispatch_block_t checkedCreate(dispatch_block_flags_t flags, dispatch_block_t body) {
+    if (failAllocation) return nil;
+    return dispatch_block_create(flags,body);
+}
+#define dispatch_block_wait(...) checkedWait(__VA_ARGS__)
+#define dispatch_block_create(...) checkedCreate(__VA_ARGS__)
+#define nvmtl_compositor_wait_trace_cpu(...) ((void)0)
+#define os_log_with_type(...) ((void)0)
 static int nvmtl_cbt_on(void) { return 0; }
 static uint64_t nvmtl_cbt_now(void) { return 0; }
 #define nvmtl_cbt_line(...) ((void)0)
@@ -32,6 +62,7 @@ typedef void (^MTLCommandBufferHandler)(id);
 @public NVMTLCommandQueue *_queue; NSCondition *_completionCondition; dispatch_group_t _callbackGroup, _scheduledGroup;
     NSMutableArray *_handlers, *_scheduledHandlers; BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish; MTLCommandBufferStatus _cbstatus;
     unsigned _nHandlers, _nWait;
+    NVMTLCommandBuffer *_nested;
     uint64_t _cbtSeq, _cbtCreate, _cbtCommit;
     double _legacyKernelStart, _gpuStart, _gpuEnd;
     BOOL _gpuTimingSeen; struct { uint64_t host_after_ns; } _gpuTiming;
@@ -41,8 +72,25 @@ typedef void (^MTLCommandBufferHandler)(id);
 @implementation NVMTLCommandBuffer
 '''
 
+commit = r'''
+- (MTLCommandBufferStatus)status { return _cbstatus; }
+- (void)commit {
+    if (raiseOnCommit) @throw [NSException exceptionWithName:@"test" reason:nil userInfo:nil];
+    if (_nested) assert([_nested commitAndWaitUntilSubmitted]);
+    [self nvmtlMarkScheduled];
+    [self nvmtlFinishCallbacks];
+}
+'''
 checks = r'''
 @end
+static NVMTLCommandBuffer *makeBuffer(NVMTLCommandQueue *q) {
+    NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
+    cb->_queue=q;
+    cb->_completionCondition=[NSCondition new];
+    cb->_callbackGroup=dispatch_group_create();
+    cb->_scheduledGroup=dispatch_group_create();
+    return cb;
+}
 static void waitFor( dispatch_semaphore_t sem) { assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0); }
 int main(void) { @autoreleasepool {
     NVMTLCommandQueue *queue = [NVMTLCommandQueue new];
@@ -75,6 +123,59 @@ int main(void) { @autoreleasepool {
     [second nvmtlMarkScheduled]; [second nvmtlFinishCallbacks];
     [second waitUntilCompleted]; waitFor(done);
     assert(serialOrder.count == 2 && [serialOrder[0] isEqual:@"first"] && [serialOrder[1] isEqual:@"second"]);
+    dispatch_queue_t observer = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    static char key;
+    dispatch_queue_set_specific(queue->_completionQueue, &key, &key, NULL);
+    for (unsigned i=0; i<160; ++i) @autoreleasepool {
+        NVMTLCommandBuffer *unit=makeBuffer(queue);
+        nvmtl_ordered_wait_allowed=(i%7)!=1;
+        waitCompletion=(i%7)==2;
+        failAllocation=(i%7)==3;
+        trace=(i%2)==1;
+        const BOOL callbacks=(i%7)!=4;
+        const BOOL nested=(i%7)==5;
+        __block _Atomic unsigned state=0;
+        if (nested) {
+            unit->_nested=makeBuffer(queue);
+            [unit->_nested addScheduledHandler:^(id unused) {
+                assert(dispatch_get_specific(&key)==&key);
+                assert(atomic_fetch_add(&state,1)==0);
+            }];
+        }
+        unsigned count=callbacks ? i%5+1 : 0;
+        for (unsigned j=0;j<count;j++) {
+            [unit addScheduledHandler:^(id buffer) {
+                assert(dispatch_get_specific(&key)==&key);
+                assert(atomic_fetch_add(&state,1)==j+nested);
+                if ((i&15)==0) usleep(30);
+            }];
+        }
+        [unit addCompletedHandler:^(id buffer) {
+            assert(dispatch_get_specific(&key)==&key);
+            assert(atomic_fetch_add(&state,1)==count+nested);
+        }];
+        dispatch_group_t observers=dispatch_group_create();
+        for (unsigned j=0;j<3;++j) {
+            dispatch_group_async(observers,observer,^{
+                [unit waitUntilScheduled];
+                assert(atomic_load(&state)>=count+nested);
+                [unit waitUntilCompleted];
+                assert(atomic_load(&state)==count+nested+1);
+            });
+        }
+        unsigned before=joined;
+        assert([unit commitAndWaitUntilSubmitted]);
+        assert(atomic_load(&state)>=count+nested);
+        assert(!nvmtl_waiting_submit && !nvmtl_ordered_wait);
+        assert(joined==before+(callbacks && nvmtl_ordered_wait_allowed && !waitCompletion && !failAllocation));
+        assert(!dispatch_group_wait(observers,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
+        assert(atomic_load(&state)==count+nested+1);
+    }
+    raiseOnCommit=YES;
+    @try { [makeBuffer(queue) commitAndWaitUntilSubmitted]; assert(0); }
+    @catch (NSException *error) { assert([error.name isEqualToString:@"test"]); }
+    assert(!nvmtl_waiting_submit && !nvmtl_ordered_wait);
+    printf("PASS ordered wait joins=%u, concurrent observers, nesting, failure and cleanup\n",joined);
     puts("PASS: scheduled/completed waits include callback delivery; queue callback batches preserve submission order");
 } }
 '''
@@ -82,6 +183,6 @@ int main(void) { @autoreleasepool {
 with tempfile.TemporaryDirectory() as directory:
     test = pathlib.Path(directory) / "test.m"
     exe = pathlib.Path(directory) / "test"
-    test.write_text(fixture + dispatch + finish_callbacks + add_handlers + waits + checks)
+    test.write_text(fixture + dispatch + finish_callbacks + add_handlers + waits + submit + commit + checks)
     subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation", str(test), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=20)

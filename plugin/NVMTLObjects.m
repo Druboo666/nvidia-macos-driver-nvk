@@ -10115,13 +10115,16 @@ static void nvmtl_late_present(void) {
     const BOOL observe = nvmtl_compositor_wait_trace_enabled();
     const uint64_t entryMach = observe ? mach_absolute_time() : 0;
     nvmtl_ws_configure();
+    dispatch_block_t ordered = nil;
     if (nvmtl_idle_submit_allowed && !nvmtl_waiting_submit && nvmtl_ws_wait_policy() == NVMTL_WS_WAIT_DEFAULT) {
         nvmtl_waiting_submit = (__bridge const void *)self;
+        if (nvmtl_ordered_wait_allowed) nvmtl_ordered_wait = &ordered;
         @try { [self commit]; }
-        @finally { nvmtl_waiting_submit = NULL; }
+        @finally { nvmtl_ordered_wait = NULL; nvmtl_waiting_submit = NULL; }
     } else [self commit];
     const uint64_t commitReturnMach = observe ? mach_absolute_time() : 0;
     const BOOL waitForCompletion = nvmtl_ws_waits_for_gpu_completion();
+    if (ordered && !waitForCompletion) dispatch_block_wait(ordered, DISPATCH_TIME_FOREVER);
     if (waitForCompletion) [self waitUntilCompleted]; else [self waitUntilScheduled];
     if (observe) {
         nvmtl_compositor_wait_trace_cpu(nvmtl_global_trace_id(self),
@@ -10215,14 +10218,14 @@ static void nvmtl_late_present(void) {
 - (CFTimeInterval)kernelEndTime { return _legacyKernelEnd; }
 - (void)waitUntilCompleted {
     const uint64_t cbt0 = nvmtl_cbt_on() ? nvmtl_cbt_now() : 0;
-    _nWait++; [_completionCondition lock];
+    [_completionCondition lock]; _nWait++;
     while (!_completionReady) [_completionCondition wait];
     [_completionCondition unlock];
     dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
     if (cbt0) nvmtl_cbt_line("W %llu %llu %llu\n", (unsigned long long)_cbtSeq, (unsigned long long)cbt0, (unsigned long long)nvmtl_cbt_now());
 }
 - (void)waitUntilScheduled {
-    _nWait++; [_completionCondition lock];
+    [_completionCondition lock]; _nWait++;
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
     [_completionCondition unlock];
     dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);

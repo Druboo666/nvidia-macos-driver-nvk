@@ -130,6 +130,8 @@ BOOL nvmtl_frame_trace_source_writer_lookup(NVMTLCommandBuffer *consumer, NVMTLT
 // older NVAccel, debug.nvaccel_surface_gpu_on=0) keeps WindowServer's own wait; that answer is re-read every second.
 static _Atomic int nvmtl_ws_marks_on = -1;
 static _Thread_local const void *nvmtl_waiting_submit;
+static _Thread_local dispatch_block_t __strong *nvmtl_ordered_wait;
+static BOOL nvmtl_ordered_wait_allowed;
 static BOOL nvmtl_idle_submit_allowed;
 static _Atomic uint64_t nvmtl_ws_marks_checked;
 enum { NVMTL_WS_WAIT_DEFAULT, NVMTL_WS_WAIT_COMPLETION, NVMTL_WS_WAIT_TRACE_MARKS };
@@ -141,6 +143,8 @@ static void nvmtl_ws_configure(void) {
         nvmtl_ws_process_is_server = process && !strcmp(process, "WindowServer");
         const char *selected = getenv("NVMTL_WS_IDLE_SUBMIT");
         nvmtl_idle_submit_allowed = selected && *selected && process && !strcmp(selected, process);
+        const char *ordered = getenv("NVMTL_WS_ORDERED_WAIT");
+        nvmtl_ordered_wait_allowed = nvmtl_idle_submit_allowed && ordered && !strcmp(ordered, process);
         const char *value = getenv("NVMTL_WS_WAIT_COMPLETION");
         // Preserve the historical presence-means-completion contract for every value except this explicit WindowServer mode.
         nvmtl_ws_policy_value = !value ? NVMTL_WS_WAIT_DEFAULT : !strcmp(value, "trace-marks")
@@ -961,19 +965,35 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
         order = _queue->_callbackOrderQueue;
         target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     }
-    for (NSUInteger i = 0; i < handlers.count; ++i) {
-        dispatch_group_enter(_callbackGroup);
-        if (scheduled) dispatch_group_enter(_scheduledGroup);
-    }
-    dispatch_async(order, ^{
+    const BOOL waiting = scheduled && nvmtl_waiting_submit == (__bridge const void *)self;
+    const BOOL join = waiting && nvmtl_ordered_wait && !*nvmtl_ordered_wait;
+    const uint64_t queued = waiting && nvmtl_compositor_wait_trace_enabled() ? mach_absolute_time() : 0;
+    dispatch_group_enter(_callbackGroup);
+    if (scheduled) dispatch_group_enter(_scheduledGroup);
+    dispatch_block_t batch = ^{
+        const uint64_t running = queued ? mach_absolute_time() : 0;
         dispatch_sync(target, ^{
-            for (MTLCommandBufferHandler handler in handlers) {
-                handler(self);
-                if (scheduled) dispatch_group_leave(self->_scheduledGroup);
-                dispatch_group_leave(self->_callbackGroup);
-            }
+            for (MTLCommandBufferHandler handler in handlers) handler(self);
         });
-    });
+        if (scheduled) dispatch_group_leave(self->_scheduledGroup);
+        dispatch_group_leave(self->_callbackGroup);
+        if (queued) {
+            const uint64_t finished = mach_absolute_time();
+            os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+                "event=ws_schedule pid=%{public}d cb=%{public}llx ordered=%{public}d handlers=%{public}llu queue_ticks=%{public}llu handler_ticks=%{public}llu",
+                getpid(), nvmtl_global_trace_id(self), (int)join, (unsigned long long)handlers.count,
+                (unsigned long long)(running - queued), (unsigned long long)(finished - running));
+        }
+    };
+    if (join) {
+        dispatch_block_t ordered = dispatch_block_create(0, batch);
+        if (ordered) {
+            *nvmtl_ordered_wait = ordered;
+            dispatch_async(order, ordered);
+            return;
+        }
+    }
+    dispatch_async(order, batch);
 }
 - (void)nvmtlMarkScheduled {
     if (_scheduleAfterPublish) return;
