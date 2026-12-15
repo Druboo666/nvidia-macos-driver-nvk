@@ -289,7 +289,15 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
     pending_checks++;
     return cb && [cb->_pendingWrites containsObject:t];
 }
-static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger p) { (void)s; return (uint32_t)(20 + p); }
+static unsigned generationReads, generationBias;
+static NVMTLTexture *invalidateOnRead, *advanceOnRead;
+static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger p) {
+    (void)s;
+    __atomic_add_fetch(&generationReads, 1, __ATOMIC_RELAXED);
+    if (invalidateOnRead) __atomic_store_n(&invalidateOnRead->_surfSynced, NO, __ATOMIC_RELEASE);
+    if (advanceOnRead) __atomic_add_fetch(&advanceOnRead->_surfSeed, 1, __ATOMIC_RELEASE);
+    return (uint32_t)(20 + p + generationBias);
+}
 static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger p, uint32_t seed) { (void)s; (void)p; (void)seed; return 0; }
 static void nvmtl_vram_tag_set(IOSurfaceRef s, NSUInteger p, uint32_t seed) { (void)s; (void)p; (void)seed; }
 static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTexture *companion,
@@ -665,15 +673,34 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(unknown_format->_i.layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     reset_counts();
+    generationReads=0;
     nvmtl_surface_in_for_cb(cb,uv);  // exercise the pair when UV is bound first
     assert(async_uploads==1 && async_planes==2 && sync_uploads==0);
     assert(y->_surfSynced && uv->_surfSynced && y->_surfSeed==surface.seed && uv->_surfSeed==surface.seed);
     assert(y->_surfGen==20 && uv->_surfGen==21);
+    assert(generationReads==2);
+    assert(!nvmtl_p010_current(nil,surface.seed));
+    assert(!nvmtl_p010_current(y,surface.seed+1) && generationReads==2);
+    generationBias=1;
+    assert(!nvmtl_p010_current(y,surface.seed) && generationReads==3);
+    generationBias=0;
+    invalidateOnRead=y;
+    assert(!nvmtl_p010_current(y,surface.seed) && generationReads==4);
+    invalidateOnRead=nil;
+    assert(!nvmtl_p010_current(y,surface.seed) && generationReads==4);
+    y->_surfSynced=YES;
+    advanceOnRead=uv;
+    assert(!nvmtl_p010_current(uv,surface.seed) && generationReads==5);
+    advanceOnRead=nil;
+    uv->_surfSeed=surface.seed;
+    generationReads=0;
     assert(binding_events==0);
     binding_trace_enabled=true;
     reuse_events=0;
     nvmtl_surface_in_for_cb(cb,y);  // the second plane bind for this seed must deduplicate
     assert(async_uploads==1 && sync_uploads==0);
+    assert(generationReads==2);
+    generationReads=0;
     assert(reuse_events==1 && last_reuse_pair);
     assert(binding_events==1 && binding_cb==nvmtl_global_trace_id(cb) &&
         binding_sid==surface.id && binding_seed==surface.seed);
@@ -681,6 +708,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     // A changed IOSurface seed queues a new snapshot and republishes both planes together.
     surface.seed++;
     nvmtl_surface_in_for_cb(cb,uv);
+    assert(generationReads==2);
     assert(async_uploads==2 && async_planes==2 && sync_uploads==0);
     assert(y->_surfSeed==surface.seed && uv->_surfSeed==surface.seed);
     assert(binding_events==2 && binding_seed==surface.seed);

@@ -3436,7 +3436,10 @@ static BOOL nvmtl_p010_plane_source(NVMTLTexture *t, const void **baseOut, size_
     *baseOut = base; *rowOut = row; *availableOut = planeBytes; *offsetOut = offset;
     return YES;
 }
-static BOOL nvmtl_p010_current(NVMTLTexture *t, uint32_t seed, uint32_t generation) {
+static BOOL nvmtl_p010_current(NVMTLTexture *t, uint32_t seed) {
+    if (!t || !__atomic_load_n(&t->_surfSynced, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&t->_surfSeed, __ATOMIC_ACQUIRE) != seed) return NO;
+    const uint32_t generation = nvmtl_vram_gen(t->_surf, (uint32_t)t->_plane);
     return __atomic_load_n(&t->_surfSynced, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&t->_surfSeed, __ATOMIC_ACQUIRE) == seed && t->_surfGen == generation;
 }
@@ -3513,8 +3516,8 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
     if (pair) {
         NVMTLTexture *y = t->_plane == 0 ? t : companion;
         NVMTLTexture *uv = t->_plane == 1 ? t : companion;
-        const BOOL yCurrent = nvmtl_p010_current(y, seed, nvmtl_vram_gen(t->_surf, 0));
-        const BOOL uvCurrent = nvmtl_p010_current(uv, seed, nvmtl_vram_gen(t->_surf, 1));
+        const BOOL yCurrent = nvmtl_p010_current(y, seed);
+        const BOOL uvCurrent = nvmtl_p010_current(uv, seed);
         if (yCurrent && uvCurrent) {
             nvmtl_frame_p010_cache_use(t, seed, YES, "binding_locked_cache", "reused");
             return NVMTL_P010_UPLOAD_HANDLED;
@@ -3527,7 +3530,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
             planes[1] = uv;
             count = 2;
         }
-    } else if (nvmtl_p010_current(t, seed, nvmtl_vram_gen(t->_surf, (uint32_t)t->_plane))) {
+    } else if (nvmtl_p010_current(t, seed)) {
         nvmtl_frame_p010_cache_use(t, seed, NO, "binding_locked_cache", "reused");
         return NVMTL_P010_UPLOAD_HANDLED;
     }
@@ -3632,14 +3635,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
     return NVMTL_P010_UPLOAD_HANDLED;
 }
 static BOOL nvmtl_p010_already_current(NVMTLTexture *t, NVMTLTexture *companion, BOOL pair, uint32_t seed) {
-    if (!t) return NO;
-    const uint32_t generation = nvmtl_vram_gen(t->_surf, (uint32_t)t->_plane);
-    if (!nvmtl_p010_current(t, seed, generation)) return NO;
-    if (pair) {
-        if (!companion) return NO;
-        const uint32_t companionGeneration = nvmtl_vram_gen(companion->_surf, (uint32_t)companion->_plane);
-        if (!nvmtl_p010_current(companion, seed, companionGeneration)) return NO;
-    }
+    if (!nvmtl_p010_current(t, seed) || (pair && !nvmtl_p010_current(companion, seed))) return NO;
     nvmtl_frame_p010_cache_use(t, seed, pair, "binding_cache", "reused");
     return YES;
 }
