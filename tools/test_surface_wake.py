@@ -1,5 +1,5 @@
 from pathlib import Path
-import argparse,os,subprocess,sys,tempfile
+import argparse,os,re,subprocess,sys,tempfile
 repo=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(repo/'tools/rotation'))
 from test_support import method
@@ -7,6 +7,26 @@ parser=argparse.ArgumentParser()
 parser.add_argument('--sanitizer',choices=('address','thread'),default='address')
 args=parser.parse_args()
 s=(repo/'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
+def verify_copy_sysctls(source):
+    names=re.findall(r'NVACCEL_CNT\((nvaccel_iop_copy_\w+),',source)
+    begin=source.index('sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_retry);')
+    end=source.index('#endif',begin)
+    region=source[begin:end]
+    expected={f'nvaccel_iop_copy_peer{k}' for k in ('','_ok','_late_ok','_busy','_expired','_check')}
+    assert expected.issubset(names)
+    for name in set(names)-{'nvaccel_iop_copy_skip','nvaccel_iop_copy_us','nvaccel_iop_copy_unwritten'}:
+        call=f'sysctl_register_oid(&sysctl__debug_{name});'
+        assert names.count(name)==1 and source.count(call)==1 and region.count(call)==1,name
+verify_copy_sysctls(s)
+for suffix in ('','_ok','_late_ok','_busy','_expired','_check'):
+    entry=f'sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer{suffix});'
+    for replacement in ('',entry+entry):
+        try:
+            verify_copy_sysctls(s.replace(entry,replacement))
+        except AssertionError:
+            continue
+        raise AssertionError(entry)
+print('PASS copy retry OID registration with twelve missing and duplicate controls')
 declarations=s[s.index('static int gSurfGpuOn ='):s.index('static IOLock *gSurfTransitionLock;')]
 pieces=['static bool nvSurfOtherSleeping(','static void nvSurfPendOverflowReapLocked()', 'static void nvSurfPendOverflowAddLocked(', 'static bool nvSurfPendOverflowRemoveLocked(', 'static bool nvSurfMarkIf(', 'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{','static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS\n{']
 operations='\n'.join(method(s,k) for k in pieces)

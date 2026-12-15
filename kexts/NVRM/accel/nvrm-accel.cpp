@@ -2956,6 +2956,12 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deep_ok);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deadline);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rearms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_check);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_ok);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_late_ok);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_busy);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_expired);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_expired);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rejected);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_overlap);
