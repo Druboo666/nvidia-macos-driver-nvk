@@ -1803,7 +1803,58 @@ static int nvmtl_vram_keep_oldest_idle(void) {
     return best;
 }
 static void nvmtl_vram_keep_drop(int host, nvk_buffer *vb) { if (host) nvmtl_vk_host_pages_drop(vb); else nvmtl_vk_buffer_destroy(vb); }
-static void nvmtl_vram_keep_release(nvmtl_vram_kept *e) { nvmtl_vram_keep_drop(e->host, &e->vb); if (e->surf) CFRelease(e->surf); }
+static const uint64_t nvmtl_release_budget = UINT64_C(64) << 20;
+enum { NVMTL_RELEASE_SLOTS = 32 };
+static pthread_mutex_t nvmtl_release_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned nvmtl_release_pending;
+static uint64_t nvmtl_release_bytes;
+
+static dispatch_queue_t nvmtl_surface_release_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *process = getprogname();
+        const char *selected = getenv("NVMTL_WS_RELEASE_QUEUE");
+        if (process && !strcmp(selected ?: "WindowServer", process))
+            queue = dispatch_queue_create("nvmtl.iosurface-release",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    return queue;
+}
+
+static void nvmtl_vram_release_owned(IOSurfaceRef surface) {
+    if (!surface) return;
+    dispatch_queue_t queue = nvmtl_surface_release_queue();
+    const size_t size = queue ? IOSurfaceGetAllocSize(surface) : 0;
+    if (size && size <= nvmtl_release_budget) {
+        pthread_mutex_lock(&nvmtl_release_lock);
+        const int accepted = nvmtl_release_pending < NVMTL_RELEASE_SLOTS &&
+                             nvmtl_release_bytes <= nvmtl_release_budget - size;
+        if (accepted) {
+            nvmtl_release_pending++;
+            nvmtl_release_bytes += size;
+        }
+        pthread_mutex_unlock(&nvmtl_release_lock);
+        if (accepted) {
+            dispatch_async(queue, ^{
+                CFRelease(surface);
+                pthread_mutex_lock(&nvmtl_release_lock);
+                nvmtl_release_bytes -= size;
+                nvmtl_release_pending--;
+                pthread_mutex_unlock(&nvmtl_release_lock);
+            });
+            return;
+        }
+    }
+    CFRelease(surface);
+}
+
+static void nvmtl_vram_keep_release(nvmtl_vram_kept *e) {
+    IOSurfaceRef surface = e->surf;
+    e->surf = NULL;
+    nvmtl_vram_keep_drop(e->host, &e->vb);
+    nvmtl_vram_release_owned(surface);
+}
 static void nvmtl_vram_keep_schedule(void);
 static void nvmtl_vram_keep_sweep(void) {
     nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N]; unsigned ng = 0;

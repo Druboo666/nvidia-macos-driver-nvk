@@ -25,6 +25,7 @@ static int threaded;
 #define CFRetain(s) atomic_fetch_add(&(s)->refs, 1)
 #define CFRelease(s) assert(atomic_fetch_sub(&(s)->refs, 1) > 1)
 #define IOSurfaceGetID(s) ((s)->id)
+#define IOSurfaceGetAllocSize(s) ((size_t)4096)
 #define dispatch_after(t, q, b) ((void)atomic_fetch_add(&scheduled, 1))
 static int nvmtl_vk_surface_vram(uint32_t sid, uint32_t plane, size_t need, nvk_buffer *out);
 static void nvmtl_vk_buffer_destroy(nvk_buffer *out);
@@ -175,4 +176,4 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-import-reuse-') as tmp:
     for mb, enabled, args in [('1', '1', []), ('1', '0', ['off']), ('0', '1', ['off']),
                               ('-1', '1', ['invalid']), ('18446744073709551616', '1', ['invalid'])]:
         subprocess.run([str(tmp / 'test'), *args],
-                       env={**os.environ, 'NVMTL_VRAM_KEEP_MB': mb, 'NVMTL_VRAM_KEEP': enabled}, check=True)
+                       env={**os.environ, 'NVMTL_WS_RELEASE_QUEUE':'0', 'NVMTL_VRAM_KEEP_MB': mb, 'NVMTL_VRAM_KEEP': enabled}, check=True)
