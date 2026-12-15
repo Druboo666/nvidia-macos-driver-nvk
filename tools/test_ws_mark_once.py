@@ -74,6 +74,35 @@ int main(void) { @autoreleasepool {
     calls = 0; Holds *wh = [Holds new]; wh->early = YES; run(isolated, wh);
     check(calls == 2 && [wh->dirtied containsObject:v0] && [wh->dirtied containsObject:wide],
           "full plane identity: plane 256 never aliases plane 0 in the per-commit map");
+    for (unsigned count = 1; count <= 12; ++count) {
+        Surf images[12];
+        CB *many = [CB new];
+        many->_parts = [NSMutableArray new];
+        NSMutableSet *expected = [NSMutableSet new];
+        calls = 0;
+        refuse_id = (int)count;
+        for (unsigned i = 0; i < count; ++i) {
+            images[i].id = i+1;
+            NVMTLTexture *a = tex(&images[i], i * 65536u);
+            NVMTLTexture *b = tex(&images[i], i * 65536u);
+            NVMTLSubmissionPart *batch = [NVMTLSubmissionPart new];
+            batch->surfaces = [NSSet setWithObjects:a, b, nil];
+            [many->_parts addObject:batch];
+            if (i+1 != count) [expected unionSet:batch->surfaces];
+        }
+        [many->_parts addObjectsFromArray:[many->_parts copy]];
+        Holds *packed = [Holds new];
+        packed->early = YES;
+        run(many, packed);
+        check(calls == count && packed->dirtied.count == expected.count &&
+              (!expected.count || [packed->dirtied isEqualToSet:expected]),
+              "inline and overflow plane keys remember aliases, repeated parts and refusal");
+        refuse_id = 0;
+        calls = 0;
+        run(many, packed);
+        check(calls == count && packed->dirtied.count == count * 2,
+              "fresh commit recomputes a previously refused plane");
+    }
     printf("%s: %u checks, %u failures\n", errors ? "FAIL" : "PASS", checks, errors);
     return errors ? 1 : 0;
 } }

@@ -278,6 +278,36 @@ int main(void){@autoreleasepool{
   printf("PASS group publication from final shared-VRAM writer, rejected join fallback, failed SurfaceOut, mixed queues and failed submit\n");
  }
 
+ if (half) {
+  for(unsigned count=1;count<=10;count++) @autoreleasepool {
+   frameTracing=0;
+   struct __IOSurface targets[10];
+   NSMutableSet *all=[NSMutableSet new];
+   for(unsigned k=0;k<count;k++){
+    targets[k]=(struct __IOSurface){200+k,1};
+    [all addObject:texture(&targets[k])];
+   }
+   NVMTLCommandBuffer *multi=writer(q,all.anyObject);
+   NVMTLSubmissionPart *head=multi->_parts[0], *tail=[NVMTLSubmissionPart new];
+   head->surfaces=all;tail->surfaces=[NSSet setWithObject:all.anyObject];
+   multi->_parts=@[head,tail];
+   [markLog removeAllObjects];
+   dirtyCalls=0;
+   COMMIT(multi);
+   assert(dirtyCalls==count && markLog.count==count);
+   NSMutableArray *settled=[NSMutableArray new];
+   assert(!nvmtl_ws_part_landed(multi,0,settled).count);
+   assert(nvmtl_ws_pending_holds.count==1 && markLog.count==2*count-1);
+   assert(nvmtl_ws_publish_settled(settled,multi));
+   [settled removeAllObjects];
+   assert(!nvmtl_ws_part_landed(multi,1,settled).count);
+   assert(!nvmtl_ws_pending_holds.count && markLog.count==2*count);
+   assert(nvmtl_ws_publish_settled(settled,multi));
+   nvmtl_surface_finish_writes(multi);
+   assert(!nvmtl_ws_deferred.count && !nvmtl_surface_writers.count && markLog.count==2*count);
+  }
+  printf("PASS inline and overflow releases, retained tail, no repeated kernel release at completion\n");
+ }
  printf("PASS (kernel half %s): aliases, CPU seeds, queues, planes, private backing, latest writer, weak lifetime, 1000 cleanup "
         "cycles, WindowServer commit: %s, CPU edits still import, overlapping writers release the kernel mark once, with "
         "the last of them\n", half?"present":"absent",

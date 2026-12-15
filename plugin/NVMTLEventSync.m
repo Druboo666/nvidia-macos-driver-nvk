@@ -672,16 +672,40 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         // that several textures (views, planes' wrappers) share, was marked once for each of them, back to back with no
         // GPU or CPU work between: each mark is an ioctl that takes the accelerator lock, and WindowServer pays them on
         // every composite (#566). The first mark's answer stands for the rest of this loop.
-        NSMutableSet *dirtied = [NSMutableSet new];
-        NSMutableDictionary<NSNumber *, NSNumber *> *marked = [NSMutableDictionary new];
+        NSMutableSet *dirtied = nil;
+        enum { localPlanes = 4 };
+        uint64_t planes[localPlanes];
+        int results[localPlanes];
+        unsigned used = 0;
+        NSMutableDictionary<NSNumber *, NSNumber *> *overflow = nil;
         for (NVMTLSubmissionPart *part in cb->_parts) {
             if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *t in part->surfaces) {
                 if (!t->_surf || !t->_vramOn || t->_surfaceLinear.img) continue;
                 const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
-                NSNumber *key = @(((uint64_t)sid << 32) | plane), *done = marked[key];
-                if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
-                if (!done.intValue) [dirtied addObject:t];
+                const uint64_t key = ((uint64_t)sid << 32) | plane;
+                unsigned slot = 0;
+                while (slot < used && planes[slot] != key) ++slot;
+                int result;
+                if (slot < used) {
+                    result = results[slot];
+                } else if (used < localPlanes) {
+                    result = nvmtl_vk_surface_dirty(sid, plane);
+                    planes[used] = key;
+                    results[used++] = result;
+                } else {
+                    if (!overflow) overflow = [NSMutableDictionary new];
+                    NSNumber *boxed = @(key), *prior = overflow[boxed];
+                    if (prior) result = prior.intValue;
+                    else {
+                        result = nvmtl_vk_surface_dirty(sid, plane);
+                        overflow[boxed] = @(result);
+                    }
+                }
+                if (!result) {
+                    if (!dirtied) dirtied = [NSMutableSet new];
+                    [dirtied addObject:t];
+                }
             }
         }
         holds->dirtied = dirtied;
@@ -711,12 +735,19 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
 // part's write still in flight.
 static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
     NVMTLSubmissionPart *part = cb->_parts[index];
+    if (!part->surfaces.count) return nil;
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
-    NSMutableArray *publish = [NSMutableArray new];
-    if (!holds || !holds->early) { for (NVMTLTexture *t in part->surfaces) [publish addObject:t]; return publish; }
-    NSMutableArray *last = [NSMutableArray new];
+    NSMutableArray *publish = nil;
+    enum { localReleases = 4 };
+    uint32_t last[localReleases];
+    unsigned count = 0;
+    NSMutableArray *remaining = nil;
     for (NVMTLTexture *t in part->surfaces) {
-        if (!t->_surf) { [publish addObject:t]; continue; }
+        if (!holds || !holds->early || !t->_surf) {
+            if (!publish) publish = [NSMutableArray new];
+            [publish addObject:t];
+            continue;
+        }
         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
         BOOL later = NO;
         for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
@@ -727,18 +758,28 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
         NVMTLWSWriterGroupMember *member = holds->writerMembers[@(sid)];
         // defer before the release below, so the release that turns out to be the last one publishes it
         nvmtl_ws_defer(cb, index, t, [holds->dirtied containsObject:t], sid, !later, member);
-        if (!later) nvmtl_ws_group_note_final_part(member, cb, index, part);
-        if (!later) [last addObject:@(sid)];
+        if (!later) {
+            nvmtl_ws_group_note_final_part(member, cb, index, part);
+            if (count < localReleases) last[count++] = sid;
+            else {
+                if (!remaining) remaining = [NSMutableArray new];
+                [remaining addObject:@(sid)];
+            }
+        }
     }
-    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled, YES);
+    for (unsigned i = 0; i < count; ++i) nvmtl_ws_release(holds, last[i], settled, YES);
+    for (NSNumber *n in remaining) nvmtl_ws_release(holds, n.unsignedIntValue, settled, YES);
     return publish;
 }
 // The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
 static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     if (!holds) return;
-    NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
-    NSMutableArray *settled = [NSMutableArray new];
+    NSArray *ids = nil;
+    @synchronized (nvmtl_ws_lock()) {
+        if (holds->ids.count) ids = holds->ids.allObjects;
+    }
+    NSMutableArray *settled = ids.count ? [NSMutableArray new] : nil;
     for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled, NO);
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     (void)nvmtl_ws_publish_settled(settled, nil);
@@ -1448,7 +1489,7 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
         if (published) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
-            NSMutableArray *settled = [NSMutableArray new];
+            NSMutableArray *settled = part->surfaces.count ? [NSMutableArray new] : nil;
             NSMutableArray *tracePublished = nvmtl_frame_trace_enabled() ? [NSMutableArray new] : nil;
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
                 BOOL ok = part->surfaceCopyRecorded && texture == _present
