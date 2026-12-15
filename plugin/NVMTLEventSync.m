@@ -772,6 +772,7 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
 static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
 static BOOL nvmtl_pumping;
 static BOOL nvmtl_idle_submitting;
+static uint64_t nvmtl_pump_generation;
 static void nvmtl_pump_buffers(void);
 static BOOL nvmtl_native_shared_event(id event) {
     return [event respondsToSelector:@selector(notifyListener:atValue:block:)] &&
@@ -1596,7 +1597,10 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
             dispatch_block_t reopen = ^{
                 @synchronized ([NVMTLCommandBuffer class]) {
                     nvmtl_idle_submitting = NO;
-                    nvmtl_pump_buffers();
+                    if (overlap && accepted && nvmtl_pumping && nvmtl_pending_buffers.lastObject == self)
+                        ++nvmtl_pump_generation;
+                    else
+                        nvmtl_pump_buffers();
                 }
             };
             dispatch_block_t deliver = scope.batch;
@@ -1654,7 +1658,6 @@ static void nvmtl_pump_buffers_sync(void) {
     }
 }
 
-static uint64_t nvmtl_pump_generation;
 static BOOL nvmtl_commit_ahead_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_COMMIT_AHEAD"); on = !(e && e[0] == '0');

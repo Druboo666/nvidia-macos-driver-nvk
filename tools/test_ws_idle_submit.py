@@ -36,6 +36,8 @@ static BOOL commitAhead;
 static BOOL nvmtl_commit_ahead_on(void) { return commitAhead; }
 static unsigned nvmtl_gsub_cap(void) { return 4; }
 static unsigned observedOverlap;
+static uint64_t nvmtl_pump_generation;
+static BOOL arrived, stopped;
 static unsigned inlineCount;
 static _Atomic int gsub_inflight, nvmtl_ws_marks_on;
 static BOOL server, late, allowAhead, failSubmit, raiseError;
@@ -98,7 +100,7 @@ NSMutableArray *_parts;
         assert(nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch);
         nvmtl_inline_callbacks->order=dispatch_queue_create("test.inline",DISPATCH_QUEUE_SERIAL);
         nvmtl_inline_callbacks->batch=^{
-            assert(!nvmtl_inline_callbacks && !nvmtl_idle_submitting && pumps==1);
+            assert(!nvmtl_inline_callbacks && !nvmtl_idle_submitting && pumps+nvmtl_pump_generation==1);
             dispatch_semaphore_t unlocked=dispatch_semaphore_create(0);
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
                 @synchronized([NVMTLCommandBuffer class]) { dispatch_semaphore_signal(unlocked); }
@@ -111,6 +113,8 @@ NSMutableArray *_parts;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
         @synchronized([NVMTLCommandBuffer class]) {
             assert(nvmtl_idle_submitting);
+            if (arrived) [nvmtl_pending_buffers addObject:@33];
+            if (stopped) nvmtl_pumping=NO;
             dispatch_semaphore_signal(proof);
         }
     });
@@ -121,7 +125,7 @@ NSMutableArray *_parts;
 ''' + method + r'''
 @end
 int main(void) {
-    for(int pass=0;pass<2;pass++) for(int arm=0;arm<67;arm++)@autoreleasepool{
+    for(int pass=0;pass<2;pass++) for(int arm=0;arm<70;arm++)@autoreleasepool{
         nvmtl_inline_allowed=(pass==1); inlineCount=0;
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
         cb->_queue=[NVMTLQueue new];cb->_reservation=[NSObject new];
@@ -139,6 +143,9 @@ int main(void) {
         nvmtl_ready_submit_allowed=arm>=35;
         commitAhead=YES;
         observedOverlap=0;
+        nvmtl_pump_generation=0;
+        arrived=arm==67 || arm==69;
+        stopped=arm==68 || arm==69;
         if(arm>=35){
             NVMTLCommandBuffer *prev=[NVMTLCommandBuffer new];
             prev->_committed=YES;
@@ -236,12 +243,14 @@ int main(void) {
         assert(threw==raiseError);
         const BOOL expected = (arm==0 || arm==4 || arm==11 || arm==12 || arm==18 ||
                                 arm==23 || arm==24 || arm==25 || arm==33 || arm==35 || arm==36 ||
-                                arm==49 || arm==55 || arm==56);
+                                arm==49 || arm==55 || arm==56 || arm>=67);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(directCalls==(unsigned)expected);
         assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && (!observedOverlap || arm==36)?directCalls:0));
         assert(logged==(unsigned)(expected && !raiseError));
-        assert(pumps==1 && nvmtl_idle_submitting==(arm==21 || arm==61));
+        const BOOL keepWorker = arm==35 || arm==36 || arm==49;
+        assert(nvmtl_pump_generation==(uint64_t)keepWorker);
+        assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
     puts("PASS idle and ready submissions, reservation and dependency refusals, lock handoff and error cleanup");
