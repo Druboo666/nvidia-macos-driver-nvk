@@ -923,7 +923,9 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     struct { IOFBInterruptProc proc; OSObject *target; void *ref; } fVbl = {}, fConnect = {};
 #if defined(NVRMFB_VBL_REQUESTS)
     bool fVblEnabled = true;
-    void deliverRequestedVbl();
+    bool fHwVblArmed = false;
+    bool queueHwVblLocked(bool trace);
+    void deliverRequestedVbl(bool hardware = false);
 #endif
     // This instance exists because a display appeared after boot (see gNDpyBoot), and its connect handler has already
     // been fired once -- see connectNotifyFire and enableController.
@@ -3815,8 +3817,9 @@ uint64_t NVRMNVDAFramebuffer::vblPeriodAbs()
 }
 #if defined(NVRMFB_VBL_REQUESTS)
 static int gVblRequestMask = NVRMFB_VBL_REQUESTS;
+static int gVblQueueMask = 0;
 struct NvrmVblStats {
-    SInt64 enables, disables, forwarded, masked;
+    SInt64 enables, disables, forwarded, masked, skipped, unarmed;
 };
 static NvrmVblStats gVblRequests[2];
 
@@ -3840,6 +3843,7 @@ IOReturn NVRMNVDAFramebuffer::setInterruptState(void *interruptRef, UInt32 state
     NvrmVblLock guard(fFlipCacheLock);
     if (fVbl.proc) {
         fVblEnabled = state == kEnabledInterruptState;
+        if (!fVblEnabled) fHwVblArmed = false;
         if (fHead < 2) {
             auto &stats = gVblRequests[fHead];
             OSAddAtomic64(1, fVblEnabled ? &stats.enables : &stats.disables);
@@ -3854,22 +3858,46 @@ IOReturn NVRMNVDAFramebuffer::unregisterInterrupt(void *interruptRef)
         NvrmVblLock guard(fFlipCacheLock);
         fVbl = {};
         fVblEnabled = false;
+        fHwVblArmed = false;
     }
     return kIOReturnSuccess;
 }
 
-void NVRMNVDAFramebuffer::deliverRequestedVbl()
+static bool nvrmVblHeadSelected(int mask, unsigned head)
+{
+    return head < 2 && mask >= 0 && mask <= 3 && ((unsigned)mask & (1u << head));
+}
+
+bool NVRMNVDAFramebuffer::queueHwVblLocked(bool trace)
+{
+    fHwVblArmed = fVbl.proc && fVblEnabled;
+    if (trace || !fVbl.proc || fVblEnabled ||
+        !nvrmVblHeadSelected(__atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED), fHead) ||
+        !nvrmVblHeadSelected(__atomic_load_n(&gVblQueueMask, __ATOMIC_RELAXED), fHead)) return true;
+    auto &stats = gVblRequests[fHead];
+    OSAddAtomic64(1, &stats.skipped);
+    OSAddAtomic64(1, &stats.masked);
+    return false;
+}
+
+void NVRMNVDAFramebuffer::deliverRequestedVbl(bool hardware)
 {
     decltype(fVbl) handler = {};
     {
         NvrmVblLock guard(fFlipCacheLock);
+        const bool armed = !hardware || fHwVblArmed;
+        if (hardware) fHwVblArmed = false;
         if (!fVbl.proc || fStopping) return;
-        const unsigned mask = (unsigned)__atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED);
+        const int mask = __atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED);
         if (fHead < 2) {
             auto &stats = gVblRequests[fHead];
-            if (!fVblEnabled && mask <= 3 && (mask & (1u << fHead))) {
-                OSAddAtomic64(1, &stats.masked);
-                return;
+            if (nvrmVblHeadSelected(mask, fHead)) {
+                if (fVblEnabled && !armed) OSAddAtomic64(1, &stats.unarmed);
+                if (!fVblEnabled || (!armed && nvrmVblHeadSelected(
+                        __atomic_load_n(&gVblQueueMask, __ATOMIC_RELAXED), fHead))) {
+                    OSAddAtomic64(1, &stats.masked);
+                    return;
+                }
             }
             OSAddAtomic64(1, &stats.forwarded);
         }
@@ -3924,7 +3952,7 @@ void NVRMNVDAFramebuffer::hwVblDeliver(thread_call_param_t p0, thread_call_param
                                  "hw", "interrupt_callback");
     if (!me->fHwVblCb) return;
 #if defined(NVRMFB_VBL_REQUESTS)
-    me->deliverRequestedVbl();
+    me->deliverRequestedVbl(true);
 #else
     if (me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; }
 #endif
@@ -4479,6 +4507,12 @@ void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline, bo
     if (!call || !fFlipCacheLock) return;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
     if (!fStopping) {
+#if defined(NVRMFB_VBL_REQUESTS)
+        if (call == fHwVblCall && !queueHwVblLocked(hwVblTrace)) {
+            IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+            return;
+        }
+#endif
         if (hwVblTrace) {
             fHwVblTraceTick = hwVblTraceTick;
             fHwVblTracePendingCount = hwVblTraceCount;
@@ -5988,6 +6022,16 @@ static SInt64 gCopyPresentGpuUsec, gCopyPresentGpuHead[8];
 #if defined(NVRMFB_VBL_REQUESTS)
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vbl_request_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblRequestMask, 0,
            "Honor IOGraphics VBL requests for heads selected by bits zero and one");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vbl_queue_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblQueueMask, 0,
+           "Defer only requested hardware VBL edges on selected heads");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_skipped_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].skipped, "Hardware VBL edges masked before queuing a worker");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_unarmed_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].unarmed, "Hardware VBL workers handling an enabled request without a matching edge");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_skipped_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].skipped, "Hardware VBL edges masked before queuing a worker");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_unarmed_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].unarmed, "Hardware VBL workers handling an enabled request without a matching edge");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_enables_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
             &gVblRequests[0].enables, "VBL enable requests");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_disables_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -6154,6 +6198,11 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_quarantined);
 #if defined(NVRMFB_VBL_REQUESTS)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_request_mask);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_queue_mask);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_skipped_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_unarmed_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_skipped_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_unarmed_h1);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_enables_h0);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_disables_h0);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_forwarded_h0);
@@ -8720,6 +8769,7 @@ IOReturn NVRMNVDAFramebuffer::registerForInterruptType(IOSelect type, IOFBInterr
         {
             NvrmVblLock guard(fFlipCacheLock);
             fVblEnabled = proc != nullptr;
+            fHwVblArmed = false;
             fVbl = { proc, target, ref };
         }
         if (interruptRef) *interruptRef = &fVbl;
