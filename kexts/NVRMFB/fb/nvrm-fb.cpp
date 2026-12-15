@@ -259,6 +259,9 @@ static NvBool nvrmDynamicDisplayInfo(struct NvKmsKapiFunctionsTable *kms, struct
     unsigned n = 0;
     if (nvrmTrustedDisplayFile(path, candidate->edid.buffer, sizeof candidate->edid.buffer, &n) &&
         nvrmEdidValid(candidate->edid.buffer, n) &&
+#if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
+        nvrmT2751UOverride(dd->edid.buffer, dd->edid.bufferSize, candidate->edid.buffer, n, NVRMFB_T2751U_60) &&
+#endif
         nvrmEdidSameDisplay(candidate->edid.buffer, dd->edid.buffer)) {
         candidate->handle = dd->handle;
         candidate->overrideEdid = NV_TRUE;
@@ -2430,8 +2433,13 @@ static bool nvrmRestoreDisplayEdid(const struct nvrm_dpy_rec &saved,
 void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-    if (fT2751UActive && !nvrmT2751USink(src, size, NVRMFB_T2751U_60))
-        setT2751UTiming(false);
+    if (fT2751UAttempted && !nvrmT2751USupplement(src, size, NVRMFB_T2751U_60)) {
+        if (fT2751UActive) setT2751UTiming(false);
+        fT2751UAttempted = false;
+        removeProperty("NVRMT2751U60Active");
+        removeProperty("NVRMT2751U60Modes");
+        removeProperty("NVRMT2751U60Result");
+    }
 #endif
     if (size != fEdidSize || (size && memcmp(fEdid, src, size))) {
         removeProperty("NVRMLastModeLinkBpc");
@@ -4077,9 +4085,23 @@ bool NVRMNVDAFramebuffer::tryT2751UTiming(NvKmsKapiRequestedModeSetConfig *cfg,
         gNDpy < 1 || gDpy[0].mst || !fKms || !fKms->validateDisplayMode || !fDev || !fDisplay ||
         !fHaveKmsMode || !nvrmT2751UTiming(fKmsMode.timings, false) ||
         !nvrmT2751UTiming(fBootMode.timings, false) ||
-        !nvrmT2751USink(fEdid, fEdidSize, NVRMFB_T2751U_60)) return false;
+        !fKms->getDisplayMode || !nvrmT2751USupplement(fEdid, fEdidSize, NVRMFB_T2751U_60)) return false;
     auto &requested = cfg->headRequestedConfig[fHead].modeSetConfig.mode;
     fT2751UAttempted = true;
+    unsigned mask = 0;
+    for (unsigned i = 0; i < 256 && mask != 3; ++i) {
+        NvKmsKapiDisplayMode mode = {};
+        NvBool valid = NV_FALSE, preferred = NV_FALSE;
+        if (fKms->getDisplayMode(fDev, fDisplay, i, &mode, &valid, &preferred) <= 0) break;
+        if (!valid) continue;
+        if (nvrmT2751UTiming(mode.timings, false)) mask |= 1;
+        if (nvrmT2751UTiming(mode.timings, true)) mask |= 2;
+    }
+    setProperty("NVRMT2751U60Modes", (unsigned long long)mask, 32);
+    if (mask != 3) {
+        setProperty("NVRMT2751U60Result", (unsigned long long)NvrmT2751UResult::NotEnumerated, 32);
+        return false;
+    }
     const auto result = nvrmT2751UApply(requested,
         [this](const NvKmsKapiDisplayMode &mode) { return fKms->validateDisplayMode(fDev, fDisplay, &mode); },
         [this, cfg, rep](bool commit) {
@@ -4897,8 +4919,7 @@ bool NVRMNVDAFramebuffer::edidModeFor(const IODetailedTimingInformationV2 *d, st
         if (diff * 500 > want) continue;
         if (fDviModeValidation && !fKms->validateDisplayMode(fDev, fDisplay, &m)) continue;
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-        if (fT2751UActive && d->pixelClock == kT2751UClock60)
-            nvrmT2751UClock(m.timings, true);
+        if (fT2751UAttempted) nvrmT2751UClock(m.timings, fT2751UActive);
 #endif
         *out = m; fEdidHits++;
         return true;
@@ -5117,8 +5138,8 @@ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
         }
     }
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-    if (fT2751UActive)
-        for (unsigned i = 0; i < n; ++i) nvrmT2751UDetail(fDT[i], true);
+    if (fT2751UAttempted)
+        for (unsigned i = 0; i < n; ++i) nvrmT2751UDetail(fDT[i], fT2751UActive);
 #endif
     if (!fromMac) fKmsModesLogged = true;
     // A driver-added SDR timing may have been copied from an HDR template.
@@ -5584,7 +5605,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
         if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) { bad++; continue; }
         nvu_copy(&fDT[n++], data->getBytesNoCopy(), sizeof(IODetailedTimingInformationV2));
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-        if (fT2751UActive) nvrmT2751UDetail(fDT[n - 1], true);
+        if (fT2751UAttempted) nvrmT2751UDetail(fDT[n - 1], fT2751UActive);
 #endif
     }
     if (rate) IOFree(rate, selectBytes);

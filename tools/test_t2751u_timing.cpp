@@ -32,7 +32,22 @@ static bool validate(int, int, const NvKmsKapiDisplayMode *m)
     ++calls;
     return deny != calls;
 }
-static struct Kms { bool (*validateDisplayMode)(int,int,const NvKmsKapiDisplayMode *); } driver = {validate};
+using NvBool = bool;
+static unsigned advertised = 3;
+static int modeAt(int, int, unsigned index, NvKmsKapiDisplayMode *mode, NvBool *valid, NvBool *preferred)
+{
+    assert(index <= 3);
+    if (index == 3) return 0;
+    *mode = {index == 0 ? secondary : native, "panel"};
+    if (index == 2) nvrmT2751UClock(mode->timings, true);
+    *valid = index == 0 || (advertised & index);
+    *preferred = index == 1;
+    return 1;
+}
+static struct Kms {
+    bool (*validateDisplayMode)(int,int,const NvKmsKapiDisplayMode *);
+    decltype(&modeAt) getDisplayMode;
+} driver = {validate,modeAt};
 enum { NV_FALSE = 0, NV_TRUE = 1 };
 static void nvu_zero(void *p, unsigned size) { memset(p, 0, size); }
 struct NVRMNVDAFramebuffer {
@@ -107,7 +122,8 @@ int main(int argc, char **) {
     else {
         e[8]=0x21; e[9]=0x63; e[10]=0x51; e[11]=0x27;
         e[54]=0x4d; e[55]=0xd0; e[126]=1;
-        finish(e);
+        e[128]=2; e[129]=3; e[130]=38; e[131]=0x74;
+        finish(e); finish(e+128);
     }
     NVRMFB_T2751U_60=fingerprint(e);
     assert(nvrmT2751USink(e,256,NVRMFB_T2751U_60));
@@ -119,6 +135,41 @@ int main(int argc, char **) {
         e[i]^=1;
         assert(!nvrmT2751USink(e,256,fingerprint(e)));
         e[i]^=1;
+    }
+    attempt(f,0,false);
+    unsigned char raw[256];
+    memcpy(raw,e,sizeof raw);
+    memcpy(e+220,e+54,18);
+    e[220]=0x50;
+    finish(e+128);
+    assert(nvrmT2751USupplement(e,256,NVRMFB_T2751U_60));
+    assert(!nvrmT2751USupplement(raw,256,NVRMFB_T2751U_60));
+    assert(!nvrmT2751USupplement(e,255,NVRMFB_T2751U_60));
+    assert(!nvrmT2751USupplement(nullptr,256,NVRMFB_T2751U_60));
+    assert(nvrmT2751UOverride(raw,256,e,256,NVRMFB_T2751U_60));
+    assert(!nvrmT2751UOverride(raw,256,e,256,NVRMFB_T2751U_60^1));
+    assert(!nvrmT2751UOverride(raw,256,raw,256,NVRMFB_T2751U_60));
+    raw[42]^=1; finish(raw);
+    assert(!nvrmT2751UOverride(raw,256,e,256,NVRMFB_T2751U_60));
+    raw[42]^=1; finish(raw);
+    for (unsigned i=0; i<256; ++i) {
+        auto changed=f;
+        changed.fEdid[i]^=1;
+        assert(!nvrmT2751USupplement(changed.fEdid,256,NVRMFB_T2751U_60));
+        if (i%128==127) continue;
+        finish(changed.fEdid+(i/128)*128);
+        assert(!nvrmT2751USupplement(changed.fEdid,256,NVRMFB_T2751U_60));
+        assert(!nvrmT2751UOverride(raw,256,changed.fEdid,256,NVRMFB_T2751U_60));
+    }
+    for (advertised=0; advertised<3; ++advertised) {
+        auto unmatched=f;
+        NvKmsKapiRequestedModeSetConfig req={};
+        req.headRequestedConfig[0].modeSetConfig.mode={native,"panel"};
+        NvKmsKapiModeSetReplyConfig rep={};
+        const auto before=req;
+        assert(!unmatched.tryT2751UTiming(&req,&rep));
+        assert(unmatched.result==(unsigned)NvrmT2751UResult::NotEnumerated);
+        assert(!calls && !rep.value && !unmatched.fT2751UActive && !memcmp(&before,&req,sizeof req));
     }
     for (unsigned i=0; i<4; ++i) attempt(f,i,true);
     for (unsigned i=0; i<18; ++i) {
@@ -170,5 +221,5 @@ int main(int argc, char **) {
     assert(nvrmT2751UDetail(d,false) && !memcmp(&d,&original,sizeof d));
     d.horizontalActive=1920;
     assert(!nvrmT2751UDetail(d,true));
-    printf("PASS fingerprint %08x, 256 corruptions, ineligible modes, refusal, commit and timing restoration\n",NVRMFB_T2751U_60);
+    printf("PASS fingerprint %08x, native + supplemental EDID corruption, missing and ineligible modes, refusal, commit and timing restoration\n",NVRMFB_T2751U_60);
 }

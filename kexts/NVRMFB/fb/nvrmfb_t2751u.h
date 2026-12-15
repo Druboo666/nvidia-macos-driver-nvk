@@ -25,6 +25,49 @@ static inline bool nvrmT2751USink(const unsigned char *edid, unsigned size, unsi
     return hash == fingerprint;
 }
 
+static inline bool nvrmT2751UIdentity(const unsigned char *data, unsigned size)
+{
+    return data && size >= 128 && data[8] == 0x21 && data[9] == 0x63 &&
+           data[10] == 0x51 && data[11] == 0x27;
+}
+
+static inline bool nvrmT2751USupplement(const unsigned char *data, unsigned size, unsigned fingerprint)
+{
+    if (!nvrmT2751UIdentity(data, size) || size != 256 || !fingerprint ||
+        data[128] != 2 || data[129] != 3 || data[130] != 38 || data[131] != 0x74 ||
+        data[220] != 0x50 || data[221] != 0xd0) return false;
+    for (unsigned i = 2; i < 18; ++i)
+        if (data[220 + i] != data[54 + i]) return false;
+    unsigned char native[256];
+    unsigned sum = 0, removed = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (i >= 128) sum += data[i];
+        if (i >= 220 && i < 238) {
+            removed += data[i];
+            native[i] = 0;
+        } else {
+            native[i] = data[i];
+        }
+    }
+    if (sum & 255u) return false;
+    native[255] = (unsigned char)(native[255] + removed);
+    return nvrmT2751USink(native, sizeof native, fingerprint);
+}
+
+static inline bool nvrmT2751UOverride(const unsigned char *native, unsigned size,
+                                     const unsigned char *replacement, unsigned bytes, unsigned fingerprint)
+{
+    if (!nvrmT2751UIdentity(native, size)) return true;
+    if (!nvrmT2751USupplement(replacement, bytes, fingerprint) ||
+        !nvrmT2751USink(native, size, fingerprint)) return false;
+    for (unsigned i = 0; i < 255; ++i) {
+        if (i >= 220 && i < 238) {
+            if (native[i]) return false;
+        } else if (native[i] != replacement[i]) return false;
+    }
+    return true;
+}
+
 template <class Timing>
 static inline bool nvrmT2751UTiming(const Timing &t, bool exact)
 {
@@ -57,7 +100,7 @@ static inline bool nvrmT2751UDetail(Detail &d, bool exact)
     return true;
 }
 
-enum class NvrmT2751UResult { NotEligible, Invalid, TestFailed, CommitFailed, Applied };
+enum class NvrmT2751UResult { NotEligible, Invalid, TestFailed, CommitFailed, Applied, NotEnumerated };
 
 template <class Mode, class Check, class Submit>
 static inline NvrmT2751UResult nvrmT2751UApply(Mode &request, Check check, Submit submit)
