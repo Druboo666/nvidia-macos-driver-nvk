@@ -47,6 +47,11 @@ case "${NVACCEL_BUFFERED_RETRY_DEFAULT:-}" in
     0|1|2|3) CFLAGS+=("-DNVACCEL_BUFFERED_RETRY_DEFAULT=$NVACCEL_BUFFERED_RETRY_DEFAULT") ;;
     *) echo "NVACCEL_BUFFERED_RETRY_DEFAULT must be 0, 1, 2 or 3" >&2; exit 1 ;;
 esac
+case "${NVACCEL_SURFACE_WAKE_DEFAULT:-}" in
+    "") ;;
+    0|1) CFLAGS+=("-DNVACCEL_SURFACE_WAKE_DEFAULT=$NVACCEL_SURFACE_WAKE_DEFAULT") ;;
+    *) echo "NVACCEL_SURFACE_WAKE_DEFAULT must be 0 or 1" >&2; exit 1 ;;
+esac
 xcrun clang++ "${CFLAGS[@]}" -I"$SRC/accel" -I"$SRC/accel/iofam" -I"$RE" -c "$SRC/accel/nvrm-accel.cpp" -o "$OUT/nvrm-accel.o" 2>"$OUT/accel.err" || { grep error "$OUT/accel.err" | head; exit 1; }
 bash "$(dirname "$0")/warn_ceiling.sh" nvaccel "$(grep -c ': warning:' "$OUT/accel.err")" "$OUT/accel.err" || exit 4
 xcrun clang++ -arch x86_64 -fapple-kext -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "$OUT/nvrm-accel.o" -o "$OUT/NVAccel.kext/Contents/MacOS/NVAccel" 2>"$OUT/accelld.err" || { cat "$OUT/accelld.err" | head; exit 1; }

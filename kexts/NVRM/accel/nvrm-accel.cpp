@@ -2055,6 +2055,57 @@ static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static uint64_t gSurfCopyEpoch[256];
 static IOLock *gSurfPendLock;
+#if defined(NM_TAHOE) && !defined(NMX_ACCEL) && defined(NVACCEL_SURFACE_WAKE_DEFAULT)
+static_assert(NVACCEL_SURFACE_WAKE_DEFAULT == 0 || NVACCEL_SURFACE_WAKE_DEFAULT == 1);
+static int gSurfWakeScope = NVACCEL_SURFACE_WAKE_DEFAULT;
+#else
+static int gSurfWakeScope;
+#endif
+static SInt64 gCntSurfCalls, gCntSurfEmpty, gCntSurfIsolated, gCntSurfAgain, gCntSurfScoped;
+static constexpr unsigned kSurfCommon = 256;
+static unsigned gSurfSleepers[kSurfCommon + 1];
+static unsigned gSurfSleepCount;
+static bool nvSurfScoped()
+{
+    return __atomic_load_n(&gSurfWakeScope, __ATOMIC_ACQUIRE) == 1;
+}
+static void *nvSurfEvent(unsigned slot)
+{
+    return slot == kSurfCommon ? static_cast<void *>(gSurfPend) : static_cast<void *>(&gSurfSleepers[slot]);
+}
+static void nvSurfWakeLocked(IOLock *l, unsigned id)
+{
+    const unsigned slot = id & (kSurfCommon - 1);
+    const bool common = !nvSurfScoped() || gSurfSleepers[kSurfCommon];
+    if (!common && !gSurfSleepers[slot]) {
+        OSAddAtomic64(1, gSurfSleepCount ? &gCntSurfIsolated : &gCntSurfEmpty);
+        return;
+    }
+    if (common) {
+        OSAddAtomic64(1, &gCntSurfCalls);
+        IOLockWakeup(l, nvSurfEvent(kSurfCommon), false);
+    }
+    if (gSurfSleepers[slot]) {
+        OSAddAtomic64(1, &gCntSurfCalls);
+        IOLockWakeup(l, nvSurfEvent(slot), false);
+    }
+}
+static void nvSurfWakeAllLocked(IOLock *l)
+{
+    if (!gSurfSleepCount) return;
+    for (unsigned i = 0; i <= kSurfCommon; ++i) if (gSurfSleepers[i])
+        IOLockWakeup(l, nvSurfEvent(i), false);
+}
+static void nvSurfSleepLocked(IOLock *l, unsigned id, uint64_t deadline)
+{
+    const unsigned slot = nvSurfScoped() ? (id & (kSurfCommon - 1)) : kSurfCommon;
+    if (slot != kSurfCommon) OSAddAtomic64(1, &gCntSurfScoped);
+    ++gSurfSleepers[slot];
+    ++gSurfSleepCount;
+    IOLockSleepDeadline(l, nvSurfEvent(slot), deadline, THREAD_UNINT);
+    --gSurfSleepCount;
+    --gSurfSleepers[slot];
+}
 // IDs evicted from the wait table remain here until their READY mark arrives or kSurfHoldStaleMs passes; a GPU that has
 // not completed a mark in twenty times the swap wait limit is hung and its READY is not coming. This table is bounded;
 // if it fills, every ID lost is treated as held until kSurfHoldStaleMs after the latest loss, rather than treating an
@@ -2085,8 +2136,15 @@ static void nvSurfPendOverflowReapLocked()
 {
     const uint64_t now = mach_absolute_time();
     for (unsigned i = 0; i < kSurfPendOverflowSlots; i++)
-        if (gSurfPendOverflow[i] && now >= gSurfPendOverflowStale[i]) gSurfPendOverflow[i] = 0;
-    if (gSurfPendOverflowUnknownUntil && now >= gSurfPendOverflowUnknownUntil) gSurfPendOverflowUnknownUntil = 0;
+        if (gSurfPendOverflow[i] && now >= gSurfPendOverflowStale[i]) {
+            const unsigned expired = gSurfPendOverflow[i];
+            gSurfPendOverflow[i] = 0;
+            if (gSurfSleepCount) nvSurfWakeLocked(gSurfPendLock, expired);
+        }
+    if (gSurfPendOverflowUnknownUntil && now >= gSurfPendOverflowUnknownUntil) {
+        gSurfPendOverflowUnknownUntil = 0;
+        nvSurfWakeAllLocked(gSurfPendLock);
+    }
 }
 // Caller holds gSurfPendLock.
 static void nvSurfPendOverflowAddLocked(unsigned int id)
@@ -2577,7 +2635,11 @@ static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS
     IOLockLock(pendingLock);
     nvSurfPendOverflowReapLocked();
     const uint64_t now = mach_absolute_time();
-    for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id && now >= gSurfPend[i].stale) gSurfPend[i].id = 0;
+    for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id && now >= gSurfPend[i].stale) {
+        const unsigned expired = gSurfPend[i].id;
+        gSurfPend[i].id = 0;
+        if (gSurfSleepCount) nvSurfWakeLocked(pendingLock, expired);
+    }
     for (unsigned i = 0; i < 32; i++) if (gSurfPend[i].id) {
         IOLockUnlock(pendingLock);
         IOLockUnlock(transition);
@@ -2685,10 +2747,10 @@ static bool nvSurfMarkIf(unsigned int id, bool pending, bool untracedOnly)
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
         (void)nvSurfPendOverflowRemoveLocked(id);
-        IOLockWakeup(l, gSurfPend, false);
+        nvSurfWakeLocked(l, id);
     } else {
         // READY for an ID evicted from the 32-entry wait table still proves that its hold drained.
-        if (nvSurfPendOverflowRemoveLocked(id)) IOLockWakeup(l, gSurfPend, false);
+        if (nvSurfPendOverflowRemoveLocked(id)) nvSurfWakeLocked(l, id);
     }
     if (gSurfPendOverflowUnknownUntil) nvSurfPendOverflowReapLocked();
     overflowUnknown = gSurfPendOverflowUnknownUntil != 0;
@@ -2736,8 +2798,9 @@ static bool nvSurfWaitReady(unsigned int id, bool keepPending)
             }
             ready = false; timedOut = true; break;
         }
+        if (waited) OSAddAtomic64(1, &gCntSurfAgain);
         waited = true;
-        IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
+        nvSurfSleepLocked(l, id, deadline);
     }
     IOLockUnlock(l);
     if (timedOut && writerGeneration) {
@@ -2783,7 +2846,7 @@ static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS
                 nvSurfPendOverflowAddLocked(gSurfPend[i].id);
                 gSurfPend[i].id = 0;
             }
-            IOLockWakeup(l, gSurfPend, false);
+            nvSurfWakeAllLocked(l);
         }
         nvSurfWriterReset();
     }
@@ -2800,6 +2863,13 @@ NVACCEL_CNT(nvaccel_surface_gpu_wait_4ms, gCntSurfWait4, "composite waits at lea
 NVACCEL_CNT(nvaccel_surface_gpu_wait_12ms, gCntSurfWait12, "composite waits at least 12 ms");
 NVACCEL_CNT(nvaccel_surface_gpu_wait_16ms, gCntSurfWait16, "composite waits at least one 60 Hz frame");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_wake_scope, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfWakeScope, 0,
+           "0 = common surface wait event, 1 = wake occupied per-surface buckets");
+NVACCEL_CNT(nvaccel_surface_wake_calls, gCntSurfCalls, "surface readiness notifications submitted to the kernel");
+NVACCEL_CNT(nvaccel_surface_wake_empty, gCntSurfEmpty, "surface readiness notifications with no waiter");
+NVACCEL_CNT(nvaccel_surface_wake_isolated, gCntSurfIsolated, "readiness updates while only other surface buckets have waiters");
+NVACCEL_CNT(nvaccel_surface_wait_again, gCntSurfAgain, "surface waits that slept again after rechecking the mark");
+NVACCEL_CNT(nvaccel_surface_wait_scoped, gCntSurfScoped, "surface sleeps using an ID-specific event");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 static SInt64 gCntPageoffPooled;
 NVACCEL_CNT(nvaccel_pageoff_pooled, gCntPageoffPooled, "large page-offs staged through 4 MiB chunks");
@@ -2903,6 +2973,12 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_16ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_wake_scope);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_wake_calls);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_wake_empty);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_wake_isolated);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_wait_again);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_wait_scoped);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_pooled); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
