@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,7 +15,9 @@
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 @end
 int main(int argc,char **argv) { @autoreleasepool {
-    if(argc!=2 || !dlopen(argv[1],RTLD_NOW|RTLD_LOCAL)) return 2;
+    if((argc!=2 && argc!=3) || !dlopen(argv[1],RTLD_NOW|RTLD_LOCAL)) return 2;
+    const int repeats=argc==3?atoi(argv[2]):1;
+    if(repeats<1 || repeats>16000) return 2;
     Class cls=NSClassFromString(@"NVMTLDevice");
     io_service_t accel=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("NVAccel"));
     id<MTLDevice> dev=[[cls alloc] initWithAcceleratorPort:accel];if(accel)IOObjectRelease(accel);
@@ -56,7 +59,14 @@ int main(int argc,char **argv) { @autoreleasepool {
         for(unsigned i=0;i<3;i++) {
             [enc setRenderPipelineState:pipelines[i==1]];
             [enc setScissorRect:(MTLScissorRect){i,0,1,1}];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            int count=i==1?repeats:1;
+            uint64_t before=count>1?clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID):0;
+            for(int j=0;j<count;j++)
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            if (count>1) {
+                uint64_t dt=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-before;
+                printf("frame=%u fixed_draws=%d cpu_ns=%llu\n", frame,count,(unsigned long long)dt);
+            }
         }
         [enc endEncoding];[cb commit];[cb waitUntilCompleted];
         if(cb.status!=MTLCommandBufferStatusCompleted)return 1;

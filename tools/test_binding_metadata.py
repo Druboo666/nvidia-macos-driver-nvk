@@ -46,6 +46,7 @@ static int nvmtl_vk_bind_sampler(nvk_cmdbuf *c,uint32_t set,uint32_t index,nvk_s
 }
 @@RESTORE@@
 @interface NVMTLFunction : NSObject { @public uint8_t _bindingMetadataEmpty;
+    uint8_t _bindingFixedSlotPlusOne; id _bindingFixedSampler;
     NSArray *statics, *plans; unsigned static_reads, plan_reads; } @end
 @implementation NVMTLFunction @end
 @interface NVMTLCommandBuffer : NSObject { @public nvk_cmdbuf _c; } @end
@@ -61,7 +62,8 @@ static int nvmtl_vk_bind_sampler(nvk_cmdbuf *c,uint32_t set,uint32_t index,nvk_s
 @interface NVMTLEmbeddedPlan : NSObject { @public BOOL wantSampler; uint32_t slot; } @end
 @implementation NVMTLEmbeddedPlan @end
 static BOOL static_enabled=YES;
-static unsigned slow_path, retained;
+static unsigned slow_path;
+static _Atomic unsigned retained;
 static int nvmtl_static_samplers_on(void) { return static_enabled; }
 static NSArray *nvmtl_static_samplers(NVMTLFunction *fn) {
     __atomic_add_fetch(&fn->static_reads,1,__ATOMIC_RELAXED); return fn->statics;
@@ -99,7 +101,29 @@ int main(void) { @autoreleasepool {
         nvmtl_bind_embedded(cb,0,fixed,NULL,NULL);assert(t.s[0][167].h==shader.s);
         nvmtl_bind_embedded(cb,0,empty,NULL,NULL);assert(t.s[0][167].h==replacement.s);
     }
-    assert(!fixed->_bindingMetadataEmpty && fixed->plan_reads==2 && retained==2);
+    assert(!fixed->_bindingMetadataEmpty && fixed->plan_reads==1 && fixed->static_reads==1 && retained==2);
+    assert(fixed->_bindingFixedSlotPlusOne==8 && fixed->_bindingFixedSampler==ss);
+    NVMTLSamplerState *ss2=[NVMTLSamplerState new];ss2->_s=app;
+    NVMTLFunction *low=function(@[@[@0,ss2]],@[]), *high=function(@[@[@31,ss]],@[]);
+    NVMTLFunction *both=function(@[@[@0,ss2],@[@31,ss]],@[]);
+    for(unsigned i=0;i<2;i++){
+        nvmtl_bind_embedded(cb,1,low,NULL,NULL);
+        assert(t.s[1][160].h==app.s && t.park_mask[1]==1u);
+        nvmtl_bind_embedded(cb,1,high,NULL,NULL);
+        assert(t.s[1][191].h==shader.s && t.park_mask[1]==(1u<<31));
+        nvmtl_bind_embedded(cb,1,both,NULL,NULL);
+        assert(t.s[1][160].h==app.s && t.s[1][191].h==shader.s && t.park_mask[1]==(1u|(1u<<31)));
+        nvmtl_bind_embedded(cb,1,empty,NULL,NULL);
+        assert(!t.park_mask[1] && t.s[1][191].h==app.s);
+    }
+    assert(low->plan_reads==1 && high->plan_reads==1 && both->plan_reads==2 && !both->_bindingFixedSlotPlusOne);
+    nvmtl_bind_embedded(cb,0,fixed,NULL,NULL);
+    nvmtl_vk_bind_sampler(&cb->_c,0,7,&app);
+    nvmtl_bind_embedded(cb,0,fixed,NULL,NULL);
+    assert(t.s[0][167].h==shader.s);
+    nvmtl_bind_embedded(cb,0,empty,NULL,NULL);
+    assert(t.s[0][167].h==app.s);
+    nvmtl_vk_bind_sampler(&cb->_c,0,7,&replacement);
     NVMTLEmbeddedPlan *plan=[NVMTLEmbeddedPlan new];plan->wantSampler=YES;plan->slot=7;
     NVMTLFunction *argument=function(@[],@[plan]);
     nvmtl_vk_bind_parked_sampler(&cb->_c,0,7,&shader);
@@ -123,6 +147,32 @@ int main(void) { @autoreleasepool {
     }});
     assert(shared->_bindingMetadataEmpty && shared->plan_reads>0);
     reads=shared->plan_reads;nvmtl_bind_embedded(cb,0,shared,NULL,NULL);assert(shared->plan_reads==reads);
+    NVMTLFunction *mixed=function(@[@[@0,ss]],@[plan]);
+    for(unsigned i=0;i<3;i++)nvmtl_bind_embedded(cb,0,mixed,NULL,NULL);
+    assert(!mixed->_bindingFixedSlotPlusOne && mixed->plan_reads==3 && slow_path==5);
+    unsigned previous=retained;
+    for(unsigned i=0;i<100;i++) nvmtl_bind_embedded_enc(cb,0,fixed,encoder);
+    assert(fixed->plan_reads==1 && fixed->static_reads==1 && retained==previous+100);
+    NVMTLFunction *outOfRange=function(@[@[@32,ss]],@[]);
+    for(unsigned i=0;i<2;i++) nvmtl_bind_embedded(cb,0,outOfRange,NULL,NULL);
+    assert(outOfRange->plan_reads==2 && !outOfRange->_bindingFixedSlotPlusOne && !outOfRange->_bindingFixedSampler);
+    NVMTLFunction *sharedFixed=function(@[@[@31,ss]],@[]);
+    previous=retained;
+    dispatch_apply(128,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t i) { @autoreleasepool {
+        NVMTLCommandBuffer *local=[NVMTLCommandBuffer new];
+        nvmtl_bindtable lt={0}; local->_c.table=&lt;
+        for(unsigned n=0;n<100;n++){
+            nvmtl_bind_embedded(local,i&1,sharedFixed,NULL,NULL);
+            assert(lt.s[i&1][191].h==shader.s && lt.park_mask[i&1]==(1u<<31));
+            nvmtl_bind_embedded(local,i&1,empty,NULL,NULL);
+            assert(!lt.park_mask[i&1]);
+        }
+    }});
+    assert(retained==previous+12800 && sharedFixed->_bindingFixedSampler==ss && sharedFixed->_bindingFixedSlotPlusOne==32);
+    reads=sharedFixed->plan_reads;
+    nvmtl_bind_embedded(cb,1,sharedFixed,NULL,NULL);
+    assert(sharedFixed->plan_reads==reads);
+    puts("PASS: fixed slot 0/7/31, stage isolation, multiple and mixed samplers, application replacement, compute and 12800 parallel bindings");
     // Static-sampler opt-out still omits only static metadata; embedded work continues.
     static_enabled=NO;NVMTLFunction *disabled=function(@[@[@7,ss]],@[]);
     nvmtl_bind_embedded(cb,0,disabled,NULL,NULL);assert(disabled->_bindingMetadataEmpty && !disabled->static_reads);
