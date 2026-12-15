@@ -71,7 +71,6 @@ NOT_TAKEN = {
     "test_nmxvt_register.py": "upstream NMXVT opt-in; the fork keeps its codec registrar (docs/UPSTREAM-2.9-REVIEW.md)",
     "test_notebook_power_wiring.py": "upstream notebook power wiring; the fork has its own TGP manager (docs/NOTEBOOK-TGP.md)",
     "test_nv_rtd3_refusal.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration); test_nv_rtd3_policy.py covers the fork's",
-    "test_nvaccel_log_volume.py": "upstream fix not ported to the fork (NVAccel verbose-only log lines)",
     "test_nvk_tsg_reprioritise.py": "upstream fix not ported to the fork (Game Mode live TSG re-prioritisation)",
     "test_nvrmfb_log_volume.py": "upstream fix not ported to the fork (nvfblog verbose-only log lines)",
     "test_nvrmfb_rotate_180.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
