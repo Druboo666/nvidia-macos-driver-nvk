@@ -1967,19 +1967,27 @@ NVACCEL_CNT(nvaccel_iop_l10r,         gCntIopL10r,        "frames narrowed from 
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
 static SInt64 gCntIopCopySkip;
 #if defined(NM_TAHOE) && !defined(NMX_ACCEL) && defined(NVACCEL_BUFFERED_RETRY_DEFAULT)
-static_assert(NVACCEL_BUFFERED_RETRY_DEFAULT >= 0 && NVACCEL_BUFFERED_RETRY_DEFAULT <= 2);
+static_assert(NVACCEL_BUFFERED_RETRY_DEFAULT >= 0 && NVACCEL_BUFFERED_RETRY_DEFAULT <= 3);
 static int gIopCopyRetry = NVACCEL_BUFFERED_RETRY_DEFAULT;
 #else
 static int gIopCopyRetry;
 #endif
 static SInt64 gCntIopCopyGpuDeferred, gCntIopCopyFbBusy;
+static SInt64 gCntIopCopyFirstLate, gCntIopCopyRearmLate, gCntIopCopyLimit, gCntIopCopyDeep, gCntIopCopyDeepOk, gCntIopCopyDeadline, gCntIopCopyRearms;
 static SInt64 gCntIopCopyDeferred, gCntIopCopyRecovered, gCntIopCopyExpired, gCntIopCopyRejected, gCntIopCopyOverlap;
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "0 = synchronous, 1 = retry contended VRAM copies, 2 = also move pending GPU waits off a contended display transaction");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "0 = synchronous, 1 = retry contended VRAM copies, 2 = also defer pending GPU waits, 3 = pace late lock retries within the original deadline");
 NVACCEL_CNT(nvaccel_iop_copy_gpu_deferred, gCntIopCopyGpuDeferred, "contended VRAM copies deferred before the GPU wait");
 NVACCEL_CNT(nvaccel_iop_copy_fb_busy, gCntIopCopyFbBusy, "framebuffer reported busy on retry, including copies queued for a later latch");
 NVACCEL_CNT(nvaccel_iop_copy_contended, gCntIopCopyContended, "buffered VRAM copies that found the accelerator lock busy on first lookup");
 NVACCEL_CNT(nvaccel_iop_copy_deferred, gCntIopCopyDeferred, "buffered VRAM copies deferred on accelerator lock contention");
 NVACCEL_CNT(nvaccel_iop_copy_recovered, gCntIopCopyRecovered, "deferred VRAM copies accepted by the framebuffer");
+NVACCEL_CNT(nvaccel_iop_copy_first_late, gCntIopCopyFirstLate, "first worker callbacks after the copy deadline");
+NVACCEL_CNT(nvaccel_iop_copy_rearm_late, gCntIopCopyRearmLate, "rearmed worker callbacks after the copy deadline");
+NVACCEL_CNT(nvaccel_iop_copy_limit, gCntIopCopyLimit, "VRAM copies still contended on the last attempt");
+NVACCEL_CNT(nvaccel_iop_copy_deep, gCntIopCopyDeep, "VRAM copies reaching the sixth lock miss");
+NVACCEL_CNT(nvaccel_iop_copy_deep_ok, gCntIopCopyDeepOk, "VRAM copies accepted after six or more lock misses");
+NVACCEL_CNT(nvaccel_iop_copy_deadline, gCntIopCopyDeadline, "VRAM copies out of budget while revalidating or scheduling");
+NVACCEL_CNT(nvaccel_iop_copy_rearms, gCntIopCopyRearms, "deferred VRAM copy resubmissions");
 NVACCEL_CNT(nvaccel_iop_copy_expired, gCntIopCopyExpired, "deferred VRAM copies held after the retry limit");
 NVACCEL_CNT(nvaccel_iop_copy_rejected, gCntIopCopyRejected, "deferred VRAM copies held after revalidation or framebuffer refusal");
 NVACCEL_CNT(nvaccel_iop_copy_overlap, gCntIopCopyOverlap, "new display transactions held behind a pending VRAM copy");
@@ -2033,6 +2041,7 @@ static int    gIopAsync = 1;
 static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
+static SInt64 gCntSurfWait4, gCntSurfWait12, gCntSurfWait16;
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
 static const unsigned kSurfHoldStaleMs = 2000;
 static uint64_t nvSurfStaleDeadline()
@@ -2743,7 +2752,13 @@ static bool nvSurfWaitReady(unsigned int id, bool keepPending)
     }
     if (waited) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-        if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
+        const int us = (ns / 1000 > 0x7fffffffu) ? 0x7fffffff : (int)(ns / 1000);
+        int longest = __atomic_load_n(&gSurfWaitMaxUs, __ATOMIC_RELAXED);
+        while (us > longest && !__atomic_compare_exchange_n(&gSurfWaitMaxUs, &longest, us, false,
+                                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        if (ns >= 4000000ull) OSAddAtomic64(1, &gCntSurfWait4);
+        if (ns >= 12000000ull) OSAddAtomic64(1, &gCntSurfWait12);
+        if (ns >= 16666667ull) OSAddAtomic64(1, &gCntSurfWait16);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
     }
     return ready;
@@ -2781,6 +2796,9 @@ static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gSurfGpuOn, 0, nvAccelSurfaceGpuOnSysctl, "I", "0 = WindowServer waits for its own composites again; clears pending marks and NMFRAME writer identity");
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
+NVACCEL_CNT(nvaccel_surface_gpu_wait_4ms, gCntSurfWait4, "composite waits at least 4 ms");
+NVACCEL_CNT(nvaccel_surface_gpu_wait_12ms, gCntSurfWait12, "composite waits at least 12 ms");
+NVACCEL_CNT(nvaccel_surface_gpu_wait_16ms, gCntSurfWait16, "composite waits at least one 60 Hz frame");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 static SInt64 gCntPageoffPooled;
@@ -2853,6 +2871,13 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_fb_busy);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deferred);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_recovered);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_first_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rearm_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_limit);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deep);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deep_ok);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deadline);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rearms);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_expired);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rejected);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_overlap);
@@ -2873,6 +2898,9 @@ static void nvaccelInstallSysctl(void)
     for (sysctl_oid *oid : intelOids) sysctl_register_oid(oid);
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_4ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_12ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_16ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_pooled); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);

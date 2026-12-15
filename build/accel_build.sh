@@ -44,8 +44,8 @@ CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$SRC" "${RMIN
   -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -O2 )
 case "${NVACCEL_BUFFERED_RETRY_DEFAULT:-}" in
     "") ;;
-    0|1|2) CFLAGS+=("-DNVACCEL_BUFFERED_RETRY_DEFAULT=$NVACCEL_BUFFERED_RETRY_DEFAULT") ;;
-    *) echo "NVACCEL_BUFFERED_RETRY_DEFAULT must be 0, 1 or 2" >&2; exit 1 ;;
+    0|1|2|3) CFLAGS+=("-DNVACCEL_BUFFERED_RETRY_DEFAULT=$NVACCEL_BUFFERED_RETRY_DEFAULT") ;;
+    *) echo "NVACCEL_BUFFERED_RETRY_DEFAULT must be 0, 1, 2 or 3" >&2; exit 1 ;;
 esac
 xcrun clang++ "${CFLAGS[@]}" -I"$SRC/accel" -I"$SRC/accel/iofam" -I"$RE" -c "$SRC/accel/nvrm-accel.cpp" -o "$OUT/nvrm-accel.o" 2>"$OUT/accel.err" || { grep error "$OUT/accel.err" | head; exit 1; }
 bash "$(dirname "$0")/warn_ceiling.sh" nvaccel "$(grep -c ': warning:' "$OUT/accel.err")" "$OUT/accel.err" || exit 4

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <thread>
+#include <initializer_list>
 
 using IOReturn = int;
 using SInt64 = int64_t;
@@ -17,9 +18,11 @@ static int kOSBooleanTrue = 1;
 static void OSAddAtomic64(SInt64 delta, SInt64 *v) { __atomic_add_fetch(v, delta, __ATOMIC_RELAXED); }
 static bool nvAccelFrameTraceEnabled() { return tracing; }
 static uint64_t mach_absolute_time() { return ticks; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns=t; }
 static void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *t) { *t = ticks + n*scale; }
 static bool pending[3], held, dirty=true, changed, neverReady;
 static unsigned gpuWaits, unlocks;
+static SInt64 gCntIopCopyFirstLate, gCntIopCopyRearmLate, gCntIopCopyLimit, gCntIopCopyDeep, gCntIopCopyDeepOk, gCntIopCopyDeadline, gCntIopCopyRearms;
 static SInt64 gCntIopCopyFbBusy, gCntIopCopyGpuDeferred, gCntIopCopyContended;
 static uint64_t nvSurfCopyState(unsigned id, bool *out) {
     if (out) *out = pending[id];
@@ -76,7 +79,9 @@ struct thread_call {
 };
 static thread_call calls[kNvMaxFB];
 static unsigned allocated;
-static thread_call *thread_call_allocate(void (*fn)(void *,void *),void *arg) {
+enum { THREAD_CALL_PRIORITY_HIGH = 0, THREAD_CALL_OPTIONS_ONCE = 1 };
+static thread_call *thread_call_allocate_with_options(void (*fn)(void *,void *),void *arg,unsigned priority,uint32_t options) {
+    assert(priority==0 && options==1);
     if (failAlloc) return nullptr;
     assert(allocated < kNvMaxFB);
     auto *c = &calls[allocated++];
@@ -90,12 +95,14 @@ static void thread_call_enter_delayed(thread_call *call, uint64_t when) {
 }
 static void thread_call_enter(thread_call *call) { thread_call_enter_delayed(call, ticks); }
 static unsigned lockMiss[3], submits;
+static uint64_t lockedThrough;
 static int reply = kIOReturnSuccess;
 static IOReturn nvAccelPresentVramCopy(NVAccel *a, IOService *fb, IOSurface *s, void *trace, bool &busy, NVResource *res, uint64_t epoch)
 {
     assert(!trace && a->refs > 1 && !a->inactive && fb->refs > 1 && res->refs > 1 && s->refs > 1);
     assert(epoch && epochs[s->id] == epoch && !pending[s->id]);
     ++submits;
+    if (ticks < lockedThrough) { busy = true; return kIOReturnUnsupported; }
     if (lockMiss[s->id]) { --lockMiss[s->id]; busy = true; return kIOReturnUnsupported; }
     busy = false;
     return reply;
@@ -138,6 +145,7 @@ int main() {
         assert(gCntIopCopyDeferred == gCntIopCopyRecovered + gCntIopCopyExpired + gCntIopCopyRejected + gCntIopCopyFbBusy);
         assert(gCntIopCopyRecovered == gCntIopOk && gCntIopSrcSurf == gCntIopOk && gCntIopOk == gCntIopOkHead[0]+gCntIopOkHead[1]);
         assert(gCntIopCopySkip == gCntIopCopyRejected + gCntIopCopyExpired + gCntIopCopyOverlap);
+        assert(gCntIopCopyExpired==gCntIopCopyLimit+gCntIopCopyDeadline+gCntIopCopyFirstLate+gCntIopCopyRearmLate);
     };
     assert(!arm(0));
     gIopCopyRetry=1; tracing=true; assert(!arm(0)); tracing=false;
@@ -226,4 +234,90 @@ int main() {
     assert(gCntIopCopyGpuDeferred==5 && gCntIopCopyContended==5 && gCntIopCopyRecovered==1004);
     check();
     std::puts("PASS only contended pending BGRA frames wait on the worker, GPU holds and successor epochs survive timeouts");
+    assert(gCntIopCopyLimit==1 && gCntIopCopyFirstLate==1 && gCntIopCopyDeadline==1);
+    pending[1]=false;neverReady=false;
+    auto replay=[&](int mode,uint64_t duration,uint64_t lag) {
+        gIopCopyRetry=mode;
+        const auto prior=gCntIopCopyRecovered;
+        const auto previous=submits;
+        const auto start=ticks;
+        lockedThrough=start+duration;
+        assert(arm(0));
+        assert(!gIopCopyRetrySlots[0].waitForGpu);
+        unsigned count=0;
+        do {
+            auto *c=gIopCopyRetrySlots[0].call;
+            assert(c->queued && c->when < start+4000000);
+            assert(++count<=12);
+            ticks=c->when+lag;
+            run(0);
+        } while(nvAccelCopyInFlight(p));
+        assert(submits-previous<=12);
+        if(gCntIopCopyRecovered>prior)assert(ticks-start<4000000 && ticks>=lockedThrough);
+        lockedThrough=0;
+        check();
+        return gCntIopCopyRecovered>prior;
+    };
+    for(unsigned lag: {0u, 8000u, 40000u, 80000u, 300000u}) {
+        unsigned legacy=0,extended=0;
+        for(unsigned us=0;us<=4200;++us) {
+            const bool x=replay(1,us*1000ull,lag);
+            const bool y=replay(3,us*1000ull,lag);
+            if(!lag)assert(x==(us<=2200) && y==(us<=3600));
+            if(x)assert(y);
+            legacy+=x;extended+=y;
+        }
+        std::printf("lag_ns=%u fixed=%u paced=%u total=4201\n",lag,legacy,extended);
+    }
+    for(unsigned us=0;us<=4000;++us) {
+        const uint64_t start=ticks;
+        assert(!replay(1,4200000,us*1000ull));
+        const auto legacy=ticks-start;
+        const auto later=ticks;
+        assert(!replay(3,4200000,us*1000ull));
+        assert(ticks-later>=legacy && ticks-later<=legacy+1400000);
+    }
+    std::puts("PASS fixed and paced schedules examined at all 4001 constant microsecond wake delays");
+    unsigned random=419201;
+    for(int trial=0;trial<4096;trial++){
+        gIopCopyRetry=3;
+        const unsigned which=trial&1;
+        assert(arm(which));
+        const auto beforeWork=submits;
+        auto &slot=gIopCopyRetrySlots[which];
+        const auto savedDeadline=slot.deadline;
+        unsigned iterations=0;
+        lockMiss[which+1]=12;
+        while(nvAccelCopyInFlight(p+which)){
+            random=random*1664525u+1013904223u;
+            auto *q=slot.call;
+            assert(q->queued && q->when<savedDeadline && ++iterations<=12);
+            ticks=q->when+random%650000;
+            auto tries=submits;
+            run(which);
+            if(ticks>=savedDeadline)assert(tries==submits);
+            if(nvAccelCopyInFlight(p+which)) {
+                assert(slot.deadline==savedDeadline);
+                assert(q->when>=ticks+200000 && q->when<=ticks+500000);
+            }
+        }
+        lockMiss[which+1]=0;
+        assert(submits-beforeWork<=12);
+        check();
+    }
+    std::puts("PASS 4096 varying wake-delay schedules across both heads");
+    assert(gCntIopCopyDeepOk>0 && gCntIopCopyRearms>0);
+    gIopCopyRetry=3;
+    const auto savedLate=gCntIopCopyRearmLate;
+    assert(arm(0));lockMiss[1]=1;run(0);ticks+=4000000;run(0);
+    assert(gCntIopCopyRearmLate==savedLate+1);
+    const auto savedRejected=gCntIopCopyRejected;
+    assert(arm(0));lockMiss[1]=6;
+    for(int j=0;j<6;++j)run(0);
+    ++epochs[1];run(0);
+    assert(gCntIopCopyRejected==savedRejected+1);
+    assert(arm(0));gIopCopyRetry=0;run(0);
+    assert(gCntIopCopyRejected==savedRejected+2);
+    check();
+    std::puts("PASS paced retry respects the deadline, stale epochs and one completion per transaction");
 }
