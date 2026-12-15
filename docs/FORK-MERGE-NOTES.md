@@ -1,5 +1,61 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.4.1 Revision 7, 2026-12-15
+
+Revision 7 starts at Revision 6 (`d76e0a04`) and includes the HighDelay
+`945ebefc` merge. Keep the readable-range guard for NoCopy buffers from
+HighDelay #82. The original caller length is still passed to its deallocator.
+The `3.4.1` binary inputs were checked against the HighDelay release at
+`c483aa8b` and the Revision 6 manifests. See
+[the release settings](../build/geekaudio-341-r7.json).
+
+### Display, DMA and video paths
+
+* NVRM uses physical PCI BAR addresses and IOKit DMA addresses for remapped
+  transactions. Pinned pages survive an unsuccessful unmap. Pageoff and
+  the GSP recovery path keep the checks from the AppleVTD series.
+* NVRMFB retains the Revision 6 prezero limits. The Revision 7 preview's
+  fixed pool experiment is excluded. The normal driver carries no panel
+  override file and does not define the board-specific clock option.
+  See [display validation](DISPLAY-MODE-VALIDATION.md).
+* On the supported buffered display path, `nvrmfbcopyflip=1` selects buffered
+  presentation. Revision 7 enables eligible GPU transfers and honors vertical
+  blank callback requests on the first two heads. NVAccel retries a contended
+  copy outside the display transaction. The released policy is 1. Policies
+  2 through 4 are reserved for diagnosis. Per-surface wakeups remain enabled.
+  Keep the release controls and their access tests together.
+* WindowServer may submit an eligible idle command on its calling thread.
+  Keep the event and callback exclusions, current surface checks, and
+  completion ordering. Re-mark retries yield between attempts. After an
+  evicted import is dropped, the release queue may own its surface reference
+  until destruction. The upper bounds are 32 references and 64 MiB. The
+  synchronous fallback covers oversized and unaccounted allocations.
+* Keep the P010 dual-pool profile and the paired upload path. Main10
+  allocation reuse is restricted to compatible 4K sessions. Local reference
+  storage additionally requires supported hardware and format checks,
+  including PCI device 2206. The output-pool cache excludes decoder services,
+  WindowServer and the WebKit GPU process.
+* The release keeps the verified GeekAudio NMXAudio 1.0.2 build, the
+  brightness helper, DDC policy, AMD and Intel options, and the signed
+  NVWebKitFixup helper. Keep the matched Wine, DXVK 3.2 HUD, Minecraft,
+  NVK and Zink runtimes. The default ANGLE Metal policy still applies to all
+  applications. Preserve existing user overrides at install time.
+
+### Reproduction and validation
+
+Use the checked Revision 6 archive as the input to `build/stage_package.py`.
+Pass both NVAccel builds, NVRM, NVRMFB, the release Metal executable and
+the codec runtime built with the pinned overlay. Apply the release settings
+above to the stock defaults, refresh the package identity and manifests,
+and check the extracted archive. Retain the two optional companion archives
+only when their source trees and checksums match the input.
+
+Host tests, isolated GPU tests and an auxiliary kernel collection link are
+separate checks. The RTX 3080 dual-screen measurements used a development
+build with a panel-specific timing and preceded the NoCopy merge. The
+universal release does not install monitor overrides, Ethernet drivers or
+test boot profiles. No measured drop rate is a guarantee for other setups.
+
 ## HighDelay main cc7d29be sync, 2026-12-14
 
 The two parents are [HighDelay main `cc7d29befc335cf4ae06c8f2026f943836357ce6`](https://github.com/HighDelay/nvidia-macos-driver-nvk/commit/cc7d29befc335cf4ae06c8f2026f943836357ce6)
