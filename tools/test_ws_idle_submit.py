@@ -89,11 +89,12 @@ NSMutableArray *_parts;
     const BOOL overlap = nvmtl_pending_buffers.count > 1;
     assert(nvmtl_pending_buffers.lastObject==self);
     if(overlap){
-        assert(nvmtl_pumping && !nvmtl_inline_callbacks);
+        assert(nvmtl_pumping);
+        assert(!nvmtl_inline_callbacks || _queue->_reservations.count==1);
         ++observedOverlap;
     }
     ++directCalls;
-    if (nvmtl_inline_allowed && !overlap) {
+    if (nvmtl_inline_allowed && (!overlap || _queue->_reservations.count==1)) {
         assert(nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch);
         nvmtl_inline_callbacks->order=dispatch_queue_create("test.inline",DISPATCH_QUEUE_SERIAL);
         nvmtl_inline_callbacks->batch=^{
@@ -238,7 +239,7 @@ int main(void) {
                                 arm==49 || arm==55 || arm==56);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(directCalls==(unsigned)expected);
-        assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && !observedOverlap?directCalls:0));
+        assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && (!observedOverlap || arm==36)?directCalls:0));
         assert(logged==(unsigned)(expected && !raiseError));
         assert(pumps==1 && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];

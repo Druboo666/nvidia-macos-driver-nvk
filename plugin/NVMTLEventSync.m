@@ -1589,7 +1589,7 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     BOOL accepted = NO;
     if (direct) {
         nvmtl_inline_scope scope = {};
-        if (nvmtl_inline_allowed && !overlap) nvmtl_inline_callbacks = &scope;
+        if (nvmtl_inline_allowed && (!overlap || reservations == 1)) nvmtl_inline_callbacks = &scope;
         @try { accepted = [self nvmtlSubmitAheadBefore:1]; }
         @finally {
             nvmtl_inline_callbacks = NULL;
