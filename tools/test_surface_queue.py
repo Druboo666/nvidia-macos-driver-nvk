@@ -43,8 +43,8 @@ static void nvlog(const char *f,...){(void)f;}
 struct __IOSurface {unsigned id,seed;};
 // the kernel dirty mark makes the surface device-current, and IOSurface moves the seed when that happens (measured on
 // Apple's driver: one seed step per GPU write); dirtyBumpsSeed models that, dirtyCalls counts the marks
-static int dirtyBumpsSeed, dirtyCalls; static struct __IOSurface *dirtySurface;
-static int nvmtl_vk_surface_dirty(uint32_t s,uint32_t p){(void)p;dirtyCalls++;if(dirtyBumpsSeed&&dirtySurface&&dirtySurface->id==s)dirtySurface->seed++;return 0;}
+static int dirtyBumpsSeed, dirtyCalls, refuseSingle; static struct __IOSurface *dirtySurface;
+static int nvmtl_vk_surface_dirty(uint32_t s,uint32_t p){(void)p;dirtyCalls++;if(dirtyBumpsSeed&&dirtySurface&&dirtySurface->id==s)dirtySurface->seed++;return refuseSingle;}
 static void nvtrace(const char *f,...) __attribute__((format(printf, 1, 2)));
 static void nvtrace(const char *f,...){(void)f;}
 // cross-process busy marks (PR #398) are off in WindowServer, which this test runs as; the consumer side is covered
@@ -56,6 +56,7 @@ static unsigned IOSurfaceGetSeed(IOSurfaceRef s){return s->seed;}
 static int frameTracing, tracedMarks;
 static bool groupSupported, refuseJoin, refuseSurfaceOut, deferPublication, groupAborted;
 static unsigned groupedHolds, groupCookie=20, handoffs, surfaceOuts;
+static dispatch_semaphore_t outputEntered, resumeOutput;
 @class NVMTLCommandBuffer;
 static NVMTLCommandBuffer *publishedOwner;
 static int nvmtl_vk_surface_gpu_group_supported(void){return groupSupported;}
@@ -107,7 +108,15 @@ static void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t sid, uint32_
 @interface NVMTLTexture:NSObject{@public IOSurfaceRef _surf; BOOL _vramOn;NSUInteger _plane;NVMTLTexture *_parent;struct {void *img;} _surfaceLinear;struct {void *mem;} _vramBuf;}@end
 
 @implementation NVMTLTexture
-- (BOOL)nvmtlSurfaceOut{ assert(!groupedHolds); surfaceOuts++; return !refuseSurfaceOut; }
+- (BOOL)nvmtlSurfaceOut{
+    assert(!groupedHolds);
+    if (outputEntered) {
+        dispatch_semaphore_signal(outputEntered);
+        assert(!dispatch_semaphore_wait(resumeOutput,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)));
+    }
+    surfaceOuts++;
+    return !refuseSurfaceOut;
+}
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied{ (void)dirtied; return [self nvmtlSurfaceOut]; }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed{
     BOOL result=[self nvmtlSurfaceOutDirtied:dirtied];
@@ -136,7 +145,7 @@ static void nvmtl_frame_trace_writer_handoff(NVMTLCommandBuffer *cb,NSUInteger p
     handoffs++;
     publishedOwner=cb;
 }
-@interface NVMTLSubmissionPart:NSObject{@public NSSet *surfaces;BOOL queueSubmitted;struct {uint64_t fx_seq;} commands;}@end
+@interface NVMTLSubmissionPart:NSObject{@public NSSet *surfaces;BOOL queueSubmitted,surfaceCopyRecorded;struct {uint64_t fx_seq;} commands;}@end
 @implementation NVMTLSubmissionPart @end
 '''
 checks=r'''
@@ -279,6 +288,76 @@ int main(void){@autoreleasepool{
  }
 
  if (half) {
+  groupSupported=NO;refuseJoin=NO;deferPublication=NO;frameTracing=0;
+  const BOOL active=getenv("NM_TEST_SINGLE")&&atoi(getenv("NM_TEST_SINGLE"));
+  assert(nvmtl_ws_single_surface_on()==active);
+  for(unsigned i=0;i<12;++i) @autoreleasepool {
+   struct __IOSurface target={211,1};
+   NVMTLTexture *one=texture(&target);
+   NVMTLCommandBuffer *job=writer(q,one);
+   NVMTLSubmissionPart *only=job->_parts.firstObject;
+   only->queueSubmitted=i!=4;
+   only->surfaceCopyRecorded=i==5;
+   refuseSurfaceOut=i==1;refuseSingle=i==6;
+   if(i==2)one->_surfaceLinear.img=(void*)1;
+   if(i==3)one->_vramOn=NO;
+   if(i==7)one->_parent=texture(&target);
+   if(i==8)job->_parts=@[only,[NVMTLSubmissionPart new]];
+   [markLog removeAllObjects];surfaceOuts=0;
+   COMMIT(job);
+   NVMTLCommandBuffer *peer=nil;
+   if(i==9||i==10) {
+    peer=writer(other,texture(&target));COMMIT(peer);
+    if(i==10){assert(land(peer,501));assert(!surfaceOuts);}
+   }
+   if(i==11)frameTracing=1;
+   BOOL output=YES;
+   const BOOL direct=nvmtl_ws_publish_single(job,0,only,&output);
+   assert(direct==(active&&i<=1));
+   if(direct) {
+    assert(output==(i==0) && surfaceOuts==1);
+    assert(!objc_getAssociatedObject(job,nvmtl_ws_marks_key));
+    assert(([markLog isEqualToArray:@[@"211:1",@"211:0"]]));
+   } else {
+    assert(output && !surfaceOuts && [nvmtl_ws_pending_holds countForObject:@211]==(i==9?2:1));
+   }
+   nvmtl_surface_finish_writes(job);
+   if(i==9)nvmtl_surface_finish_writes(peer);
+   assert(!nvmtl_ws_pending_holds.count && !nvmtl_ws_deferred.count && !nvmtl_surface_writers.count);
+   assert([markLog.lastObject isEqual:@"211:0"] && markLog.count==((i==9||i==10)?3:2));
+   frameTracing=0;refuseSingle=0;refuseSurfaceOut=NO;
+  }
+  if(active) {
+   struct __IOSurface shared={217,1};
+   NVMTLCommandBuffer *initial=writer(q,texture(&shared)), *next=writer(other,texture(&shared));
+   NVMTLSubmissionPart *only=initial->_parts.firstObject;
+   only->queueSubmitted=YES;
+   [markLog removeAllObjects];surfaceOuts=0;
+   COMMIT(initial);
+   outputEntered=dispatch_semaphore_create(0);
+   resumeOutput=dispatch_semaphore_create(0);
+   dispatch_semaphore_t done=dispatch_semaphore_create(0);
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {
+    BOOL result=NO;
+    assert(nvmtl_ws_publish_single(initial,0,only,&result) && result);
+    nvmtl_surface_finish_writes(initial);
+    dispatch_semaphore_signal(done);
+   }});
+   assert(!dispatch_semaphore_wait(outputEntered,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC)));
+   COMMIT(next);
+   assert(([markLog isEqualToArray:@[@"217:1",@"217:0",@"217:1"]]));
+   dispatch_semaphore_signal(resumeOutput);
+   assert(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC)));
+   outputEntered=nil;resumeOutput=nil;
+   assert([nvmtl_ws_pending_holds countForObject:@217]==1 && surfaceOuts==1);
+   assert(land(next,714));
+   assert(surfaceOuts==2 && !nvmtl_ws_pending_holds.count && !nvmtl_ws_deferred.count);
+   assert(([markLog isEqualToArray:@[@"217:1",@"217:0",@"217:1",@"217:0"]]));
+   printf("PASS successor marks while publication is blocked outside the handoff lock\n");
+  }
+  printf("PASS single surface %d: fallback, prior owners, trace, refusal, exact release\n",active);
+ }
+ if (half) {
   for(unsigned count=1;count<=10;count++) @autoreleasepool {
    frameTracing=0;
    struct __IOSurface targets[10];
@@ -338,4 +417,8 @@ with tempfile.TemporaryDirectory() as d:
  import os
  for half in ('1','0'):
   env=dict(os.environ,KERNEL_HALF=half);env.pop('NVMTL_WS_WAIT_COMPLETION',None)
-  subprocess.run([str(p/'test')],check=True,env=env)
+  for option in (None, 'other', 'WindowServer'):
+   env.pop('NVMTL_WS_SINGLE_SURFACE',None)
+   if option is not None: env['NVMTL_WS_SINGLE_SURFACE']=option
+   env['NM_TEST_SINGLE']='1' if option=='WindowServer' else '0'
+   subprocess.run([str(p/'test')],check=True,env=env)

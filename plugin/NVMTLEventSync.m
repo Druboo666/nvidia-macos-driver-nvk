@@ -727,6 +727,38 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+static BOOL nvmtl_ws_single_surface_on(void) {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("NVMTL_WS_SINGLE_SURFACE");
+        const char *process = getprogname();
+        enabled = value && process && !strcmp(value, "WindowServer") && !strcmp(process, value);
+    });
+    return enabled;
+}
+static BOOL nvmtl_ws_publish_single(NVMTLCommandBuffer *cb, NSUInteger index, NVMTLSubmissionPart *part, BOOL *published) {
+    if (!nvmtl_ws_single_surface_on() || index || cb->_parts.count != 1 || cb->_parts.firstObject != part ||
+        !part->queueSubmitted || part->surfaceCopyRecorded || part->surfaces.count != 1 || nvmtl_frame_trace_enabled()) return NO;
+    NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+    if (!holds || !holds->early || holds->writerMembers || holds->writerGroups) return NO;
+    NVMTLTexture *texture = part->surfaces.anyObject;
+    if (!texture || texture->_parent || !texture->_surf || !texture->_vramOn || texture->_surfaceLinear.img ||
+        ![holds->dirtied containsObject:texture]) return NO;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(texture->_surf);
+    if (!sid) return NO;
+    NSNumber *key = @(sid);
+    @synchronized (nvmtl_ws_lock()) {
+        if (holds->ids.count != 1 || ![holds->ids containsObject:key] ||
+            [nvmtl_ws_pending_holds countForObject:key] != 1 || nvmtl_ws_deferred[key] || nvmtl_ws_writer_groups[key]) return NO;
+        [holds->ids removeObject:key];
+        [nvmtl_ws_pending_holds removeObject:key];
+        nvmtl_ws_mark(sid, NO);
+    }
+    objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    *published = [texture nvmtlSurfaceOutDirtied:YES];
+    return YES;
+}
 // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
 // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
 // this command buffer's mark on a surface is released after the last of its parts that writes the surface, and settled
@@ -1489,17 +1521,19 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
         if (published) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
-            NSMutableArray *settled = part->surfaces.count ? [NSMutableArray new] : nil;
-            NSMutableArray *tracePublished = nvmtl_frame_trace_enabled() ? [NSMutableArray new] : nil;
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
-                BOOL ok = part->surfaceCopyRecorded && texture == _present
-                    ? [texture nvmtlSurfaceOutDirtied:NO confirmedVRAM:NULL copyRecorded:YES]
-                    : [texture nvmtlSurfaceOut];
-                if (!ok) published = NO;
-                else if (tracePublished) [tracePublished addObject:texture];
+            if (!nvmtl_ws_publish_single(self, _nextPart, part, &published)) {
+                NSMutableArray *settled = part->surfaces.count ? [NSMutableArray new] : nil;
+                NSMutableArray *tracePublished = nvmtl_frame_trace_enabled() ? [NSMutableArray new] : nil;
+                for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+                    BOOL ok = part->surfaceCopyRecorded && texture == _present
+                        ? [texture nvmtlSurfaceOutDirtied:NO confirmedVRAM:NULL copyRecorded:YES]
+                        : [texture nvmtlSurfaceOut];
+                    if (!ok) published = NO;
+                    else if (tracePublished) [tracePublished addObject:texture];
+                }
+                if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+                nvmtl_frame_trace_publish(self, _nextPart, tracePublished);
             }
-            if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
-            nvmtl_frame_trace_publish(self, _nextPart, tracePublished);
             // the written copy-backed buffers are a subset of the part's copy inputs, prepared before every submission
             if (part->copyInputs.count) {
                 const uint32_t readonly = nvmtl_submission_readonly_slots(part);
