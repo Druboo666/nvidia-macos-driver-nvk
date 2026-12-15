@@ -11,6 +11,7 @@
 #include "nvrm_utilization.h"
 #include "nvrm_bar_limits.h"
 #include "nvrm_aspm.h"
+#include "nvrm_rebar_facts.h"
 #include "nvrm_shutdown_plan.h"
 #include "nvrm_ddc_abi.h"
 #include "nv_rtd3_demand.h"
@@ -246,6 +247,8 @@ private:
     void readBARs();
     void publishGpuProfile();
     bool placeLargeBar1();
+    void publishBarFacts();
+    NvrmRebarFacts fRebar = {};
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interruptOccurred(IOInterruptEventSource *src, int count);
 };
@@ -837,6 +840,7 @@ bool NVRM::start(IOService *provider)
     const bool bar1Placed = placeLargeBar1();
     fBar1Placed = bar1Placed;
     readBARs();
+    publishBarFacts();
     if (!fConsolePhysLost && !fConsole && nv->fb && getPlatform()) {
         PE_Video video = {};
         if (getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess)
@@ -1609,24 +1613,46 @@ bool NVRM::placeLargeBar1()
     // (measured on an RTX 5060: the nub held BAR0 and BAR3 only), so the switch never showed a small BAR1.
     bool smallBar = false;
     { char nb[8] = { 0 }; smallBar = PE_parse_boot_argn("-nvrmsmallbar", nb, sizeof nb); }
+    fRebar = {};
     UInt32 cap = 0;
+    bool rebarReadable = true;
     for (UInt32 off = 0x100, n = 0; off >= 0x100 && off < 0x1000 && n < 64; n++) {
         UInt32 h = fPCI->extendedConfigRead32(off);
-        if (h == 0 || h == 0xffffffffU) break;
+        if (h == 0 || h == 0xffffffffU) {
+            if (h == 0 && n == 0) fRebar.status = NvrmRebarFacts::Absent;
+            break;
+        }
+        if ((off & 3) || (h & 0xffff) == 0xffff) rebarReadable = false;
         if ((h & 0xffff) == 0x15) { cap = off; break; }
         off = h >> 20;
+        if (!off && rebarReadable) fRebar.status = NvrmRebarFacts::Absent;
     }
-    if (!cap) { LOG("bar1: no Resizable BAR capability — BAR1 left as IOPCIFamily placed it"); return false; }
-    UInt32 nbars = (fPCI->extendedConfigRead32(cap + 8) >> 5) & 7;
+    if (!cap) {
+        if (fRebar.status == NvrmRebarFacts::Absent) LOG("bar1: no Resizable BAR capability — BAR1 left as IOPCIFamily placed it");
+        else LOG("bar1: could not read the extended capability list — BAR1 left as IOPCIFamily placed it");
+        return false;
+    }
+    const UInt32 firstControl = fPCI->extendedConfigRead32(cap + 8);
+    const UInt32 nbars = (firstControl >> 5) & 7;
+    rebarReadable = rebarReadable && nbars && nbars <= 6 && cap + 8 * nbars <= 0xffc;
+    UInt32 seenBars = 0;
     UInt64 bar1Size = 0;
     UInt32 rbCtlOff = 0, rbCtlOld = 0, rbSupported = 0;
     for (UInt32 i = 0; i < nbars && i < 6; i++) {
         UInt32 ctl = fPCI->extendedConfigRead32(cap + 8 + i * 8);
-        if ((ctl & 7) == 1) {
-            bar1Size = 1ULL << (20 + ((ctl >> 8) & 0x3f));
-            rbCtlOff = cap + 8 + i * 8; rbCtlOld = ctl; rbSupported = fPCI->extendedConfigRead32(cap + 4 + i * 8) >> 4;
+        const UInt32 index = ctl & 7;
+        if ((!i && ctl != firstControl) || index > 5 || (seenBars & (1u << index))) rebarReadable = false;
+        seenBars |= 1u << index;
+        if (index == 1) {
+            bar1Size = (1ULL << ((ctl >> 8) & 0x3f)) << 20;
+            rbCtlOff = cap + 8 + i * 8; rbCtlOld = ctl;
+            const UInt32 capability = fPCI->extendedConfigRead32(cap + 4 + i * 8);
+            rbSupported = capability >> 4;
+            fRebar = nvrmRebarEntry(ctl, capability);
         }
     }
+    if (!rebarReadable) fRebar = {};
+    else if (!rbCtlOff) fRebar.status = NvrmRebarFacts::Absent;
     LOG("bar1: Resizable BAR capability @0x%x says BAR1 = %llu MB (sizes supported mask 0x%x)", cap, bar1Size >> 20, rbSupported);
     const UInt64 fwBar1Size = bar1Size;   // the size the firmware decoded, before any resize below
     // 10-07: with "Resizable BAR" off in the BIOS (or a card the firmware leaves at 256 MB) the firmware places a small
@@ -1954,6 +1980,21 @@ void NVRM::publishGpuProfile()
     LOG("gpu profile: %s %s, 3d 0x%x copy 0x%x nvenc 0x%x nvdec 0x%x, BAR1 %llu MB of %llu MB VRAM -> scanout %s",
         gen, chip, (unsigned)c3d, (unsigned)ccopy, (unsigned)cenc, (unsigned)cdec, bar1 >> 20, vram >> 20,
         staticBar1 ? "static-bar1" : "by-handle");
+}
+
+void NVRM::publishBarFacts()
+{
+    const UInt64 finalBytes = fNv.bars[NV_GPU_BAR_INDEX_FB].size;
+    fPCI->setProperty("nvrm-bar1-mb", finalBytes >> 20, 64);
+    if (fRebar.status == NvrmRebarFacts::Unreadable) {
+        fPCI->removeProperty("nvrm-bar1-firmware-mb");
+        fPCI->removeProperty("nvrm-rebar-max-mb");
+        fPCI->removeProperty("nvrm-rebar");
+        return;
+    }
+    fPCI->setProperty("nvrm-bar1-firmware-mb", fRebar.firmwareBytes >> 20, 64);
+    fPCI->setProperty("nvrm-rebar-max-mb", fRebar.maximumMiB, 64);
+    fPCI->setProperty("nvrm-rebar", nvrmRebarState(fRebar.status == NvrmRebarFacts::Present, fRebar.firmwareBytes));
 }
 
 void NVRM::readBARs()
