@@ -18,7 +18,12 @@ SOURCES = ["kexts/NVRM/NVRM.cpp", "kexts/NVRM/os-xnu2.cpp", "kexts/NVRM/os-nvkms
            "kexts/NMIntelFB/intelfb.cpp"]
 # Writable sysctls: root-only (no CTLFLAG_ANYBODY), each a display or WindowServer-path switch support asks users to
 # set with sudo. Reviewed 2.6.6.
-WRITABLE = {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
+DISPLAY_CONTROL_REVIEW = {
+    "nvaccel_iop_copy_retry": "Privileged bounded retry selector. Unknown values disable deferral.",
+    "nvaccel_surface_wake_scope": "Privileged wake grouping. Only 1 selects keyed waits. Both wait sets can be woken.",
+    "nvrmfb_vbl_request_mask": "Privileged callback mask for the first two heads. Values outside 0 through 3 do not mask callbacks.",
+}
+WRITABLE = set(DISPLAY_CONTROL_REVIEW) | {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
             "nvaccel_iop_async", "nvaccel_crc_head", "nvaccel_svdiag", "nvrmfb_agdc", "nvrmfb_vram_display_aware",
             "nvrmfb_vramtest", "nvrmfb_vramtest_mode", "nvrmfb_flip_latch", "nvrmfb_flip_lean", "nvrmfb_flip_interval",
             # Reviewed 3.2: the flip-latch rate switch (root-only). Fork: the brightness helper's saved level (root-only).
@@ -73,6 +78,15 @@ for rel in SOURCES:
     arm(f"{rel} exists", p.is_file())
     if p.is_file():
         allp += [f"{rel}: {x}" for x in problems(p.read_text(errors="replace"))]
+contents = "\n".join((ROOT / rel).read_text() for rel in SOURCES if (ROOT / rel).is_file())
+for control in DISPLAY_CONTROL_REVIEW:
+    declared = [m.group(2) for m in DECL.finditer(contents) if m.group(1) == control]
+    valid = len(declared) == 1 and re.fullmatch(r'\s*CTLFLAG_RW\s*\|\s*CTLFLAG_LOCKED\s*', declared[0].split(",", 1)[0])
+    arm(control + " is a single protected integer", valid and
+        contents.count("SYSCTL_INT(_debug, OID_AUTO, " + control + ",") == 1 and
+        contents.count("sysctl_register_oid(&sysctl__debug_" + control + ");") == 1)
+    arm(control + " cannot become user writable", bool(problems(
+        'SYSCTL_INT(_debug, OID_AUTO, ' + control + ', CTLFLAG_RW | CTLFLAG_ANYBODY, &value, 0, "");')))
 arm("every shipped sysctl is reviewed: none user-writable, writable ones listed, physical-memory ones gated",
     not allp, "; ".join(allp))
 # the check itself fires (negative controls on synthetic sources)
