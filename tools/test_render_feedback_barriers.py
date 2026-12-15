@@ -11,8 +11,7 @@ from test_support import method
 
 source = (ROOT / 'plugin/NVMTLObjects.m').read_text()
 methods = '\n'.join(method(source, signature) for signature in (
-    '- (void)nvmtlHzRestart:', '- (BOOL)nvmtlPublishRenderShadows',
-    '- (BOOL)nvmtlPassAttachment:', '- (BOOL)nvmtlBindSamplerPipeline',
+    '- (void)nvmtlHzRestart:', '- (void)nvmtlBarrierOnTargets:', '- (BOOL)nvmtlBindSamplerPipeline',
     '- (void)textureBarrier', '- (void)memoryBarrierWithScope:',
     '- (void)memoryBarrierWithResources:'))
 begin = source.index('        _passWritten = NO;', source.index('- (void)setRenderPipelineState:'))
@@ -34,7 +33,7 @@ fixture = r'''
 #define NVMTL_BARS_HAZARD_RESTART 0
 #define NVMTL_BARS_FENCE_API 1
 typedef struct { int shadow; } nvk_image;
-typedef struct { nvk_image *col[8]; uint32_t load; } nvk_pass;
+typedef struct { nvk_image *col[8], *ds; uint32_t load; } nvk_pass;
 typedef struct { unsigned ncol, cfmts[8], has_depth; } Signature;
 typedef struct { unsigned has_stencil, view_mask, fetch_copy, fetch_mask; } Pipeline;
 typedef struct { int hz_draw_due, hz_wm_dirty; void *active_render_shadows; } Commands;
@@ -105,17 +104,20 @@ int main(void) { @autoreleasepool {
     NVMTLTexture *unrelated=[NVMTLTexture new];unrelated->image=&other;
     for(unsigned kind=0;kind<3;kind++) {
         NVMTLRenderCommandEncoder *e=encoder(&shadow,NO);unsigned n=ends;
-        barrier(e,view,kind);assert(ends==n); // An untouched Load needs no publication.
-        assert([e nvmtlBindSamplerPipeline]);barrier(e,view,kind);assert(ends==n+1);
-        barrier(e,view,kind);assert(ends==n+1); // Repeat barrier preserves contents without another restart.
-        assert([e nvmtlBindSamplerPipeline]);barrier(e,unrelated,2);assert(ends==n+1);
-        [e memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageFragment];assert(ends==n+1);
+        barrier(e,view,kind);assert(ends==++n);assert(!e->_passWritten);
+        assert([e nvmtlBindSamplerPipeline]);assert(e->_passWritten);
+        barrier(e,view,kind);assert(ends==++n);assert(!e->_passWritten);
+        barrier(e,view,kind);assert(ends==++n);
+        assert([e nvmtlBindSamplerPipeline]);barrier(e,unrelated,2);assert(ends==n);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageFragment];assert(ends==n);
         e->_cb->_c.hz_draw_due=1;hazard=1;
-        assert([e nvmtlBindSamplerPipeline]);assert(ends==n+2);
-        barrier(e,target,kind);assert(ends==n+3); // The draw after the hazard restart must still publish.
-        e=encoder(&shadow,YES);n=ends;barrier(e,view,kind);assert(ends==n+1);
-        barrier(e,view,kind);assert(ends==n+1); // Clear-only pass publishes once, then loads.
-        e=encoder(&direct,YES);n=ends;barrier(e,target,kind);assert(ends==n); // Direct path unchanged.
+        assert([e nvmtlBindSamplerPipeline]);assert(ends==++n);assert(e->_passWritten);
+        barrier(e,target,kind);assert(ends==++n);assert(!e->_passWritten);
+        e=encoder(&shadow,YES);assert(e->_passWritten);barrier(e,view,kind);assert(ends==++n);
+        assert(!e->_passWritten && (e->_pass.load & NVMTL_LOAD_COLOUR(0)));
+        barrier(e,view,kind);assert(ends==++n);
+        e=encoder(&direct,YES);target->image=&direct;barrier(e,target,kind);assert(ends==++n);
+        target->image=&shadow;
         e=encoder(&shadow,NO);e->_ps=nil;assert(![e nvmtlBindSamplerPipeline]);assert(!e->_passWritten);
         e->_begun=NO;barrier(e,target,kind);assert(ends==n);
     }

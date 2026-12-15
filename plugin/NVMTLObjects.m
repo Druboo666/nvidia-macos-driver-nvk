@@ -6029,21 +6029,6 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     NVMTLRenderPipelineState *p = _ps;
     if (p) [self setRenderPipelineState:p];
 }
-// Core Animation reads its destination by sampling the attachment behind a render-target barrier when it has no
-// framebuffer fetch. An attachment drawn through NVK's shadow only reaches that sampled image when the pass ends, so the
-// barrier ends it. A capture surface has this pitch for most widths: an unfinished read lets a transparent part of a
-// layer overwrite what is under it. A clear is also a write, even before the first draw.
-- (BOOL)nvmtlPublishRenderShadows {
-    if (!_begun || !_passWritten || !nvmtl_vk_pass_render_shadowed(&_pass)) return NO;
-    [self nvmtlHzRestart:NO];
-    return YES;
-}
-- (BOOL)nvmtlPassAttachment:(id<MTLResource>)resource {
-    if (![(id)resource isKindOfClass:[NVMTLTexture class]]) return NO;
-    NVMTLTexture *t = (NVMTLTexture *)resource;
-    for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (_pass.col[i] == [t nvi]) return YES;
-    return NO;
-}
 // An indirect, patch or ICB draw, or a framebuffer-fetch pipeline: not checked by the model, so the pass is ordered by a
 // render pass's own dependencies from here on.
 - (void)nvmtlHzForceFull {
@@ -7608,7 +7593,14 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { (void)st; nvmtl_use_heap(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-- (void)textureBarrier { if ([self nvmtlPublishRenderShadows]) return; nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+// A barrier on the pass's own render targets: later draws sample what the clear and the earlier draws wrote. Vulkan allows
+// only the barriers a render pass declares for itself, and ours declares none for a sampled read of an attachment: the
+// read could return what the target held before the pass. So the pass ends and resumes with every attachment loaded.
+- (void)nvmtlBarrierOnTargets:(BOOL)targets {
+    if (targets && _begun) { [self nvmtlHzRestart:NO]; return; }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)textureBarrier { [self nvmtlBarrierOnTargets:YES]; }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
     // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
@@ -7617,12 +7609,17 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
-    if ((scope & MTLBarrierScopeRenderTargets) && [self nvmtlPublishRenderShadows]) return;
-    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+    [self nvmtlBarrierOnTargets:(scope & MTLBarrierScopeRenderTargets) != 0];
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
-    for (NSUInteger i = 0; i < n; i++) if ([self nvmtlPassAttachment:r[i]]) { if ([self nvmtlPublishRenderShadows]) return; break; }
-    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+    BOOL targets = NO;
+    for (NSUInteger i = 0; i < n && !targets; i++) {
+        if (![(id)r[i] isKindOfClass:[NVMTLTexture class]]) continue;
+        nvk_image *img = [(NVMTLTexture *)r[i] nvi];
+        targets = img == _pass.ds;
+        for (uint32_t k = 0; k < NVMTL_NCOL && !targets; k++) targets = img == _pass.col[k];
+    }
+    [self nvmtlBarrierOnTargets:targets];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
