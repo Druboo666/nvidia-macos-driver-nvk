@@ -2507,15 +2507,35 @@ static void nvmtl_p010_source_lease_release(void *context) {
     // Do not let ARC's local strong lifetime postpone pool reuse past the fence.
     [lease releaseSurfaceUseCount];
 }
-static void nvmtl_p010_mapping_prune_locked(uint64_t now) {
+static BOOL nvmtl_p010_mapping_active_sweep(void) {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        if (strcmp(nvmtl_p010_mapping_policy_current()->name, "dual-pool-ring")) return;
+        const char *value = getenv("NVMTL_P010_ACTIVE_SWEEP");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+static void nvmtl_p010_mapping_prune_locked(uint64_t now, NSMutableArray *retired) {
     if (!g_p010_mapping_cache) return;
     const uint64_t idleLimit = nvmtl_p010_mapping_idle_ns();
+    uint64_t maxAge = idleLimit;
+    if (retired) {
+        for (NVMTLP010HostMapping *entry in g_p010_mapping_cache) {
+            if (now >= entry->_lastUse && now - entry->_lastUse < idleLimit / 2) {
+                maxAge = 4 * idleLimit;
+                break;
+            }
+        }
+    }
     uint64_t removed = 0;
     for (NSUInteger i = 0; i < g_p010_mapping_cache.count; ) {
         NVMTLP010HostMapping *m = g_p010_mapping_cache[i];
-        if (now >= m->_lastUse && now - m->_lastUse >= idleLimit) {
+        if (now >= m->_lastUse && now - m->_lastUse >= maxAge) {
             if (nvmtl_p010_mapping_stats_on())
                 atomic_fetch_add_explicit(&g_p010_mapping_idle_evictions, 1, memory_order_relaxed);
+            if (retired) [retired addObject:m];
             [g_p010_mapping_cache removeObjectAtIndex:i];
             removed++;
         } else i++;
@@ -2530,7 +2550,7 @@ static void nvmtl_p010_mapping_prune_locked(uint64_t now) {
 }
 static BOOL nvmtl_p010_mapping_make_room_locked(size_t bytes, uint64_t now) {
     const uint64_t importLimit = nvmtl_p010_mapping_import_cap();
-    nvmtl_p010_mapping_prune_locked(now);
+    if (!nvmtl_p010_mapping_active_sweep()) nvmtl_p010_mapping_prune_locked(now, nil);
     if (bytes > importLimit) {
         if (nvmtl_p010_mapping_stats_on())
             atomic_fetch_add_explicit(&g_p010_mapping_budget_rejections, 1, memory_order_relaxed);
@@ -2555,17 +2575,23 @@ static BOOL nvmtl_p010_mapping_make_room_locked(size_t bytes, uint64_t now) {
     }
     return YES;
 }
+static BOOL nvmtl_p010_mapping_sweep_once(void) {
+    NSMutableArray *retired = nvmtl_p010_mapping_active_sweep() ? [NSMutableArray new] : nil;
+    BOOL more;
+    @synchronized ([NVMTLP010HostMapping class]) {
+        nvmtl_p010_mapping_prune_locked(clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX), retired);
+        more = g_p010_mapping_cache.count != 0;
+    }
+    [retired removeAllObjects];
+    return more;
+}
 static void nvmtl_p010_mapping_schedule_sweep(void) {
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(&g_p010_mapping_sweep_queued, &expected, 1,
                                                   memory_order_acq_rel, memory_order_relaxed)) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)nvmtl_p010_mapping_idle_ns()),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        BOOL more = NO;
-        @synchronized ([NVMTLP010HostMapping class]) {
-            nvmtl_p010_mapping_prune_locked(clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX));
-            more = g_p010_mapping_cache.count != 0;
-        }
+        BOOL more = nvmtl_p010_mapping_sweep_once();
         atomic_store_explicit(&g_p010_mapping_sweep_queued, 0, memory_order_release);
         @synchronized ([NVMTLP010HostMapping class]) { more = more || g_p010_mapping_cache.count != 0; }
         if (more) nvmtl_p010_mapping_schedule_sweep();
