@@ -139,6 +139,7 @@ typedef struct {
 static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
 static BOOL nvmtl_inline_allowed;
 static BOOL nvmtl_idle_submit_allowed;
+static BOOL nvmtl_ready_submit_allowed;
 static _Atomic uint64_t nvmtl_ws_marks_checked;
 enum { NVMTL_WS_WAIT_DEFAULT, NVMTL_WS_WAIT_COMPLETION, NVMTL_WS_WAIT_TRACE_MARKS };
 static dispatch_once_t nvmtl_ws_config_once;
@@ -149,6 +150,8 @@ static void nvmtl_ws_configure(void) {
         nvmtl_ws_process_is_server = process && !strcmp(process, "WindowServer");
         const char *selected = getenv("NVMTL_WS_IDLE_SUBMIT");
         nvmtl_idle_submit_allowed = selected && *selected && process && !strcmp(selected, process);
+        const char *ready = getenv("NVMTL_WS_READY_SUBMIT");
+        nvmtl_ready_submit_allowed = nvmtl_idle_submit_allowed && ready && !strcmp(ready, process);
         const char *deliver = getenv("NVMTL_WS_INLINE_SCHEDULED");
         nvmtl_inline_allowed = nvmtl_idle_submit_allowed && deliver && !strcmp(deliver, process);
         const char *ordered = getenv("NVMTL_WS_ORDERED_WAIT");
@@ -1333,6 +1336,37 @@ static void nvmtl_gsub_ahead_pass1(void) {
         }
     }
 }
+static BOOL nvmtl_commit_ahead_on(void);
+static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first) {
+    const NSUInteger count = nvmtl_pending_buffers.count;
+    if (!nvmtl_ready_submit_allowed || !nvmtl_pumping || nvmtl_idle_submitting || count < 2 || count > 4 ||
+        !nvmtl_commit_ahead_on() ||
+        nvmtl_pending_buffers.lastObject != current || !current->_queue || !current->_reservation ||
+        current->_parts.count != 1 || first->signalEvent || first->signals.count ||
+        atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return NO;
+
+    NSArray *reservations = current->_queue->_reservations;
+    if (!reservations.count || reservations.count > count || reservations.lastObject != current->_reservation) return NO;
+    NSUInteger position = 0;
+    BOOL earlierCopies = NO;
+    for (NSUInteger i = 0; i + 1 < count; ++i) {
+        NVMTLCommandBuffer *earlier = nvmtl_pending_buffers[i];
+        if (!earlier->_committed || earlier->_commitMarking || earlier->_partsRetiring ||
+            earlier->_nextPart || earlier->_nextSubmit != 1 || earlier->_parts.count != 1 ||
+            earlier->_scheduleAfterPublish) return NO;
+        NVMTLSubmissionPart *part = earlier->_parts.firstObject;
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]] || !part->queueSubmitted ||
+            part->aheadFailed || part->waitEvent || part->signalEvent || part->signals.count) return NO;
+        if (part->copyInputs.count) earlierCopies = YES;
+        if (earlier->_queue == current->_queue) {
+            if (position + 1 >= reservations.count || reservations[position] != earlier->_reservation) return NO;
+            ++position;
+        }
+    }
+    if (position + 1 != reservations.count) return NO;
+    nvmtl_prepare_submission_copies(first);
+    return !earlierCopies || !first->copyInputs.count;
+}
 - (BOOL)nvmtlAdvancePart {
     if (_executionDone) return NO;
     if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
@@ -1493,7 +1527,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     const BOOL measureIdle = requested && nvmtl_compositor_wait_trace_enabled();
     NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
     unsigned flags = 0;
-    BOOL direct = NO;
+    BOOL direct = NO, overlap = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
@@ -1502,7 +1536,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (requested) {
             enum {
                 busy = 1u, reserved = 2u, retired = 4u, publishFirst = 8u, unavailable = 16u,
-                complexParts = 32u, workingCopy = 64u, withSignal = 256u, withShadow = 512u,
+                complexParts = 32u, workingCopy = 64u, withSignal = 256u, withShadow = 512u, readyPeer = 1024u,
                 unavailableMask = busy | reserved | retired | publishFirst | unavailable | complexParts | workingCopy
             };
             pending = nvmtl_pending_buffers.count;
@@ -1531,6 +1565,10 @@ static void nvmtl_gsub_ahead_pass1(void) {
             }
             if (!(flags & unavailable)) {
                 if (first->signalEvent || first->signals.count) flags |= withSignal;
+                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first)) {
+                    flags = (flags & ~(busy | reserved)) | readyPeer;
+                    overlap = YES;
+                }
                 if (!(flags & unavailableMask)) {
                     nvmtl_prepare_submission_copies(first);
                     for (NVMTLBuffer *b in first->copyInputs) {
@@ -1551,7 +1589,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     BOOL accepted = NO;
     if (direct) {
         nvmtl_inline_scope scope = {};
-        if (nvmtl_inline_allowed) nvmtl_inline_callbacks = &scope;
+        if (nvmtl_inline_allowed && !overlap) nvmtl_inline_callbacks = &scope;
         @try { accepted = [self nvmtlSubmitAheadBefore:1]; }
         @finally {
             nvmtl_inline_callbacks = NULL;
@@ -1635,7 +1673,7 @@ static void nvmtl_ahead_kick(void) {
     dispatch_async(ahead, ^{
         do {
             atomic_store(&nvmtl_ahead_state, 1);
-            @autoreleasepool { @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_pumping) nvmtl_gsub_ahead_pass(); } }
+            @autoreleasepool { @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_pumping && !nvmtl_idle_submitting) nvmtl_gsub_ahead_pass(); } }
             int running = 1;
             if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
         } while (1);
@@ -1667,6 +1705,7 @@ static void nvmtl_pump_buffers(void) {
                 NVMTLCommandBuffer *sole = nil;
                 uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
+                    if (nvmtl_idle_submitting) { nvmtl_pumping = NO; return; }
                     if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass();
                     if (nvmtl_idle_submit_allowed && nvmtl_pending_buffers.count == 1)
                         sole = nvmtl_pending_buffers.firstObject;
