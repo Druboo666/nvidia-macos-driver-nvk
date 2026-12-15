@@ -850,6 +850,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
     bool fT2751UAttempted = false;
     bool fT2751UActive = false;
+    bool fT2751UTrimmed = false;
     void setT2751UTiming(bool exact);
     bool tryT2751UTiming(NvKmsKapiRequestedModeSetConfig *cfg, NvKmsKapiModeSetReplyConfig *rep);
 #endif
@@ -2433,12 +2434,15 @@ static bool nvrmRestoreDisplayEdid(const struct nvrm_dpy_rec &saved,
 void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-    if (fT2751UAttempted && !nvrmT2751USupplement(src, size, NVRMFB_T2751U_60)) {
+    if (fT2751UAttempted && (!nvrmT2751USupplement(src, size, NVRMFB_T2751U_60) ||
+        (fT2751UTrimmed && size != 384))) {
         if (fT2751UActive) setT2751UTiming(false);
         fT2751UAttempted = false;
         removeProperty("NVRMT2751U60Active");
         removeProperty("NVRMT2751U60Modes");
         removeProperty("NVRMT2751U60Result");
+        removeProperty("NVRMT2751UTrimResult");
+        removeProperty("NVRMT2751UTrimActive");
     }
 #endif
     if (size != fEdidSize || (size && memcmp(fEdid, src, size))) {
@@ -4063,10 +4067,12 @@ void NVRMNVDAFramebuffer::validateInitialDviMode()
 void NVRMNVDAFramebuffer::setT2751UTiming(bool exact)
 {
     fT2751UActive = exact;
-    nvrmT2751UClock(fMode.timings, exact);
-    nvrmT2751UClock(fBootMode.timings, exact);
-    nvrmT2751UDetail(fCurDT, exact);
-    for (unsigned i = 0; i < fNDT; ++i) nvrmT2751UDetail(fDT[i], exact);
+    if (!exact) fT2751UTrimmed = false;
+    setProperty("NVRMT2751UTrimActive", fT2751UTrimmed ? kOSBooleanTrue : kOSBooleanFalse);
+    nvrmT2751UClock(fMode.timings, exact, fT2751UTrimmed);
+    nvrmT2751UClock(fBootMode.timings, exact, fT2751UTrimmed);
+    nvrmT2751UDetail(fCurDT, exact, fT2751UTrimmed);
+    for (unsigned i = 0; i < fNDT; ++i) nvrmT2751UDetail(fDT[i], exact, fT2751UTrimmed);
     setProperty("NVRMT2751U60Active", exact ? kOSBooleanTrue : kOSBooleanFalse);
     const auto &t = fMode.timings;
     UInt32 values[13] = { 0x4b350001u, t.pixelClockHz, t.hVisible, t.hSyncStart, t.hSyncEnd, t.hTotal,
@@ -4088,26 +4094,38 @@ bool NVRMNVDAFramebuffer::tryT2751UTiming(NvKmsKapiRequestedModeSetConfig *cfg,
         !fKms->getDisplayMode || !nvrmT2751USupplement(fEdid, fEdidSize, NVRMFB_T2751U_60)) return false;
     auto &requested = cfg->headRequestedConfig[fHead].modeSetConfig.mode;
     fT2751UAttempted = true;
+    const bool extended = nvrmT2751UTrimExtension(fEdid, fEdidSize);
+    const unsigned required = extended ? 7 : 3;
     unsigned mask = 0;
-    for (unsigned i = 0; i < 256 && mask != 3; ++i) {
+    for (unsigned i = 0; i < 256 && mask != required; ++i) {
         NvKmsKapiDisplayMode mode = {};
         NvBool valid = NV_FALSE, preferred = NV_FALSE;
         if (fKms->getDisplayMode(fDev, fDisplay, i, &mode, &valid, &preferred) <= 0) break;
         if (!valid) continue;
         if (nvrmT2751UTiming(mode.timings, false)) mask |= 1;
         if (nvrmT2751UTiming(mode.timings, true)) mask |= 2;
+        if (extended && nvrmT2751UTiming(mode.timings, true, true)) mask |= 4;
     }
     setProperty("NVRMT2751U60Modes", (unsigned long long)mask, 32);
-    if (mask != 3) {
+    if ((mask & 3) != 3) {
         setProperty("NVRMT2751U60Result", (unsigned long long)NvrmT2751UResult::NotEnumerated, 32);
         return false;
     }
-    const auto result = nvrmT2751UApply(requested,
-        [this](const NvKmsKapiDisplayMode &mode) { return fKms->validateDisplayMode(fDev, fDisplay, &mode); },
-        [this, cfg, rep](bool commit) {
-            nvu_zero(rep, sizeof *rep);
-            return submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, true);
-        });
+    auto valid = [this](const NvKmsKapiDisplayMode &mode) {
+        return fKms->validateDisplayMode(fDev, fDisplay, &mode);
+    };
+    auto submit = [this, cfg, rep](bool commit) {
+        nvu_zero(rep, sizeof *rep);
+        return submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, true);
+    };
+    NvrmT2751UResult result = NvrmT2751UResult::NotEnumerated;
+    if (extended) {
+        if (mask == 7) result = nvrmT2751UApply(requested, valid, submit, true);
+        setProperty("NVRMT2751UTrimResult", (unsigned long long)result, 32);
+    }
+    fT2751UTrimmed = result == NvrmT2751UResult::Applied;
+    if (!fT2751UTrimmed && !fSubmissionFaulted)
+        result = nvrmT2751UApply(requested, valid, submit);
     setProperty("NVRMT2751U60Result", (unsigned long long)result, 32);
     if (result != NvrmT2751UResult::Applied) {
         nvu_zero(rep, sizeof *rep);
@@ -4146,7 +4164,23 @@ bool NVRMNVDAFramebuffer::applyMode()
     nvrmUnownedHeadsOff(cfg);
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
     NvBool ok = tryT2751UTiming(cfg, rep) ? NV_TRUE : submitConfig(cfg, rep, NV_TRUE, true);
-    if (!ok && fT2751UActive && nvrmT2751UTiming(fMode.timings, true) && !fSubmissionFaulted) {
+    if (!ok && fT2751UActive && fT2751UTrimmed && nvrmT2751UTiming(fMode.timings, true, true) &&
+        !fSubmissionFaulted && fKms->validateDisplayMode) {
+        auto &fallback = hr->modeSetConfig.mode;
+        nvrmT2751UClock(fallback.timings, false);
+        const auto result = nvrmT2751UApply(fallback,
+            [this](const NvKmsKapiDisplayMode &m) { return fKms->validateDisplayMode(fDev, fDisplay, &m); },
+            [this, cfg, rep](bool commit) {
+                nvu_zero(rep, sizeof *rep);
+                return submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, true);
+            });
+        if (result == NvrmT2751UResult::Applied) {
+            fT2751UTrimmed = false;
+            setT2751UTiming(true);
+            ok = NV_TRUE;
+        }
+    }
+    if (!ok && fT2751UActive && nvrmT2751UTiming(fMode.timings, true, fT2751UTrimmed) && !fSubmissionFaulted) {
         setT2751UTiming(false);
         hr->modeSetConfig.mode = fMode;
         nvu_zero(rep, sizeof *rep);
@@ -4769,8 +4803,8 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
             if (result == kIOReturnSuccess) {
                 fCurDT = dt;
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-                if (fT2751UAttempted && !fT2751UActive && fMode.timings.pixelClockHz == kT2751UNativeClock)
-                    nvrmT2751UDetail(fCurDT, false);
+                if (fT2751UAttempted)
+                    nvrmT2751UDetail(fCurDT, fT2751UActive, fT2751UTrimmed);
 #endif
                 publishCursorGeometry(&dt);
             }
@@ -4919,7 +4953,7 @@ bool NVRMNVDAFramebuffer::edidModeFor(const IODetailedTimingInformationV2 *d, st
         if (diff * 500 > want) continue;
         if (fDviModeValidation && !fKms->validateDisplayMode(fDev, fDisplay, &m)) continue;
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-        if (fT2751UAttempted) nvrmT2751UClock(m.timings, fT2751UActive);
+        if (fT2751UAttempted) nvrmT2751UClock(m.timings, fT2751UActive, fT2751UTrimmed);
 #endif
         *out = m; fEdidHits++;
         return true;
@@ -5139,7 +5173,7 @@ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
     }
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
     if (fT2751UAttempted)
-        for (unsigned i = 0; i < n; ++i) nvrmT2751UDetail(fDT[i], fT2751UActive);
+        for (unsigned i = 0; i < n; ++i) nvrmT2751UDetail(fDT[i], fT2751UActive, fT2751UTrimmed);
 #endif
     if (!fromMac) fKmsModesLogged = true;
     // A driver-added SDR timing may have been copied from an HDR template.
@@ -5216,7 +5250,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
     NvBool ok = NV_FALSE;
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-    bool retryNative = false;
+    bool retryNative = false, retryNominal = false;
 #endif
     for (int commit = 0; commit < (testOnly ? 1 : 2); commit++) {
         nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
@@ -5228,6 +5262,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
         if (retryNative) nvrmT2751UClock(hr->modeSetConfig.mode.timings, false);
+        else if (retryNominal) nvrmT2751UClock(hr->modeSetConfig.mode.timings, true);
 #endif
         struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
         lr->config.surface = ns; lr->config.srcWidth = (NvU16)w; lr->config.srcHeight = (NvU16)h;
@@ -5239,8 +5274,9 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         ok = submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, false, false, false, hdr ? 1 : 0, false, false, depth);
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
         if (!ok && !testOnly && !retryNative && fT2751UActive && !fSubmissionFaulted &&
-            nvrmT2751UTiming(m.timings, true)) {
-            retryNative = true;
+            nvrmT2751UTiming(m.timings, true, fT2751UTrimmed)) {
+            if (fT2751UTrimmed && !retryNominal) retryNominal = true;
+            else retryNative = true;
             commit = -1;
             continue;
         }
@@ -5271,6 +5307,10 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     fSurf = ns; fFrontSurf = ns; fMode = m; fW = w; fH = h; fPitch = pitch;
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
     if (retryNative) setT2751UTiming(false);
+    else if (retryNominal) {
+        fT2751UTrimmed = false;
+        setT2751UTiming(true);
+    }
 #endif
     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible;
     fCurId = id; fModeDepth = depth; fModeSet = true; fModeSwitches++;
@@ -5605,7 +5645,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
         if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) { bad++; continue; }
         nvu_copy(&fDT[n++], data->getBytesNoCopy(), sizeof(IODetailedTimingInformationV2));
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
-        if (fT2751UAttempted) nvrmT2751UDetail(fDT[n - 1], fT2751UActive);
+        if (fT2751UAttempted) nvrmT2751UDetail(fDT[n - 1], fT2751UActive, fT2751UTrimmed);
 #endif
     }
     if (rate) IOFree(rate, selectBytes);

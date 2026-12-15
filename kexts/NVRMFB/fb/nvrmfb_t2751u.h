@@ -3,6 +3,7 @@
 enum {
     kT2751UNativeClock = 533250000,
     kT2751UClock60 = 4000 * 2222 * 60,
+    kT2751UTrimClock = kT2751UClock60 - 2000,
     kT2751UNativeRate = 59997,
     kT2751URate60 = 60000
 };
@@ -31,9 +32,23 @@ static inline bool nvrmT2751UIdentity(const unsigned char *data, unsigned size)
            data[10] == 0x51 && data[11] == 0x27;
 }
 
+static inline bool nvrmT2751UTrimExtension(const unsigned char *data, unsigned size)
+{
+    if (!data || size != 384 || data[126] != 2) return false;
+    const unsigned char prefix[] = {
+        0x70,0x20,0x79,0x04,0x00,0x22,0x00,0x14,0x1d,0x23,0x08,0x04,
+        0xff,0x0e,0x9f,0x00,0x2f,0x80,0x1f,0x00,0x6f,0x08,0x3d,0x00,
+        0x02,0x00,0x04,0x00
+    };
+    for (unsigned i = 0; i < 126; ++i)
+        if (data[256 + i] != (i < sizeof prefix ? prefix[i] : 0)) return false;
+    return data[382] == 0xad && data[383] == 0x90;
+}
+
 static inline bool nvrmT2751USupplement(const unsigned char *data, unsigned size, unsigned fingerprint)
 {
-    if (!nvrmT2751UIdentity(data, size) || size != 256 || !fingerprint ||
+    const bool extended = nvrmT2751UTrimExtension(data, size);
+    if (!nvrmT2751UIdentity(data, size) || (size != 256 && !extended) || !fingerprint ||
         data[128] != 2 || data[129] != 3 || data[130] != 38 || data[131] != 0x74 ||
         data[220] != 0x50 || data[221] != 0xd0) return false;
     for (unsigned i = 2; i < 18; ++i)
@@ -50,6 +65,10 @@ static inline bool nvrmT2751USupplement(const unsigned char *data, unsigned size
         }
     }
     if (sum & 255u) return false;
+    if (extended) {
+        native[126] = 1;
+        native[127] = (unsigned char)(native[127] + 1);
+    }
     native[255] = (unsigned char)(native[255] + removed);
     return nvrmT2751USink(native, sizeof native, fingerprint);
 }
@@ -61,6 +80,7 @@ static inline bool nvrmT2751UOverride(const unsigned char *native, unsigned size
     if (!nvrmT2751USupplement(replacement, bytes, fingerprint) ||
         !nvrmT2751USink(native, size, fingerprint)) return false;
     for (unsigned i = 0; i < 255; ++i) {
+        if (bytes == 384 && (i == 126 || i == 127)) continue;
         if (i >= 220 && i < 238) {
             if (native[i]) return false;
         } else if (native[i] != replacement[i]) return false;
@@ -69,9 +89,10 @@ static inline bool nvrmT2751UOverride(const unsigned char *native, unsigned size
 }
 
 template <class Timing>
-static inline bool nvrmT2751UTiming(const Timing &t, bool exact)
+static inline bool nvrmT2751UTiming(const Timing &t, bool exact, bool trim = false)
 {
-    return t.pixelClockHz == (exact ? kT2751UClock60 : kT2751UNativeClock) &&
+    const unsigned active = trim ? kT2751UTrimClock : kT2751UClock60;
+    return t.pixelClockHz == (exact ? active : kT2751UNativeClock) &&
            t.refreshRate == (exact ? kT2751URate60 : kT2751UNativeRate) &&
            t.hVisible == 3840 && t.hSyncStart == 3888 && t.hSyncEnd == 3920 && t.hTotal == 4000 &&
            t.vVisible == 2160 && t.vSyncStart == 2163 && t.vSyncEnd == 2168 && t.vTotal == 2222 &&
@@ -80,34 +101,38 @@ static inline bool nvrmT2751UTiming(const Timing &t, bool exact)
 }
 
 template <class Timing>
-static inline void nvrmT2751UClock(Timing &t, bool exact)
+static inline void nvrmT2751UClock(Timing &t, bool exact, bool trim = false)
 {
-    if (!nvrmT2751UTiming(t, !exact)) return;
-    t.pixelClockHz = exact ? kT2751UClock60 : kT2751UNativeClock;
+    if (!nvrmT2751UTiming(t, false) && !nvrmT2751UTiming(t, true) &&
+        !nvrmT2751UTiming(t, true, true)) return;
+    const unsigned active = trim ? kT2751UTrimClock : kT2751UClock60;
+    t.pixelClockHz = exact ? active : kT2751UNativeClock;
     t.refreshRate = exact ? kT2751URate60 : kT2751UNativeRate;
 }
 
 template <class Detail>
-static inline bool nvrmT2751UDetail(Detail &d, bool exact)
+static inline bool nvrmT2751UDetail(Detail &d, bool exact, bool trim = false)
 {
-    if (d.pixelClock != (exact ? kT2751UNativeClock : kT2751UClock60) ||
+    const unsigned active = trim ? kT2751UTrimClock : kT2751UClock60;
+    if ((d.pixelClock != kT2751UNativeClock && d.pixelClock != kT2751UClock60 &&
+         d.pixelClock != kT2751UTrimClock) || d.pixelClock == (exact ? active : kT2751UNativeClock) ||
         d.horizontalActive != 3840 || d.horizontalBlanking != 160 ||
         d.horizontalSyncOffset != 48 || d.horizontalSyncPulseWidth != 32 ||
         d.verticalActive != 2160 || d.verticalBlanking != 62 ||
         d.verticalSyncOffset != 3 || d.verticalSyncPulseWidth != 5 ||
         !(d.horizontalSyncConfig & 1) || (d.verticalSyncConfig & 1)) return false;
-    d.pixelClock = d.minPixelClock = d.maxPixelClock = exact ? kT2751UClock60 : kT2751UNativeClock;
+    d.pixelClock = d.minPixelClock = d.maxPixelClock = exact ? active : kT2751UNativeClock;
     return true;
 }
 
 enum class NvrmT2751UResult { NotEligible, Invalid, TestFailed, CommitFailed, Applied, NotEnumerated };
 
 template <class Mode, class Check, class Submit>
-static inline NvrmT2751UResult nvrmT2751UApply(Mode &request, Check check, Submit submit)
+static inline NvrmT2751UResult nvrmT2751UApply(Mode &request, Check check, Submit submit, bool trim = false)
 {
     if (!nvrmT2751UTiming(request.timings, false)) return NvrmT2751UResult::NotEligible;
     const Mode original = request;
-    nvrmT2751UClock(request.timings, true);
+    nvrmT2751UClock(request.timings, true, trim);
     NvrmT2751UResult result;
     if (!check(request)) result = NvrmT2751UResult::Invalid;
     else if (!submit(false)) result = NvrmT2751UResult::TestFailed;

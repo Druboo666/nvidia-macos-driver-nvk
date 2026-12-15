@@ -8,9 +8,12 @@ folder = root / 'kexts/NVRMFB/fb'
 s = (folder / 'nvrm-fb.cpp').read_text()
 i = s.index('bool NVRMNVDAFramebuffer::tryT2751UTiming(')
 j = s.index('\n}', i) + 2
-assert 'if (fT2751UAttempted) nvrmT2751UClock(m.timings, fT2751UActive);' in s
+assert 'if (fT2751UAttempted) nvrmT2751UClock(m.timings, fT2751UActive, fT2751UTrimmed);' in s
 assert 'if (retryNative) setT2751UTiming(false);' in s
-assert 'if (fT2751UAttempted) nvrmT2751UDetail(fDT[n - 1], fT2751UActive);' in s
+assert 'if (fT2751UTrimmed && !retryNominal) retryNominal = true;' in s
+assert 'if (mask == 7) result = nvrmT2751UApply(requested, valid, submit, true);' in s
+assert 'if (!fT2751UTrimmed && !fSubmissionFaulted)' in s
+assert 'if (fT2751UAttempted) nvrmT2751UDetail(fDT[n - 1], fT2751UActive, fT2751UTrimmed);' in s
 assert 'tryT2751UTiming(cfg, rep) ? NV_TRUE : submitConfig(cfg, rep, NV_TRUE, true)' in s
 with tempfile.TemporaryDirectory() as path:
     d = Path(path)

@@ -25,9 +25,14 @@ static const Detail original = {533250000,533250000,533250000,3840,160,48,32,216
 static unsigned NVRMFB_T2751U_60;
 static int gNDpy = 2;
 static struct { bool mst; } gDpy[2];
-static unsigned calls, deny;
+static unsigned calls, deny, trimCalls, denyTrim;
+static bool fatalTrim;
 static bool validate(int, int, const NvKmsKapiDisplayMode *m)
 {
+    if (nvrmT2751UTiming(m->timings,true,true)) {
+        assert(!calls && !trimCalls);
+        return ++trimCalls != denyTrim;
+    }
     assert(nvrmT2751UTiming(m->timings, true) && calls == 0);
     ++calls;
     return deny != calls;
@@ -36,11 +41,12 @@ using NvBool = bool;
 static unsigned advertised = 3;
 static int modeAt(int, int, unsigned index, NvKmsKapiDisplayMode *mode, NvBool *valid, NvBool *preferred)
 {
-    assert(index <= 3);
-    if (index == 3) return 0;
+    assert(index <= 4);
+    if (index == 4) return 0;
     *mode = {index == 0 ? secondary : native, "panel"};
     if (index == 2) nvrmT2751UClock(mode->timings, true);
-    *valid = index == 0 || (advertised & index);
+    if (index == 3) nvrmT2751UClock(mode->timings,true,true);
+    *valid = index == 0 || (advertised & (index == 3 ? 4 : index));
     *preferred = index == 1;
     return 1;
 }
@@ -59,18 +65,30 @@ struct NVRMNVDAFramebuffer {
     int fDev = 1, fDisplay = 1;
     Kms *fKms = &driver;
     NvKmsKapiDisplayMode fKmsMode = {native, "panel"}, fBootMode = fKmsMode;
-    unsigned char fEdid[256] = {};
-    unsigned fEdidSize = sizeof(fEdid), result = 0;
+    unsigned char fEdid[384] = {};
+    unsigned fEdidSize = 256, result = 0, trimResult = 0, modes = 0;
+    bool fT2751UTrimmed = false, fSubmissionFaulted = false;
     bool tryT2751UTiming(NvKmsKapiRequestedModeSetConfig *, NvKmsKapiModeSetReplyConfig *);
-    void setProperty(const char *, unsigned long long value, unsigned) { result = (unsigned)value; }
+    void setProperty(const char *key, unsigned long long value, unsigned) {
+        if (!strcmp(key,"NVRMT2751UTrimResult")) trimResult = (unsigned)value;
+        if (!strcmp(key,"NVRMT2751U60Modes")) modes = (unsigned)value;
+        if (!strcmp(key,"NVRMT2751U60Result")) result = (unsigned)value;
+    }
     void setT2751UTiming(bool value) {
-        assert(value && calls==3 && !deny);
+        assert(value && (fT2751UTrimmed ? trimCalls==3 && !denyTrim : calls==3 && !deny));
         fT2751UActive = value;
-        nvrmT2751UClock(fBootMode.timings, value);
+        nvrmT2751UClock(fBootMode.timings, value, fT2751UTrimmed);
     }
     bool submitConfig(NvKmsKapiRequestedModeSetConfig *cfg, NvKmsKapiModeSetReplyConfig *reply,
                       int commit, bool bootstrap) {
         assert(bootstrap && !reply->value);
+        if (nvrmT2751UTiming(cfg->headRequestedConfig[0].modeSetConfig.mode.timings,true,true)) {
+            assert(!calls && trimCalls == (unsigned)(commit ? 2 : 1));
+            assert(!strcmp(cfg->headRequestedConfig[0].modeSetConfig.mode.name,"panel"));
+            reply->value=++trimCalls;
+            if (fatalTrim && trimCalls==denyTrim) fSubmissionFaulted=true;
+            return denyTrim!=trimCalls;
+        }
         assert(calls == (unsigned)(commit ? 2 : 1));
         assert(nvrmT2751UTiming(cfg->headRequestedConfig[0].modeSetConfig.mode.timings,true));
         assert(!strcmp(cfg->headRequestedConfig[0].modeSetConfig.mode.name,"panel"));
@@ -115,6 +133,82 @@ static void attempt(NVRMNVDAFramebuffer fb, unsigned failure, bool eligible) {
         if (eligible) assert(fb.result==failure && !fb.tryT2751UTiming(&req,&rep));
     }
 }
+static void extendedAttempt(NVRMNVDAFramebuffer fb,unsigned valid,unsigned fail,unsigned failNominal,bool fault) {
+    calls=0;trimCalls=0;deny=failNominal;denyTrim=fail;
+    fatalTrim=fault;advertised=valid;
+    NvKmsKapiRequestedModeSetConfig cfg={};
+    NvKmsKapiModeSetReplyConfig reply={};
+    cfg.headRequestedConfig[0].modeSetConfig.mode={native,"panel"};
+    cfg.headRequestedConfig[1].modeSetConfig.mode={secondary,"side"};
+    const auto saved=cfg;
+    const bool ok=fb.tryT2751UTiming(&cfg,&reply);
+    const bool attempted=(valid&3)==3;
+    const bool tuned=valid==7 && !fail;
+    const bool fatal=fault && valid==7 && fail>=2;
+    const bool nominal=attempted && !tuned && !fatal;
+    const bool success=tuned || (nominal && !failNominal);
+    assert(fb.modes==valid && fb.fT2751UAttempted);
+    assert(ok==success && fb.fT2751UActive==success && fb.fT2751UTrimmed==tuned);
+    assert(fb.fSubmissionFaulted==fatal);
+    assert(trimCalls==(valid==7 ? (fail?fail:3) : 0));
+    assert(calls==(nominal ? (failNominal?failNominal:3) : 0));
+    assert(!memcmp(&saved.headRequestedConfig[1],&cfg.headRequestedConfig[1],sizeof cfg.headRequestedConfig[1]));
+    assert(!memcmp(&fb.fKmsMode.timings,&native,sizeof native));
+    if (valid==7) assert(fb.trimResult==(fail ? fail : (unsigned)NvrmT2751UResult::Applied));
+    if (ok) {
+        assert(fb.result==(unsigned)NvrmT2751UResult::Applied && reply.value==3);
+        assert(nvrmT2751UTiming(fb.fBootMode.timings,true,tuned));
+        assert(nvrmT2751UTiming(cfg.headRequestedConfig[0].modeSetConfig.mode.timings,true,tuned));
+    } else {
+        assert(!memcmp(&saved,&cfg,sizeof cfg) && reply.value==0);
+        assert(!memcmp(&fb.fBootMode.timings,&native,sizeof native));
+    }
+    assert(!fb.tryT2751UTiming(&cfg,&reply));
+}
+static void extensionTests(NVRMNVDAFramebuffer panel,const unsigned char *raw) {
+    auto e=panel.fEdid;
+    e[126]=2;finish(e);
+    const unsigned char payload[] = {
+        0x70,0x20,0x79,0x04,0x00,0x22,0x00,0x14,0x1d,0x23,0x08,0x04,
+        0xff,0x0e,0x9f,0x00,0x2f,0x80,0x1f,0x00,0x6f,0x08,0x3d,0x00,
+        0x02,0x00,0x04,0x00
+    };
+    memcpy(e+256,payload,sizeof payload);
+    unsigned sum=0;
+    for(unsigned i=257;i<382;i++)sum+=e[i];
+    e[382]=(unsigned char)(0u-sum);
+    finish(e+256);
+    panel.fEdidSize=384;
+    assert(nvrmT2751USupplement(e,384,NVRMFB_T2751U_60));
+    assert(nvrmT2751UOverride(raw,256,e,384,NVRMFB_T2751U_60));
+    assert(!nvrmT2751UOverride(raw,256,e,383,NVRMFB_T2751U_60));
+    assert(!nvrmT2751UOverride(raw,256,e,384,NVRMFB_T2751U_60^1));
+    for (unsigned i=0;i<384;i++) {
+        auto damaged=panel;
+        damaged.fEdid[i]^=1;
+        assert(!nvrmT2751UOverride(raw,256,damaged.fEdid,384,NVRMFB_T2751U_60));
+        if ((i%128)!=127) {
+            finish(damaged.fEdid+(i/128)*128);
+            assert(!nvrmT2751UOverride(raw,256,damaged.fEdid,384,NVRMFB_T2751U_60));
+        }
+    }
+    for(unsigned modes=0;modes<8;modes++)
+        for(unsigned fail=0;fail<4;fail++)
+            for(unsigned fallback=0;fallback<4;fallback++)
+                for(unsigned fault=0;fault<2;fault++)
+                    extendedAttempt(panel,modes,fail,fallback,fault);
+    Timing t=native;
+    nvrmT2751UClock(t,true,true);assert(t.pixelClockHz==533278000 && t.refreshRate==60000);
+    nvrmT2751UClock(t,true);assert(t.pixelClockHz==533280000);
+    nvrmT2751UClock(t,false);assert(!memcmp(&t,&native,sizeof t));
+    Detail d=original;
+    assert(nvrmT2751UDetail(d,true,true) && d.pixelClock==533278000);
+    assert(nvrmT2751UDetail(d,true) && d.pixelClock==533280000);
+    assert(nvrmT2751UDetail(d,false) && !memcmp(&d,&original,sizeof d));
+    t=secondary;nvrmT2751UClock(t,true,true);assert(!memcmp(&t,&secondary,sizeof t));
+    fatalTrim=false;denyTrim=trimCalls=deny=calls=0;advertised=3;
+    puts("PASS 384 corruptions, 256 validation and fallback combinations, exact clock transitions and secondary isolation");
+}
 int main(int argc, char **) {
     NVRMNVDAFramebuffer f;
     auto e = f.fEdid;
@@ -147,6 +241,7 @@ int main(int argc, char **) {
     assert(!nvrmT2751USupplement(e,255,NVRMFB_T2751U_60));
     assert(!nvrmT2751USupplement(nullptr,256,NVRMFB_T2751U_60));
     assert(nvrmT2751UOverride(raw,256,e,256,NVRMFB_T2751U_60));
+    extensionTests(f,raw);
     assert(!nvrmT2751UOverride(raw,256,e,256,NVRMFB_T2751U_60^1));
     assert(!nvrmT2751UOverride(raw,256,raw,256,NVRMFB_T2751U_60));
     raw[42]^=1; finish(raw);
