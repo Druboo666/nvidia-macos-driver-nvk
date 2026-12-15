@@ -159,6 +159,27 @@ static void nvmtl_ws_configure(void) {
             ? NVMTL_WS_WAIT_TRACE_MARKS : NVMTL_WS_WAIT_COMPLETION;
     });
 }
+static char nvmtl_completion_key;
+enum {
+    NVMTL_CALLBACK_UNKNOWN, NVMTL_CALLBACK_MAIN, NVMTL_CALLBACK_GLOBAL, NVMTL_CALLBACK_PRIVATE
+};
+static unsigned nvmtl_callback_target(dispatch_queue_t target) {
+    if (!target || !nvmtl_inline_allowed) return NVMTL_CALLBACK_UNKNOWN;
+    if (target == dispatch_get_main_queue()) return NVMTL_CALLBACK_MAIN;
+    if (target == dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) ||
+        target == dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) ||
+        target == dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0) ||
+        target == dispatch_get_global_queue(QOS_CLASS_UTILITY, 0) ||
+        target == dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0)) return NVMTL_CALLBACK_GLOBAL;
+    if (!dispatch_queue_get_specific(target, &nvmtl_completion_key))
+        dispatch_queue_set_specific(target, &nvmtl_completion_key, &nvmtl_completion_key, NULL);
+    return dispatch_queue_get_specific(target, &nvmtl_completion_key) == &nvmtl_completion_key
+        ? NVMTL_CALLBACK_PRIVATE : NVMTL_CALLBACK_UNKNOWN;
+}
+static BOOL nvmtl_callback_can_enter(unsigned kind) {
+    return kind == NVMTL_CALLBACK_GLOBAL ||
+        (kind == NVMTL_CALLBACK_PRIVATE && !dispatch_get_specific(&nvmtl_completion_key));
+}
 static BOOL nvmtl_ws_is_windowserver(void) {
     nvmtl_ws_configure();
     return nvmtl_ws_process_is_server;
@@ -968,7 +989,7 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
     dispatch_queue_t order;
     dispatch_queue_t target;
     BOOL custom;
-    unsigned prior = 0;
+    unsigned prior = 0, kind = 0;
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
         if (!_queue->_callbackOrderQueue)
@@ -976,12 +997,14 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
         order = _queue->_callbackOrderQueue;
         target = _queue->_completionQueue;
         custom = target != nil;
+        kind = _queue->_callbackTarget;
         if (!target) target = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         if (nvmtl_inline_allowed)
             prior = __atomic_fetch_add(&_queue->_callbackBatches, 1u, __ATOMIC_RELAXED);
     }
     const BOOL waiting = scheduled && nvmtl_waiting_submit == (__bridge const void *)self;
-    const BOOL deliver = waiting && !prior && !custom && nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch;
+    const BOOL deliver = waiting && !prior && nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch &&
+        (!custom || nvmtl_callback_can_enter(kind));
     const BOOL join = waiting && !deliver && nvmtl_ordered_wait && !*nvmtl_ordered_wait;
     const uint64_t queued = waiting && nvmtl_compositor_wait_trace_enabled() ? mach_absolute_time() : 0;
     dispatch_group_enter(_callbackGroup);
@@ -996,8 +1019,8 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
         if (queued) {
             const uint64_t finished = mach_absolute_time();
             os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
-                "event=ws_schedule pid=%{public}d cb=%{public}llx ordered=%{public}d inline=%{public}d custom=%{public}d prior=%{public}u handlers=%{public}llu queue_ticks=%{public}llu handler_ticks=%{public}llu",
-                getpid(), nvmtl_global_trace_id(self), (int)join, (int)deliver, (int)custom, prior, (unsigned long long)handlers.count,
+                "event=ws_schedule pid=%{public}d cb=%{public}llx ordered=%{public}d inline=%{public}d custom=%{public}d kind=%{public}u prior=%{public}u handlers=%{public}llu queue_ticks=%{public}llu handler_ticks=%{public}llu",
+                getpid(), nvmtl_global_trace_id(self), (int)join, (int)deliver, (int)custom, kind, prior, (unsigned long long)handlers.count,
                 (unsigned long long)(running - queued), (unsigned long long)(finished - running));
         }
         if (nvmtl_inline_allowed)

@@ -10305,8 +10305,20 @@ static void nvmtl_late_present(void) {
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { return _dev; }
-- (id)completionQueue { return _completionQueue; }
-- (void)setCompletionQueue:(id)q { _completionQueue = q; }
+- (id)completionQueue {
+    @synchronized ([NVMTLCommandQueue class]) { return _completionQueue; }
+}
+- (void)setCompletionQueue:(id)q {
+    nvmtl_ws_configure();
+    const unsigned kind = nvmtl_callback_target(q);
+    id previous __attribute__((objc_precise_lifetime));
+    @synchronized ([NVMTLCommandQueue class]) {
+        previous = _completionQueue;
+        _completionQueue = q;
+        _callbackTarget = kind;
+    }
+    (void)previous;
+}
 - (NSUInteger)maxCommandBufferCount { return nvmtl_async_commit_on() && _capacityCount ? _capacityCount : 64; }
 @end
 

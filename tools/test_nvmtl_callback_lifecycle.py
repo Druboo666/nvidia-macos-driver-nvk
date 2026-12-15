@@ -14,6 +14,10 @@ waits = objects[objects.index("- (void)waitUntilCompleted") : objects.index("- (
 
 submit_start = objects.index("- (BOOL)commitAndWaitUntilSubmitted {")
 submit = objects[submit_start:objects.index("\n- (void)commit {", submit_start)]
+gate_start = events.index("static char nvmtl_completion_key;")
+gate = events[gate_start:events.index("static BOOL nvmtl_ws_is_windowserver(", gate_start)]
+target_start = objects.index("- (id)completionQueue {")
+target = objects[target_start:objects.index("\n}", objects.index("- (void)setCompletionQueue:", target_start)) + 2]
 fixture = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
@@ -62,8 +66,11 @@ enum { MTLCommandBufferStatusNotEnqueued = 0, MTLCommandBufferStatusScheduled = 
        MTLCommandBufferStatusCompleted = 4 };
 typedef void (^MTLCommandBufferHandler)(id);
 
-@interface NVMTLCommandQueue : NSObject { @public id _completionQueue; dispatch_queue_t _callbackOrderQueue; unsigned _callbackBatches; } @end
-@implementation NVMTLCommandQueue @end
+@interface NVMTLCommandQueue : NSObject { @public id _completionQueue; dispatch_queue_t _callbackOrderQueue; unsigned _callbackBatches, _callbackTarget; } @end
+''' + gate + r'''
+@implementation NVMTLCommandQueue
+''' + target + r'''
+@end
 @interface NVMTLCommandBuffer : NSObject {
 @public NVMTLCommandQueue *_queue; NSCondition *_completionCondition; dispatch_group_t _callbackGroup, _scheduledGroup;
     NSMutableArray *_handlers, *_scheduledHandlers; BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish; MTLCommandBufferStatus _cbstatus;
@@ -226,6 +233,57 @@ int main(void) { @autoreleasepool {
         dispatch_sync(candidate->_callbackOrderQueue,^{});
         assert(!candidate->_callbackBatches);
     }
+    assert(nvmtl_callback_target(dispatch_get_main_queue())==NVMTL_CALLBACK_MAIN);
+    assert(!nvmtl_callback_can_enter(NVMTL_CALLBACK_MAIN));
+    assert(!nvmtl_callback_can_enter(NVMTL_CALLBACK_UNKNOWN));
+    assert(nvmtl_callback_target(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0))==NVMTL_CALLBACK_GLOBAL);
+    assert(nvmtl_callback_can_enter(NVMTL_CALLBACK_GLOBAL));
+    NVMTLCommandQueue *client=[NVMTLCommandQueue new];
+    dispatch_queue_t chosen=dispatch_queue_create("test.client",DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t child=dispatch_queue_create_with_target("test.child",DISPATCH_QUEUE_SERIAL,chosen);
+    [client setCompletionQueue:chosen];
+    assert([client completionQueue]==chosen && client->_callbackTarget==NVMTL_CALLBACK_PRIVATE);
+    assert(nvmtl_callback_can_enter(client->_callbackTarget));
+    dispatch_sync(chosen,^{ assert(!nvmtl_callback_can_enter(client->_callbackTarget)); });
+    dispatch_sync(child,^{ assert(!nvmtl_callback_can_enter(client->_callbackTarget)); });
+    dispatch_queue_set_specific(chosen,&key,&key,NULL);
+    NVMTLCommandBuffer *operations=makeBuffer(client);
+    __block unsigned delivered=0;
+    [operations addScheduledHandler:^(id cb) {
+        assert(dispatch_get_specific(&key)==&key);
+        assert(!nvmtl_callback_can_enter(client->_callbackTarget));
+        assert(!delivered++);
+    }];
+    nvmtl_inline_scope clientBatch={};
+    nvmtl_waiting_submit=(__bridge const void *)operations;
+    nvmtl_inline_callbacks=&clientBatch;
+    [operations nvmtlMarkScheduled];
+    nvmtl_inline_callbacks=NULL;
+    nvmtl_waiting_submit=NULL;
+    assert(clientBatch.batch && clientBatch.order && !delivered);
+    dispatch_sync(clientBatch.order,clientBatch.batch);
+    [operations waitUntilScheduled];
+    assert(delivered==1 && !client->_callbackBatches);
+    NVMTLCommandBuffer *reentrant=makeBuffer(client);
+    [reentrant addScheduledHandler:^(id cb) {
+        assert(dispatch_get_specific(&key)==&key);
+        assert(delivered++==1);
+    }];
+    dispatch_sync(child,^{
+        nvmtl_inline_scope inside={};
+        nvmtl_waiting_submit=(__bridge const void *)reentrant;
+        nvmtl_inline_callbacks=&inside;
+        [reentrant nvmtlMarkScheduled];
+        nvmtl_inline_callbacks=NULL;
+        nvmtl_waiting_submit=NULL;
+        assert(!inside.batch && !inside.order);
+    });
+    [reentrant waitUntilScheduled];
+    dispatch_sync(client->_callbackOrderQueue,^{});
+    assert(delivered==2 && !client->_callbackBatches);
+    [client setCompletionQueue:nil];
+    assert(![client completionQueue] && client->_callbackTarget==NVMTL_CALLBACK_UNKNOWN);
+    puts("PASS custom completion queue, target chain, busy and reentrant fallback");
     raiseOnCommit=YES;
     @try { [makeBuffer(queue) commitAndWaitUntilSubmitted]; assert(0); }
     @catch (NSException *error) { assert([error.name isEqualToString:@"test"]); }
