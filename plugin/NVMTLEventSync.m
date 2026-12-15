@@ -132,6 +132,12 @@ static _Atomic int nvmtl_ws_marks_on = -1;
 static _Thread_local const void *nvmtl_waiting_submit;
 static _Thread_local dispatch_block_t __strong *nvmtl_ordered_wait;
 static BOOL nvmtl_ordered_wait_allowed;
+typedef struct {
+    dispatch_queue_t order;
+    dispatch_block_t batch;
+} nvmtl_inline_scope;
+static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
+static BOOL nvmtl_inline_allowed;
 static BOOL nvmtl_idle_submit_allowed;
 static _Atomic uint64_t nvmtl_ws_marks_checked;
 enum { NVMTL_WS_WAIT_DEFAULT, NVMTL_WS_WAIT_COMPLETION, NVMTL_WS_WAIT_TRACE_MARKS };
@@ -143,6 +149,8 @@ static void nvmtl_ws_configure(void) {
         nvmtl_ws_process_is_server = process && !strcmp(process, "WindowServer");
         const char *selected = getenv("NVMTL_WS_IDLE_SUBMIT");
         nvmtl_idle_submit_allowed = selected && *selected && process && !strcmp(selected, process);
+        const char *deliver = getenv("NVMTL_WS_INLINE_SCHEDULED");
+        nvmtl_inline_allowed = nvmtl_idle_submit_allowed && deliver && !strcmp(deliver, process);
         const char *ordered = getenv("NVMTL_WS_ORDERED_WAIT");
         nvmtl_ordered_wait_allowed = nvmtl_idle_submit_allowed && ordered && !strcmp(ordered, process);
         const char *value = getenv("NVMTL_WS_WAIT_COMPLETION");
@@ -956,17 +964,25 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
 }
 - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
     if (!handlers.count) return;
+    nvmtl_ws_configure();
     dispatch_queue_t order;
     dispatch_queue_t target;
+    BOOL custom;
+    unsigned prior = 0;
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
         if (!_queue->_callbackOrderQueue)
             _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
         order = _queue->_callbackOrderQueue;
-        target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        target = _queue->_completionQueue;
+        custom = target != nil;
+        if (!target) target = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        if (nvmtl_inline_allowed)
+            prior = __atomic_fetch_add(&_queue->_callbackBatches, 1u, __ATOMIC_RELAXED);
     }
     const BOOL waiting = scheduled && nvmtl_waiting_submit == (__bridge const void *)self;
-    const BOOL join = waiting && nvmtl_ordered_wait && !*nvmtl_ordered_wait;
+    const BOOL deliver = waiting && !prior && !custom && nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch;
+    const BOOL join = waiting && !deliver && nvmtl_ordered_wait && !*nvmtl_ordered_wait;
     const uint64_t queued = waiting && nvmtl_compositor_wait_trace_enabled() ? mach_absolute_time() : 0;
     dispatch_group_enter(_callbackGroup);
     if (scheduled) dispatch_group_enter(_scheduledGroup);
@@ -980,11 +996,18 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
         if (queued) {
             const uint64_t finished = mach_absolute_time();
             os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
-                "event=ws_schedule pid=%{public}d cb=%{public}llx ordered=%{public}d handlers=%{public}llu queue_ticks=%{public}llu handler_ticks=%{public}llu",
-                getpid(), nvmtl_global_trace_id(self), (int)join, (unsigned long long)handlers.count,
+                "event=ws_schedule pid=%{public}d cb=%{public}llx ordered=%{public}d inline=%{public}d custom=%{public}d prior=%{public}u handlers=%{public}llu queue_ticks=%{public}llu handler_ticks=%{public}llu",
+                getpid(), nvmtl_global_trace_id(self), (int)join, (int)deliver, (int)custom, prior, (unsigned long long)handlers.count,
                 (unsigned long long)(running - queued), (unsigned long long)(finished - running));
         }
+        if (nvmtl_inline_allowed)
+            __atomic_fetch_sub(&self->_queue->_callbackBatches, 1u, __ATOMIC_RELEASE);
     };
+    if (deliver) {
+        nvmtl_inline_callbacks->order = order;
+        nvmtl_inline_callbacks->batch = batch;
+        return;
+    }
     if (join) {
         dispatch_block_t ordered = dispatch_block_create(0, batch);
         if (ordered) {
@@ -1504,12 +1527,24 @@ static void nvmtl_gsub_ahead_pass1(void) {
     }
     BOOL accepted = NO;
     if (direct) {
+        nvmtl_inline_scope scope = {};
+        if (nvmtl_inline_allowed) nvmtl_inline_callbacks = &scope;
         @try { accepted = [self nvmtlSubmitAheadBefore:1]; }
         @finally {
-            @synchronized ([NVMTLCommandBuffer class]) {
-                nvmtl_idle_submitting = NO;
-                nvmtl_pump_buffers();
-            }
+            nvmtl_inline_callbacks = NULL;
+            dispatch_block_t reopen = ^{
+                @synchronized ([NVMTLCommandBuffer class]) {
+                    nvmtl_idle_submitting = NO;
+                    nvmtl_pump_buffers();
+                }
+            };
+            dispatch_block_t deliver = scope.batch;
+            if (deliver) {
+                dispatch_sync(scope.order, ^{
+                    reopen();
+                    deliver();
+                });
+            } else reopen();
         }
     }
     if (measureIdle) {

@@ -22,7 +22,14 @@ static void acceptLog(const char *format, ...) { if (strstr(format, "event=ws_id
 static uint64_t nvmtl_global_trace_id(id cb) { return (uint64_t)(uintptr_t)(__bridge const void *)cb; }
 #define os_log_with_type(channel,level,...) acceptLog(__VA_ARGS__)
 enum { MTLCommandBufferStatusCommitted = 2 };
+typedef struct {
+    dispatch_queue_t order;
+    dispatch_block_t batch;
+} nvmtl_inline_scope;
+static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
+static BOOL nvmtl_inline_allowed;
 static BOOL nvmtl_idle_submitting, nvmtl_pumping;
+static unsigned inlineCount;
 static _Atomic int gsub_inflight, nvmtl_ws_marks_on;
 static BOOL server, late, allowAhead, failSubmit, raiseError;
 static unsigned directCalls, pumps, state;
@@ -74,6 +81,19 @@ NSMutableArray *_parts;
     assert(state==4 && nvmtl_idle_submitting && !_commitMarking && _committed);
     assert(nvmtl_pending_buffers.count==1 && nvmtl_pending_buffers.firstObject==self);
     ++directCalls;
+    if (nvmtl_inline_allowed) {
+        assert(nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch);
+        nvmtl_inline_callbacks->order=dispatch_queue_create("test.inline",DISPATCH_QUEUE_SERIAL);
+        nvmtl_inline_callbacks->batch=^{
+            assert(!nvmtl_inline_callbacks && !nvmtl_idle_submitting && pumps==1);
+            dispatch_semaphore_t unlocked=dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
+                @synchronized([NVMTLCommandBuffer class]) { dispatch_semaphore_signal(unlocked); }
+            });
+            assert(!dispatch_semaphore_wait(unlocked,dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC)));
+            ++inlineCount;
+        };
+    }
     dispatch_semaphore_t proof=dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
         @synchronized([NVMTLCommandBuffer class]) {
@@ -88,7 +108,8 @@ NSMutableArray *_parts;
 ''' + method + r'''
 @end
 int main(void) {
-    for(int arm=0;arm<35;arm++)@autoreleasepool{
+    for(int pass=0;pass<2;pass++) for(int arm=0;arm<35;arm++)@autoreleasepool{
+        nvmtl_inline_allowed=(pass==1); inlineCount=0;
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
         cb->_queue=[NVMTLQueue new];cb->_reservation=[NSObject new];
         cb->_queue->_reservations=[NSMutableArray arrayWithObject:cb->_reservation];
@@ -152,6 +173,7 @@ int main(void) {
         const BOOL expected = (arm==0 || arm==4 || arm==11 || arm==12 || arm==18 ||
                                 arm==23 || arm==24 || arm==25 || arm==33);
         assert(directCalls==(unsigned)expected);
+        assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed?directCalls:0));
         assert(logged==(unsigned)(expected && !raiseError));
         assert(pumps==1 && nvmtl_idle_submitting==(arm==21));
         [nvmtl_pending_buffers removeAllObjects];

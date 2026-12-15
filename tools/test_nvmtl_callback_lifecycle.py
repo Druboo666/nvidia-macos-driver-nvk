@@ -27,6 +27,12 @@ static BOOL trace, waitCompletion, raiseOnCommit, failAllocation;
 static unsigned joined;
 static BOOL nvmtl_idle_submit_allowed = YES;
 static BOOL nvmtl_ordered_wait_allowed = YES;
+typedef struct {
+    dispatch_queue_t order;
+    dispatch_block_t batch;
+} nvmtl_inline_scope;
+static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
+static BOOL nvmtl_inline_allowed;
 enum { NVMTL_WS_WAIT_DEFAULT = 0, MTLCommandBufferStatusError = 5 };
 static void nvmtl_ws_configure(void) {}
 static int nvmtl_ws_wait_policy(void) { return NVMTL_WS_WAIT_DEFAULT; }
@@ -56,7 +62,7 @@ enum { MTLCommandBufferStatusNotEnqueued = 0, MTLCommandBufferStatusScheduled = 
        MTLCommandBufferStatusCompleted = 4 };
 typedef void (^MTLCommandBufferHandler)(id);
 
-@interface NVMTLCommandQueue : NSObject { @public id _completionQueue; dispatch_queue_t _callbackOrderQueue; } @end
+@interface NVMTLCommandQueue : NSObject { @public id _completionQueue; dispatch_queue_t _callbackOrderQueue; unsigned _callbackBatches; } @end
 @implementation NVMTLCommandQueue @end
 @interface NVMTLCommandBuffer : NSObject {
 @public NVMTLCommandQueue *_queue; NSCondition *_completionCondition; dispatch_group_t _callbackGroup, _scheduledGroup;
@@ -170,6 +176,55 @@ int main(void) { @autoreleasepool {
         assert(joined==before+(callbacks && nvmtl_ordered_wait_allowed && !waitCompletion && !failAllocation));
         assert(!dispatch_group_wait(observers,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
         assert(atomic_load(&state)==count+nested+1);
+    }
+    dispatch_sync(queue->_callbackOrderQueue,^{});
+    nvmtl_inline_allowed=YES;
+    nvmtl_ordered_wait_allowed=NO;
+    waitCompletion=NO; failAllocation=NO; trace=YES;
+    NVMTLCommandQueue *empty=[NVMTLCommandQueue new];
+    NVMTLCommandBuffer *inlineBuffer=makeBuffer(empty);
+    __block unsigned stage=0;
+    [inlineBuffer addScheduledHandler:^(id cb) {
+        assert(!nvmtl_inline_callbacks && stage==0);
+        stage=1;
+    }];
+    [inlineBuffer addCompletedHandler:^(id cb) {
+        assert(stage==1);
+        stage=2;
+    }];
+    nvmtl_inline_scope scope={};
+    nvmtl_waiting_submit=(__bridge const void *)inlineBuffer;
+    nvmtl_inline_callbacks=&scope;
+    [inlineBuffer nvmtlMarkScheduled];
+    nvmtl_inline_callbacks=NULL;
+    nvmtl_waiting_submit=NULL;
+    assert(scope.order==empty->_callbackOrderQueue && scope.batch && stage==0);
+    dispatch_block_t run=scope.batch;
+    dispatch_sync(scope.order,^{
+        [inlineBuffer nvmtlFinishCallbacks];
+        run();
+    });
+    [inlineBuffer waitUntilCompleted];
+    dispatch_sync(empty->_callbackOrderQueue,^{});
+    assert(stage==2 && empty->_callbackBatches==0);
+    dispatch_semaphore_t hold=dispatch_semaphore_create(0);
+    NVMTLCommandBuffer *busy=makeBuffer(empty);
+    [busy addCompletedHandler:^(id cb) { waitFor(hold); }];
+    [busy nvmtlFinishCallbacks];
+    for (NVMTLCommandQueue *candidate in @[empty,queue]) {
+        NVMTLCommandBuffer *fallback=makeBuffer(candidate);
+        [fallback addScheduledHandler:^(id cb) { (void)cb; }];
+        nvmtl_inline_scope refused={};
+        nvmtl_waiting_submit=(__bridge const void *)fallback;
+        nvmtl_inline_callbacks=&refused;
+        [fallback nvmtlMarkScheduled];
+        nvmtl_inline_callbacks=NULL;
+        nvmtl_waiting_submit=NULL;
+        assert(!refused.order && !refused.batch);
+        if (candidate==empty) dispatch_semaphore_signal(hold);
+        [fallback waitUntilScheduled];
+        dispatch_sync(candidate->_callbackOrderQueue,^{});
+        assert(!candidate->_callbackBatches);
     }
     raiseOnCommit=YES;
     @try { [makeBuffer(queue) commitAndWaitUntilSubmitted]; assert(0); }
