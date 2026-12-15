@@ -2766,6 +2766,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 static id nvmtl_surface_sync(NVMTLTexture *t) {
     static char key;
     static NSMapTable *monitors;
+    id cached = objc_getAssociatedObject(t, &key);
+    if (cached) return cached;
     @synchronized ([NVMTLTexture class]) {
         id monitor = objc_getAssociatedObject(t, &key);
         if (!monitor) {
@@ -2871,23 +2873,27 @@ static bool nvmtl_surfout_import(void) {
 // right after checking that the seed has not moved (a CPU write, or a newer commit marked it again): a mark that waited
 // for the lock could land after a CPU write that came in meanwhile and make the older VRAM current over it. 50 tries,
 // 2 ms apart; the texture then follows the seed the mark left.
+static void nvmtl_surface_remark_try(dispatch_queue_t queue, NVMTLTexture *r, uint32_t seed, unsigned remaining) {
+    if (IOSurfaceGetSeed(r->_surf) != seed) return;
+    const int marked = nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
+    if (marked > 0 && remaining > 1) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC), queue, ^{
+            nvmtl_surface_remark_try(queue, r, seed, remaining - 1);
+        });
+        return;
+    }
+    if (marked) return;
+    const uint32_t now = IOSurfaceGetSeed(r->_surf);
+    @synchronized (nvmtl_surface_sync(r)) {
+        if (__atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE) != seed || IOSurfaceGetSeed(r->_surf) != now) return;
+        r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, now);
+        __atomic_store_n(&r->_surfSeed, now, __ATOMIC_RELEASE);
+    }
+}
 static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     static dispatch_queue_t queue; static dispatch_once_t once;
     dispatch_once(&once, ^{ queue = dispatch_queue_create("nvmtl.surface-remark", DISPATCH_QUEUE_SERIAL); });
-    dispatch_async(queue, ^{
-        int marked = 1;
-        for (int i = 0; i < 50 && marked > 0; i++) {
-            if (i) usleep(2000);
-            if (IOSurfaceGetSeed(r->_surf) != seed) return;
-            marked = nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
-        }
-        if (marked) return;
-        @synchronized (nvmtl_surface_sync(r)) {
-            if (__atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE) != seed) return;
-            const uint32_t now = IOSurfaceGetSeed(r->_surf);
-            r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, now); __atomic_store_n(&r->_surfSeed, now, __ATOMIC_RELEASE);
-        }
-    });
+    dispatch_async(queue, ^{ nvmtl_surface_remark_try(queue, r, seed, 50); });
 }
 // dirtied: the commit already marked this surface's shared VRAM newest in the kernel (WindowServer, with an accelerator
 // whose page-off waits for the GPU). It is marked again in case a CPU lock paged it off since, but only if the accelerator
