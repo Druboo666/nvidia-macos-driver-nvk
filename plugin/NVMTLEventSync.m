@@ -8,6 +8,8 @@
 #include "nvmtl_writer_handoff.h"
 #include "../kexts/NVRM/nvrm_surfshare_abi.h"
 #include <sys/sysctl.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
@@ -1775,18 +1777,72 @@ static BOOL nvmtl_commit_ahead_on(void) {
 // so a commit only asks for a pass and returns; one pass at a time runs on nvmtl.ahead. A request that arrives while a
 // pass runs makes it run once more, so no commit is left waiting for the worker.
 static atomic_int nvmtl_ahead_state; // 0 idle, 1 running, 2 running and asked again
+static dispatch_semaphore_t nvmtl_ahead_signal;
+
+static void nvmtl_ahead_drain(void) {
+    do {
+        atomic_store(&nvmtl_ahead_state, 1);
+        @autoreleasepool { @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_pumping && !nvmtl_idle_submitting) nvmtl_gsub_ahead_pass(); } }
+        int running = 1;
+        if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
+    } while (1);
+}
+
+static void *nvmtl_ahead_thread(void *context) {
+    (void)context;
+    pthread_setname_np("nvmtl.ahead");
+    for (;;) {
+        dispatch_semaphore_wait(nvmtl_ahead_signal, DISPATCH_TIME_FOREVER);
+        nvmtl_ahead_drain();
+    }
+    return NULL;
+}
+
+static BOOL nvmtl_ahead_thread_selected(void) {
+    const char *value = getenv("NVMTL_WS_AHEAD_THREAD");
+    if (!value || !*value) return NO;
+    if (strcmp(value, "applevtd"))
+        return nvmtl_process_env_on() && getprogname() && !strcmp(value, getprogname());
+    if (!nvmtl_ws_is_windowserver()) return NO;
+    CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
+    if (!match) return NO;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!service) return NO;
+    IOObjectRelease(service);
+    return YES;
+}
+
+static BOOL nvmtl_start_ahead_thread(void) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    if (pthread_attr_init(&attr)) return NO;
+    int failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!failed) failed = pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    if (!failed) {
+        nvmtl_ahead_signal = dispatch_semaphore_create(0);
+        failed = !nvmtl_ahead_signal || pthread_create(&thread, &attr, nvmtl_ahead_thread, NULL);
+    }
+    pthread_attr_destroy(&attr);
+    if (failed) nvmtl_ahead_signal = nil;
+    return !failed;
+}
+
 static void nvmtl_ahead_kick(void) {
-    static dispatch_once_t once; static dispatch_queue_t ahead;
-    dispatch_once(&once, ^{ ahead = dispatch_queue_create("nvmtl.ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
-    if (atomic_exchange(&nvmtl_ahead_state, 2) != 0) return;
-    dispatch_async(ahead, ^{
-        do {
-            atomic_store(&nvmtl_ahead_state, 1);
-            @autoreleasepool { @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_pumping && !nvmtl_idle_submitting) nvmtl_gsub_ahead_pass(); } }
-            int running = 1;
-            if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
-        } while (1);
+    static dispatch_once_t once;
+    static dispatch_queue_t ahead;
+    dispatch_once(&once, ^{
+        if (nvmtl_ahead_thread_selected() && nvmtl_start_ahead_thread()) {
+            nvlog("submit ahead: dedicated worker ready");
+            if (nvmtl_ws_is_windowserver())
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVMTL submit ahead dedicated worker ready");
+        } else {
+            ahead = dispatch_queue_create("nvmtl.ahead",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        }
     });
+    if (atomic_exchange(&nvmtl_ahead_state, 2) != 0) return;
+    if (nvmtl_ahead_signal) dispatch_semaphore_signal(nvmtl_ahead_signal);
+    else dispatch_async(ahead, ^{ nvmtl_ahead_drain(); });
 }
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
