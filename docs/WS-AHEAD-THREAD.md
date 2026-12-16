@@ -5,12 +5,17 @@ submit-ahead pass in WindowServer when the AppleVTD service is available.
 The setting is off by default. Use the user settings block in
 `nvrm610.conf`. A new WindowServer session reads the change.
 
-The worker starts lazily on the first request and lives for the process
-lifetime. Only the idle-to-requested transition signals the semaphore. A
-request arriving during a pass asks for another pass. Creation failure uses
-the original serial dispatch queue. The worker uses the same interactive
-quality of service as that queue. Reservation order, event dependencies,
-in-flight limits, scheduled handlers and fence retirement remain in their
+The normal serial queue handles each request first. When a caller still
+has to wait for scheduling and the pass is queued, it waits up to 400 µs
+before signaling the helper. The serial queue and helper compete to claim
+the queued pass exactly once. Neither may take over a running pass. A new
+request during a pass asks for another pass. The caller always waits for
+the scheduled result and the ordered callbacks.
+
+The optional worker starts lazily and sleeps on a semaphore. It uses the
+same interactive quality of service as the serial queue. Initialization
+failure leaves the original queue in charge. Reservation order, event
+dependencies, in-flight limits and completion checks remain in their
 existing code paths.
 
 Run `python3 tools/test_ws_ahead_thread.py` on macOS to exercise wakeups,

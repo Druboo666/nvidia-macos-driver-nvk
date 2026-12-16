@@ -10254,6 +10254,7 @@ static void nvmtl_late_present(void) {
 }
 - (void)waitUntilScheduled {
     [_completionCondition lock]; _nWait++;
+    if (!_wasScheduled && !_executionDone) nvmtl_ahead_wait_once(_completionCondition);
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
     [_completionCondition unlock];
     dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);

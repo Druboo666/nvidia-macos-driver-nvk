@@ -11,6 +11,8 @@ finish_callbacks = events[events.index("- (void)nvmtlFinishCallbacks") : events.
 objects = (root / "plugin/NVMTLObjects.m").read_text()
 add_handlers = objects[objects.index("- (void)addCompletedHandler:") : objects.index("- (void)enqueue", objects.index("- (void)addCompletedHandler:"))]
 waits = objects[objects.index("- (void)waitUntilCompleted") : objects.index("- (MTLCommandBufferStatus)status", objects.index("- (void)waitUntilCompleted"))]
+gate = events[events.index("static atomic_int nvmtl_ahead_state;"):events.index("static BOOL nvmtl_ahead_drain(")]
+waits = "#include <stdatomic.h>\n" + gate + waits
 
 submit_start = objects.index("- (BOOL)commitAndWaitUntilSubmitted {")
 submit = objects[submit_start:objects.index("\n- (void)commit {", submit_start)]

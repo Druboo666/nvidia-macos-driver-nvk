@@ -19,6 +19,13 @@ test = r'''
 @interface NVMTLCommandBuffer : NSObject @end
 @implementation NVMTLCommandBuffer @end
 static BOOL nvmtl_pumping = YES;
+static BOOL nvmtl_compositor_wait_trace_enabled(void) { return NO; }
+static dispatch_queue_t original_queue;
+static dispatch_queue_t intercept(const char *label, dispatch_queue_attr_t attr) {
+    original_queue = dispatch_queue_create(label, attr);
+    return original_queue;
+}
+#define dispatch_queue_create intercept
 static int visible_service, server, fail_start, calls, opt;
 static atomic_int generation, done, active, passes;
 static dispatch_semaphore_t entered, release, pending;
@@ -100,6 +107,22 @@ int main(int argc, char **argv) { @autoreleasepool {
     quiet();
     assert(atomic_load(&passes) == before);
     @synchronized ([NVMTLCommandBuffer class]) { nvmtl_idle_submitting = NO; }
+    if (nvmtl_ahead_signal) {
+        dispatch_suspend(original_queue);
+        int saved = atomic_load(&passes);
+        NSCondition *condition = [NSCondition new];
+        [condition lock];
+        nvmtl_ahead_kick();
+        assert(atomic_load(&nvmtl_ahead_state) == NVMTL_AHEAD_QUEUED);
+        nvmtl_ahead_wait_once(condition);
+        [condition unlock];
+        quiet();
+        assert(atomic_load(&passes) == saved + 1);
+        dispatch_resume(original_queue);
+        dispatch_sync(original_queue, ^{});
+        assert(atomic_load(&passes) == saved + 1);
+        ++before;
+    }
     for (int i = 0; i < 300; ++i) {
         atomic_fetch_add(&generation, 1);
         nvmtl_ahead_kick();

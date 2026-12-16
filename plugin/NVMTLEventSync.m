@@ -1776,24 +1776,45 @@ static BOOL nvmtl_commit_ahead_on(void) {
 // that stalled WindowServer's window drags on the 2.3.6 kexts within a few thousand flips (I-069, N-160 against N-166),
 // so a commit only asks for a pass and returns; one pass at a time runs on nvmtl.ahead. A request that arrives while a
 // pass runs makes it run once more, so no commit is left waiting for the worker.
-static atomic_int nvmtl_ahead_state; // 0 idle, 1 running, 2 running and asked again
+static atomic_int nvmtl_ahead_state;
+enum { NVMTL_AHEAD_IDLE, NVMTL_AHEAD_RUNNING, NVMTL_AHEAD_REPEAT, NVMTL_AHEAD_QUEUED };
 static dispatch_semaphore_t nvmtl_ahead_signal;
+static atomic_int nvmtl_ahead_armed;
+static atomic_int nvmtl_ahead_requested;
 
-static void nvmtl_ahead_drain(void) {
-    do {
-        atomic_store(&nvmtl_ahead_state, 1);
+static void nvmtl_ahead_wait_once(NSCondition *condition) {
+    if (!atomic_load_explicit(&nvmtl_ahead_armed, memory_order_acquire) ||
+        atomic_load(&nvmtl_ahead_state) != NVMTL_AHEAD_QUEUED) return;
+    if (![condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.0004]] &&
+        atomic_load(&nvmtl_ahead_state) == NVMTL_AHEAD_QUEUED &&
+        !atomic_exchange(&nvmtl_ahead_requested, 1))
+        dispatch_semaphore_signal(nvmtl_ahead_signal);
+}
+
+static BOOL nvmtl_ahead_drain(void) {
+    int waiting = NVMTL_AHEAD_QUEUED;
+    if (!atomic_compare_exchange_strong(&nvmtl_ahead_state, &waiting, NVMTL_AHEAD_RUNNING)) return NO;
+    for (;;) {
         @autoreleasepool { @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_pumping && !nvmtl_idle_submitting) nvmtl_gsub_ahead_pass(); } }
-        int running = 1;
-        if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
-    } while (1);
+        int running = NVMTL_AHEAD_RUNNING;
+        if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, NVMTL_AHEAD_IDLE)) return YES;
+        atomic_store(&nvmtl_ahead_state, NVMTL_AHEAD_RUNNING);
+    }
 }
 
 static void *nvmtl_ahead_thread(void *context) {
     (void)context;
-    pthread_setname_np("nvmtl.ahead");
+    pthread_setname_np("nvmtl.ahead.assist");
+    uint64_t recovered = 0;
     for (;;) {
         dispatch_semaphore_wait(nvmtl_ahead_signal, DISPATCH_TIME_FOREVER);
-        nvmtl_ahead_drain();
+        atomic_store(&nvmtl_ahead_requested, 0);
+        if (nvmtl_ahead_drain()) {
+            ++recovered;
+            if ((recovered <= 4 || !(recovered & 63u)) && nvmtl_compositor_wait_trace_enabled())
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                    "NVMTL submit ahead delayed passes=%{public}llu", (unsigned long long)recovered);
+        }
     }
     return NULL;
 }
@@ -1831,18 +1852,23 @@ static void nvmtl_ahead_kick(void) {
     static dispatch_once_t once;
     static dispatch_queue_t ahead;
     dispatch_once(&once, ^{
+        ahead = dispatch_queue_create("nvmtl.ahead",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         if (nvmtl_ahead_thread_selected() && nvmtl_start_ahead_thread()) {
-            nvlog("submit ahead: dedicated worker ready");
+            atomic_store_explicit(&nvmtl_ahead_armed, 1, memory_order_release);
+            nvlog("submit ahead: delayed assistance ready");
             if (nvmtl_ws_is_windowserver())
-                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVMTL submit ahead dedicated worker ready");
-        } else {
-            ahead = dispatch_queue_create("nvmtl.ahead",
-                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVMTL submit ahead delayed assistance ready");
         }
     });
-    if (atomic_exchange(&nvmtl_ahead_state, 2) != 0) return;
-    if (nvmtl_ahead_signal) dispatch_semaphore_signal(nvmtl_ahead_signal);
-    else dispatch_async(ahead, ^{ nvmtl_ahead_drain(); });
+    int current = atomic_load(&nvmtl_ahead_state);
+    for (;;) {
+        if (current == NVMTL_AHEAD_QUEUED || current == NVMTL_AHEAD_REPEAT) return;
+        int next = current == NVMTL_AHEAD_RUNNING ? NVMTL_AHEAD_REPEAT : NVMTL_AHEAD_QUEUED;
+        if (!atomic_compare_exchange_weak(&nvmtl_ahead_state, &current, next)) continue;
+        if (next == NVMTL_AHEAD_QUEUED) dispatch_async(ahead, ^{ nvmtl_ahead_drain(); });
+        return;
+    }
 }
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
