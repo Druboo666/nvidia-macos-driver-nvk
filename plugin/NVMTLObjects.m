@@ -111,14 +111,19 @@ static void nvmtl_ws_gap_binding(IOSurfaceRef surface, uint32_t seed) {
     os_log_with_type(nvmtl_ws_gap_log(), OS_LOG_TYPE_DEFAULT,
         "event=ws_cadence end=%{public}llu span=%{public}llu cpu=%{public}llu peak=%{public}llu peak_cpu=%{public}llu offset=%{public}llu from=%{public}u to=%{public}u points=%{public}u"
         " upload=%{public}llu upload_cpu=%{public}llu part=%{public}llu part_cpu=%{public}llu"
-        " u_offset=%{public}llu u_from=%{public}u u_to=%{public}u path=%{public}u",
+        " u_offset=%{public}llu u_from=%{public}u u_to=%{public}u path=%{public}u"
+        " commit=%{public}llu commit_cpu=%{public}llu commit_offset=%{public}llu"
+        " schedule=%{public}llu schedule_cpu=%{public}llu schedule_offset=%{public}llu",
         (unsigned long long)out.end, (unsigned long long)out.span, (unsigned long long)out.cpu,
         (unsigned long long)out.peak, (unsigned long long)out.peakCpu, (unsigned long long)out.offset,
         out.from, out.to, out.events,
         (unsigned long long)(out.upload.start ? tick - out.upload.start : 0),
         (unsigned long long)(out.upload.start ? cpu - out.upload.cpuStart : 0),
         (unsigned long long)out.upload.peak, (unsigned long long)out.upload.peakCpu,
-        (unsigned long long)out.upload.offset, out.upload.from, out.upload.to, out.upload.path);
+        (unsigned long long)out.upload.offset, out.upload.from, out.upload.to, out.upload.path,
+        (unsigned long long)out.commit.peak, (unsigned long long)out.commit.peakCPU,
+        (unsigned long long)out.commit.offset, (unsigned long long)out.schedule.peak,
+        (unsigned long long)out.schedule.peakCPU, (unsigned long long)out.schedule.offset);
 }
 static BOOL nvmtl_p010_debug_log_enabled(void) {
     static nvmtl_debug_log_gate gate;

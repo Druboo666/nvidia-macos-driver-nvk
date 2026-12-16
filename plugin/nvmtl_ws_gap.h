@@ -14,9 +14,30 @@ typedef struct {
     unsigned from, to, path;
 } nvmtl_ws_upload_gap;
 typedef struct {
+    uint64_t start, startCPU, peak, peakCPU, offset;
+    unsigned depth;
+} nvmtl_ws_call_gap;
+
+static inline void nvmtl_ws_gap_enter(nvmtl_ws_call_gap *c, uint64_t now, uint64_t cpu) {
+    if (!c->depth++) {
+        c->start = now;
+        c->startCPU = cpu;
+    }
+}
+
+static inline void nvmtl_ws_gap_exit(nvmtl_ws_call_gap *c, uint64_t now, uint64_t cpu, uint64_t origin) {
+    if (!c->depth || --c->depth || c->start < origin || c->start > now || c->startCPU > cpu) return;
+    if (now - c->start > c->peak) {
+        c->peak = now - c->start;
+        c->peakCPU = cpu - c->startCPU;
+        c->offset = c->start - origin;
+    }
+}
+typedef struct {
     uint64_t end, span, cpu, peak, peakCpu, offset;
     unsigned from, to, events;
     nvmtl_ws_upload_gap upload;
+    nvmtl_ws_call_gap commit, schedule;
 } nvmtl_ws_gap_record;
 typedef struct {
     uint64_t bound, cpu, last, lastCpu;
@@ -36,6 +57,13 @@ static inline void nvmtl_ws_gap_note(nvmtl_ws_gap_state *s, uint64_t now, uint64
         s->record.offset = s->last - s->bound;
         s->record.from = s->phase;
         s->record.to = phase;
+    }
+    switch (phase) {
+    case NVG_COMMIT: nvmtl_ws_gap_enter(&s->record.commit, now, cpu); break;
+    case NVG_COMMITTED: nvmtl_ws_gap_exit(&s->record.commit, now, cpu, s->bound); break;
+    case NVG_WAIT: nvmtl_ws_gap_enter(&s->record.schedule, now, cpu); break;
+    case NVG_SCHEDULED: nvmtl_ws_gap_exit(&s->record.schedule, now, cpu, s->bound); break;
+    default: break;
     }
     nvmtl_ws_upload_gap *u = &s->record.upload;
     if (phase == NVG_UPLOAD) {
@@ -78,6 +106,7 @@ static inline int nvmtl_ws_gap_observe(nvmtl_ws_gap_state *s, uint64_t now, uint
         const uint64_t span = now - s->bound;
         if (s->stable >= 3 && span <= 150000000 &&
             (span >= 24000000 || s->record.peak >= 13000000 ||
+             s->record.commit.peak >= 4000000 || s->record.schedule.peak >= 4000000 ||
              (s->record.upload.start && now - s->record.upload.start >= 1500000) ||
              !(s->counted++ & 511u))) {
             *out = s->record;

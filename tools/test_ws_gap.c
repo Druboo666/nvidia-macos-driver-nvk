@@ -104,7 +104,49 @@ static void exercise_upload(void) {
     nvmtl_ws_gap_note(&s, t + 1300, cpu + 400, NVG_LOCKING);
     assert(!s.bound && !s.record.upload.start);
 }
+static void exercise_calls(void) {
+    nvmtl_ws_gap_state s = {0};
+    nvmtl_ws_gap_record r = {0};
+    uint64_t tick = 3000000000, cpu = 93000;
+    for (unsigned i = 0; i < 7; ++i) {
+        if (i) {
+            nvmtl_ws_gap_note(&s, tick - 8000000, cpu - 14000, NVG_COMMITTED);
+            nvmtl_ws_gap_note(&s, tick - 7900000, cpu - 13000, NVG_SCHEDULED);
+        }
+        nvmtl_ws_gap_observe(&s, tick, cpu, 330, i, &r);
+        assert(!r.commit.peak && !r.schedule.peak);
+        tick += 16666666; cpu += 40000;
+    }
+    tick=s.bound;
+    cpu=s.cpu;
+    nvmtl_ws_gap_note(&s, tick+1100000, cpu+10000, NVG_COMMIT);
+    nvmtl_ws_gap_note(&s, tick+1200000, cpu+20000, NVG_COMMIT);
+    nvmtl_ws_gap_note(&s, tick+1300000, cpu+90000, NVG_COMMITTED);
+    nvmtl_ws_gap_note(&s, tick+1400000, cpu+120000, NVG_COMMITTED);
+    nvmtl_ws_gap_note(&s, tick+1500000, cpu+125000, NVG_WAIT);
+    nvmtl_ws_gap_note(&s, tick+1800000, cpu+126000, NVG_WAIT);
+    nvmtl_ws_gap_note(&s, tick+1900000, cpu+129000, NVG_SCHEDULED);
+    nvmtl_ws_gap_note(&s, tick+10161034, cpu+178000, NVG_SCHEDULED);
+    nvmtl_ws_gap_note(&s, tick+10200000, cpu+190000, NVG_COMMIT);
+    nvmtl_ws_gap_note(&s, tick+10300000, cpu+208000, NVG_COMMITTED);
+    assert(nvmtl_ws_gap_observe(&s,tick+16666666,cpu+500000,330,7,&r));
+    assert(r.commit.peak==300000 && r.commit.offset==1100000 && r.commit.peakCPU==110000);
+    assert(r.schedule.peak==8661034 && r.schedule.offset==1500000 && r.schedule.peakCPU==53000);
+    assert(!s.record.commit.depth && !s.record.schedule.depth);
+    tick=s.bound;
+    cpu=s.cpu;
+    nvmtl_ws_gap_note(&s, tick+30000, cpu+5000, NVG_COMMIT);
+    nvmtl_ws_gap_note(&s, tick+6100000, cpu+300000, NVG_COMMITTED);
+    nvmtl_ws_gap_note(&s, tick+8100000, cpu+600000, NVG_WAIT);
+    nvmtl_ws_gap_note(&s, tick+8200000, cpu+670000, NVG_SCHEDULED);
+    assert(nvmtl_ws_gap_observe(&s,tick+26100000,cpu+1710000,331,5,&r));
+    assert(r.peak==17900000 && r.from==NVG_SCHEDULED && r.to==NVG_BIND);
+    assert(r.commit.peak==6070000 && r.schedule.peak==100000 && r.schedule.peakCPU==70000);
+    assert(!s.record.commit.peak && !s.record.schedule.peak);
+    puts("PASS nested and incomplete submissions, independent queue waits and reset at a frame boundary");
+}
 int main(void) {
+    exercise_calls();
     exercise_upload();
     puts("PASS upload tracker duplicate, CPU cost, lock wait, fallback, cancellation and timer reset");
     pthread_t threads[4];
