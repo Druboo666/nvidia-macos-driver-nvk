@@ -1,0 +1,136 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_sync.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_sync.c
+@@ -1,6 +1,9 @@
+ #include "nvkmd_nvrm.h"
+ 
+ #include <poll.h>
++#include <IOKit/IOKitLib.h>
++#include <os/log.h>
++#include "../../nvmtl_cfg.h"
+ 
+ #include "vk_log.h"
+ #include "nvk_device.h"
+@@ -348,6 +351,75 @@
+    return VK_SUCCESS;
+ }
+ 
++struct nvrm_fence_cursor {
++   uint64_t wanted;
++   uint32_t slot, generation, seen;
++   int fd;
++};
++
++static pthread_once_t nvrm_fence_once = PTHREAD_ONCE_INIT;
++static bool nvrm_fence_enabled;
++static int nvrm_fence_unavailable;
++
++static void
++nvrm_fence_init(void)
++{
++   const char *name = getprogname();
++   const char *selected = nvmtl_cfg_getenv("NVRM_EVENT_FENCE_SLEEP");
++   if (!name || !*name || !selected || !*selected)
++      return;
++   if (!strcmp(selected, "applevtd")) {
++      if (strcmp(name, "WindowServer"))
++         return;
++      CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
++      io_service_t service = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : 0;
++      if (!service)
++         return;
++      IOObjectRelease(service);
++   } else if (strcmp(selected, name)) {
++      return;
++   }
++   nvrm_fence_enabled = nvkmd_nvrm_event_wait_on();
++}
++
++static bool
++nvrm_fence_step(struct nvrm_fence_cursor *cursor, int fd, uint32_t slot,
++                uint32_t gen, uint64_t seq, uint64_t timeout_ns)
++{
++   if (fd < 0 || __atomic_load_n(&nvrm_fence_unavailable, __ATOMIC_RELAXED))
++      return false;
++   pthread_once(&nvrm_fence_once, nvrm_fence_init);
++   if (!nvrm_fence_enabled)
++      return false;
++
++   const bool armed = cursor->fd == fd && cursor->slot == slot &&
++                      cursor->generation == gen && cursor->wanted == seq;
++   uint32_t sleep_us = 0;
++   if (armed) {
++      const uint64_t now = os_time_get_nano();
++      if (now >= timeout_ns || timeout_ns - now < 1000)
++         return true;
++      const uint64_t left = (timeout_ns - now) / 1000;
++      sleep_us = left < 1000 ? (uint32_t)left : 1000;
++   }
++   const int64_t observed = nvrm_xnu_wait_event(fd, armed ? cursor->seen : 0, sleep_us);
++   if (observed < 0) {
++      cursor->fd = -1;
++      __atomic_store_n(&nvrm_fence_unavailable, 1, __ATOMIC_RELAXED);
++      return false;
++   }
++   *cursor = (struct nvrm_fence_cursor) {
++      .fd = fd, .slot = slot, .generation = gen, .wanted = seq, .seen = (uint32_t)observed,
++   };
++   if (armed) {
++      static int announced;
++      if (!__atomic_load_n(&announced, __ATOMIC_RELAXED) &&
++          !__atomic_exchange_n(&announced, 1, __ATOMIC_RELAXED))
++         os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVK binary fence event wait armed");
++   }
++   return true;
++}
++
+ /* The wait: each pass reaps every sync under the lock and sums the semaphores of the channels it still needs.
+  * A changed error notifier = DEVICE_LOST at once; those semaphores standing still for NVRM_FLUSH_TIMEOUT_MS =
+  * DEVICE_LOST with the old diagnostic; a wait on a CPU signal or an unsubmitted value has only abs_timeout. */
+@@ -360,10 +432,13 @@
+    int64_t tp = t0;
+    uint64_t lastSum = 0;
+    bool seen = false;
++   struct nvrm_fence_cursor cursor = { .fd = -1 };
+    nvkmd_nvrm_gsub_count(NVRM_GS_WAITS);
+    for (;;) {
+       uint32_t done = 0, nh = 0, hslot[8], hgen[8];
+       uint64_t hseq[8], sum = 0;
++      bool binary = false;
++      int fd = -1;
+       pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);
+       for (uint32_t i = 0; i < n; i++) {
+          struct nvkmd_nvrm_sync *s = vk_sync_as_nvkmd_nvrm_sync(waits[i].sync);
+@@ -377,6 +452,7 @@
+             done++;
+             continue;
+          }
++         binary = n == 1 && !pending && !any && s->npend == 1 && nvrm_gsub_is_binary(s);
+          for (uint32_t p = 0; p < s->npend; p++) {
+             if (s->pend[p].value < want)
+                continue;
+@@ -393,8 +469,12 @@
+       }
+       for (unsigned h = 0; h < nh; h++) {
+          const struct nvkmd_nvrm_slot *sl = &nvkmd_nvrm_slots[hslot[h]];
+-         if (sl->ctx != NULL && sl->gen == hgen[h])
+-            sum += __atomic_load_n(sl->sem, __ATOMIC_ACQUIRE);
++         if (sl->ctx != NULL && sl->gen == hgen[h]) {
++            const uint64_t value = __atomic_load_n(sl->sem, __ATOMIC_ACQUIRE);
++            sum += value;
++            if (binary && nh == 1 && value < hseq[h] && !sl->ctx->ceOnly && sl->dev)
++               fd = nvkmd_nvrm_dev(sl->dev)->osEvent;
++         }
+       }
+       pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
+       if (any ? (done > 0 || n == 0) : done == n) {
+@@ -427,6 +507,10 @@
+             return r;
+          tp = t;
+       }
++      if (fd >= 0 && t - t0 >= 2000 &&
++          nvrm_fence_step(&cursor, fd, hslot[0], hgen[0], hseq[0], abs_timeout_ns))
++         continue;
++      cursor.fd = -1;
+       nvkmd_nvrm_wait_block(t - t0, nh, hslot, hgen, hseq);   /* b73 */
+    }
+ }
