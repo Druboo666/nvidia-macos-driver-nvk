@@ -246,7 +246,8 @@ int main(void) { @autoreleasepool {
 } }
 '''
 
-defaults = section(objects, '    const float defaultBlend[4]', '    e->_visBuf')
+defaults_end = '    (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);'
+defaults = section(objects, '    const float defaultBlend[4]', defaults_end) + defaults_end + '\n'
 state = r'''
 #include <assert.h>
 #include <stdio.h>
