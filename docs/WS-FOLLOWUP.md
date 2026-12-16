@@ -5,7 +5,10 @@ WindowServer with the AppleVTD service. The existing idle and ready
 submission policies must already select this process. The default is off.
 
 A successful caller submission opens a two-millisecond opportunity on that
-thread. Only the next ordinary commit can consume it. It must have one
+thread. Only the next ordinary commit can consume it. A different queue
+must already have accepted work in flight. This command must have the sole
+reservation on its queue. An idle queue pair stays on the normal path.
+The candidate must have one
 encoded part, no host inputs, no event dependencies and no deferred surface
 publication. The same reservation and prior-command checks as the existing
 caller path still apply. Only the first part is attempted, outside the class

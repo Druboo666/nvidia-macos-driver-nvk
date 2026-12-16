@@ -1680,16 +1680,19 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     const uint64_t afterMarks = measureCommit ? mach_absolute_time() : 0;
     _scheduleAfterPublish = nvmtl_surface_schedule_after_publish(self);
     const BOOL requested = nvmtl_waiting_submit == (__bridge const void *)self;
-    const BOOL followup = nvmtl_ws_take_followup(requested);
     const BOOL measureIdle = requested && nvmtl_compositor_wait_trace_enabled();
     NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
     unsigned flags = 0;
-    BOOL direct = NO, overlap = NO;
+    BOOL direct = NO, overlap = NO, followup = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
+        const BOOL adjacent = nvmtl_ws_take_followup(requested);
+        followup = adjacent && nvmtl_pumping && !nvmtl_idle_submitting &&
+            nvmtl_pending_buffers.count > 1 && nvmtl_pending_buffers.count <= 4 &&
+            _queue && _queue->_reservations.count == 1 && atomic_load(&gsub_inflight) != 0;
         if (requested || followup) {
             enum {
                 busy = 1u, reserved = 2u, retired = 4u, publishFirst = 8u, unavailable = 16u,
@@ -1739,7 +1742,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
                 }
             }
             direct = !(flags & unavailableMask);
-            if (followup && direct && (pieces != 1 || first->signalEvent || first->signals.count ||
+            if (followup && direct && (!overlap || pieces != 1 || first->signalEvent || first->signals.count ||
                                       first->copyInputs.count || !first->encoders)) direct = NO;
         }
         if (direct) nvmtl_idle_submitting = YES;

@@ -130,7 +130,7 @@ NSMutableArray *_parts;
 ''' + method + r'''
 @end
 int main(void) {
-    for(int pass=0;pass<2;pass++) for(int arm=0;arm<88;arm++)@autoreleasepool{
+    for(int pass=0;pass<2;pass++) for(int arm=0;arm<92;arm++)@autoreleasepool{
         nvmtl_inline_allowed=(pass==1); inlineCount=0;
         nvmtl_ws_last_submit=0; followupCount=0;
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
@@ -170,8 +170,15 @@ int main(void) {
                 nvmtl_ws_last_submit=fakeTime-2000000;
                 nvmtl_waiting_submit=NULL;
                 p->copyInputs=nil;
+                if (arm != 88) {
+                    prev->_queue=[NVMTLQueue new];
+                    [cb->_queue->_reservations removeObjectAtIndex:0];
+                }
             }
             switch(arm){
+                case 89:[nvmtl_pending_buffers removeAllObjects];nvmtl_pumping=NO;atomic_store(&gsub_inflight,0);break;
+                case 90:atomic_store(&gsub_inflight,0);break;
+                case 91:nvmtl_pumping=NO;break;
                 case 71:nvmtl_ws_last_submit--;break;
                 case 72:nvmtl_ws_last_submit=fakeTime+1;break;
                 case 73:nvmtl_ws_last_submit=0;break;
@@ -274,7 +281,7 @@ int main(void) {
                                 arm==49 || arm==55 || arm==56 || (arm>=67 && arm<=70) || arm==86 || arm==87);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(directCalls==(unsigned)expected);
-        assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && (!observedOverlap || arm==36)?directCalls:0));
+        assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && arm<70 && (!observedOverlap || arm==36)?directCalls:0));
         assert(logged==(unsigned)(expected && !raiseError && arm<70));
         assert(followupCount==(unsigned)(arm==70 || arm==86));
         if (arm>=70) assert(!nvmtl_ws_last_submit);
