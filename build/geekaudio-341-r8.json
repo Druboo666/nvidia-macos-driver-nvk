@@ -1,0 +1,46 @@
+{
+  "release": "v3.4.1-geekaudio.8-stable",
+  "base": "b57f582c04d4e9198341207fa507d43e720aa7dc",
+  "base_archive_sha256": "1d90ef2e7287e5ecee38f0070eaf91776ff9be8f80d0fc9fa789ab10dab2b013",
+  "base_manifest_sha256": "0b2b63c9ed2c04db07f23e53c4622cf87466030d327346f6d79185873fa841bd",
+  "upstream_release": "c483aa8b1da76cfccf0a820aac95c3efb3847768",
+  "upstream_main": "945ebefcd1e80b82db438202e732953eb9eeeb49",
+  "build": {
+    "FB_DEFS": "-DNVRM_COPY_GPU_DEFAULT=1 -DNVRMFB_VBL_REQUESTS=3",
+    "NVACCEL_BUFFERED_RETRY_DEFAULT": "1",
+    "NVACCEL_SURFACE_WAKE_DEFAULT": "1"
+  },
+  "defaults": {
+    "NVMTL_P010_MAPPING_PROFILE": "dual-pool-ring",
+    "NVMTL_P010_ASYNC": "1",
+    "NVMTL_WS_SNAPSHOT": "1",
+    "NVMTL_WS_IDLE_SUBMIT": "WindowServer",
+    "NVMTL_WS_STREAM_INPUT": "WindowServer",
+    "NVMTL_WS_INLINE_SCHEDULED": "WindowServer",
+    "NVMTL_MAIN10_REUSE": "1",
+    "NVMTL_MAIN10_LOCAL": "1",
+    "NVMTL_MAIN10_POOL_CACHE": "1",
+    "NVMTL_WS_READY_SUBMIT": "WindowServer",
+    "NVMTL_P010_ACTIVE_SWEEP": "1",
+    "NVMTL_WS_SINGLE_SURFACE": "WindowServer"
+  },
+  "runtime_source": "dea6dc1533a340666904685947f1140cdf50eb54",
+  "components": {
+    "NVRM": {
+      "uuid": "7EAAA817-252E-3281-91F1-6A54B42A6A79",
+      "sha256": "e1c6d9f79bfda66ce50ee24b34059bf383558b703727ad73474f9c23696701cf"
+    },
+    "NVRMFB": {
+      "uuid": "203554C9-9E12-3941-AD19-E92ABBAD607B",
+      "sha256": "484a0c2e17ee9ae9f4b18a2fda8459a6b6277fc2b271000945d4647636eff037"
+    },
+    "NVMTLDriver": {
+      "uuid": "EC93F9B2-EF5F-3B35-AF77-45413F9931FD",
+      "sha256": "26481aa7386cd4b7d69259859251fa9a6f43812c32d939f4097be37275a46164"
+    }
+  },
+  "companions": {
+    "nvidia-arm-scripts-3.4.1.tar.gz": "cb70086d4eacba88c65d90c53a15dd46a1658a03ddae97a73e7be2c74a21e95f",
+    "wine-nvk-provider-3.4.1-nvk-dxvk-3.2.tar.gz": "2a69e0cfdc035a2fb21faab499cf6905444dc3008756b160e9c36d3406208f53"
+  }
+}

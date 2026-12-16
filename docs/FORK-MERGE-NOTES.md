@@ -1,5 +1,41 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.4.1 Revision 8, 2026-12-16
+
+Revision 8 follows the [Revision 7 release](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v3.4.1-geekaudio.7-stable)
+at `b57f582c`. The HighDelay main base remains `945ebefc`, including
+the changes after upstream tag `v3.4.1-nvk` at `c483aa8b`. The
+[profile](../build/geekaudio-341-r8.json) pins the donor, upstream revisions,
+runtime source and the three replaced executables. See the
+[playback and BAR measurements](GEEKAUDIO-R8.md).
+
+* Publish BAR1 and the ReBAR capability on the claimed IOPCIDevice.
+  Take the initial size from the first valid pre-resize sample, the live size
+  from the final resource and the maximum from both supported-size bit fields.
+  Preserve unknown, absent and present capabilities as distinct states.
+* Keep the generic framebuffer build flags from Revision 7. Hardware callback
+  filtering on the first two heads is a privileged diagnostic that defaults
+  to zero. Preserve the request masks, timer fallback, trace provenance and
+  invalid-mask tests. Keep the four new counters read-only. The panel-specific
+  build flags stay outside the release profile.
+* Enable `NVMTL_WS_READY_SUBMIT=WindowServer` with the existing idle-submit
+  and inline-scheduled gates. Check queue reservations, outstanding copies,
+  events and writer publication before handing off callbacks. Use
+  `NVMTL_WS_SINGLE_SURFACE=WindowServer` for the protected sole-writer path.
+  Retain the kernel dirty mark before the pending mark and release only the
+  last holder. Multiple writers and tracing keep their existing ordering.
+* Enable `NVMTL_P010_ACTIVE_SWEEP=1` with the dual-pool profile. Preserve
+  the 32-entry and 768 MiB limits, generation validation and the full fallback
+  for partial mappings. Static sampler reuse remains function-local and each
+  recording still restores the application's slots. Keep the QQNT host and
+  GPU helper exception scoped to the matching bundle and loaded framework.
+* Stage the checksum-verified Revision 7 payload with `build/stage_package.py`
+  and replace NVRM, NVRMFB and the Metal plugin. Merge the profile defaults into
+  the shipped configuration once per key. User overrides remain last at install.
+  Keep the signed codec pair, both OS accelerators, NMXAudio 1.0.2 and its build
+  identity, NVWebKitFixup, optional panels and pinned runtime archives. Validate
+  the extracted payload and link an isolated Tahoe collection including audio.
+
 ## GeekAudio 3.4.1 Revision 7, 2026-12-15
 
 Revision 7 starts at Revision 6 (`d76e0a04`) and includes the HighDelay
