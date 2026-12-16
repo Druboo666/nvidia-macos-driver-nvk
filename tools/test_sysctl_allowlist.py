@@ -22,6 +22,7 @@ DISPLAY_CONTROL_REVIEW = {
     "nvaccel_iop_copy_retry": "Privileged bounded retry selector. Unknown values disable deferral.",
     "nvaccel_surface_wake_scope": "Privileged wake grouping. Only 1 selects keyed waits. Both wait sets can be woken.",
     "nvrmfb_vbl_queue_mask": "Privileged deferral filter for requested VBL heads only. Disabled at boot, invalid masks preserve normal delivery.",
+    "nvrmfb_vbl_phase_mask": "Privileged per-head phase policy. Off at boot. Invalid or conflicting selections fail open to normal callback delivery.",
     "nvrmfb_vbl_request_mask": "Privileged callback mask for the first two heads. Values outside 0 through 3 do not mask callbacks.",
 }
 WRITABLE = set(DISPLAY_CONTROL_REVIEW) | {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
@@ -89,8 +90,12 @@ for control in DISPLAY_CONTROL_REVIEW:
     arm(control + " cannot become user writable", bool(problems(
         'SYSCTL_INT(_debug, OID_AUTO, ' + control + ', CTLFLAG_RW | CTLFLAG_ANYBODY, &value, 0, "");')))
 arm("hardware VBL filtering starts disabled", contents.count("static int gVblQueueMask = 0;") == 1)
+arm("hardware VBL phase check starts disabled", contents.count("static int gVblPhaseMask = 0;") == 1)
+arm("nvrmfb_vbl_phase_mask is tied to the approved storage", any(
+    m.group(1) == "nvrmfb_vbl_phase_mask" and m.group(2).partition(",")[2].partition(",")[0].strip() == "&gVblPhaseMask"
+    for m in DECL.finditer(contents)))
 for head in (0, 1):
-    for field in ("skipped", "unarmed"):
+    for field in ("skipped", "unarmed", "phase_checks", "phase_late", "phase_deferred"):
         name = f"nvrmfb_vbl_{field}_h{head}"
         flags = [m.group(2).split(",", 1)[0].strip() for m in DECL.finditer(contents) if m.group(1) == name]
         arm(name + " is a read-only counter", flags == ["CTLFLAG_RD | CTLFLAG_LOCKED"] and
