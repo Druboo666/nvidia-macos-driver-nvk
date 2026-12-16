@@ -303,7 +303,11 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 @interface NVMTLRenderCommandEncoder ()
 // this class's own implementation, which the deferred encoder replays a recorded two-argument call into
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u;
-- (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d;
+- (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d
+                 colors:(MTLRenderPassColorAttachmentDescriptorArray *)colors
+                primary:(MTLRenderPassColorAttachmentDescriptor *)primary
+                  depth:(MTLRenderPassDepthAttachmentDescriptor *)da
+           depthTexture:(id<MTLTexture>)depthTarget;
 - (BOOL)nvmtlBeginPassLoad:(uint32_t)load;
 - (void)nvmtlApplyDepthStencil;
 @end

@@ -6172,7 +6172,11 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
     return YES;
 }
 
-- (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+- (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d
+                 colors:(MTLRenderPassColorAttachmentDescriptorArray *)colors
+                primary:(MTLRenderPassColorAttachmentDescriptor *)primary
+                  depth:(MTLRenderPassDepthAttachmentDescriptor *)da
+           depthTexture:(id<MTLTexture>)depthTarget {
     NVMTLCommandBuffer *cb = _cb;
     memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL; _hzAttSkip = 0;
     for (int i = 0; i < NVMTL_NCOL; i++) _colTex[i] = nil;
@@ -6192,23 +6196,26 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
             _pass.sample_pattern.position[i] = (nvmtl_sample_position){ sample[i].x, sample[i].y };
         if (!nvmtl_sample_pattern_valid(&_pass.sample_pattern)) return [self nvmtlPassRefusal:@"sample positions: invalid positions; pass refused"];
     }
-    _pass.depth_store_options = (uint32_t)d.depthAttachment.storeActionOptions;
-    if (d.depthAttachment.storeAction == MTLStoreActionCustomSampleDepthStore)
+    MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
+    id<MTLTexture> stencilTarget = sa.texture;
+    _pass.depth_store_options = (uint32_t)da.storeActionOptions;
+    if (da.storeAction == MTLStoreActionCustomSampleDepthStore)
         _pass.depth_store_options |= MTLStoreActionOptionCustomSamplePositions;
-    _pass.stencil_store_options = (uint32_t)d.stencilAttachment.storeActionOptions;
-    if (d.stencilAttachment.texture && _pass.stencil_store_options)
+    _pass.stencil_store_options = (uint32_t)sa.storeActionOptions;
+    if (stencilTarget && _pass.stencil_store_options)
         return [self nvmtlPassRefusal:@"sample positions: stencil store options are illegal"];
     if ((_pass.depth_store_options | _pass.stencil_store_options) & ~MTLStoreActionOptionCustomSamplePositions)
         return [self nvmtlPassRefusal:@"sample positions: unknown depth/stencil store options"];
 
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
-    if (d.renderTargetArrayLength > UINT32_MAX)
+    const NSUInteger arrayLength = d.renderTargetArrayLength;
+    if (arrayLength > UINT32_MAX)
         return [self nvmtlPassRefusal:@"depth/stencil attachments: renderTargetArrayLength exceeds the supported range; pass refused"];
-    const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
+    const uint32_t NL = arrayLength > 1 ? (uint32_t)arrayLength : 1u;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
-        MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
-        id<MTLTexture> tx = ca.texture, rx = ca.resolveTexture;
+        MTLRenderPassColorAttachmentDescriptor *ca = i ? colors[i] : primary;
+        id<MTLTexture> tx = i ? ca.texture : (id<MTLTexture>)_target;
         if (!tx) continue;
         if (![(id)tx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 colour %u is a %s, not our texture — pass REFUSED", i, object_getClassName(tx)); return NO; }
         NVMTLTexture *t = (NVMTLTexture *)tx; uint32_t cw = 0, ch = 0;
@@ -6238,8 +6245,10 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
                 else nvmtl_surface_in_for_cb(cb, sr);
                 nvmtl_surf_dirty(cb, sr); }
         }
-        MTLStoreAction sa = ca.storeAction;
-        if ((sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionUnknown) && rx) {
+        MTLStoreAction store = ca.storeAction;
+        if (store == MTLStoreActionMultisampleResolve || store == MTLStoreActionStoreAndMultisampleResolve || store == MTLStoreActionUnknown) {
+            id<MTLTexture> rx = i ? ca.resolveTexture : (id<MTLTexture>)_resolve;
+            if (!rx) continue;
             if (![(id)rx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 resolve %u is a %s, not our texture — pass REFUSED", i, object_getClassName(rx)); return NO; }
             NVMTLTexture *r = (NVMTLTexture *)rx; uint32_t rw = 0, rh = 0;
             if (nvmtl_frame_trace_on()) {
@@ -6254,17 +6263,16 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
             if (i) { [cb->_resources addObject:r]; NVMTLTexture *rs = r->_parent ? r->_parent : r; if (rs->_surf) nvmtl_surf_dirty(cb, rs); }
         }
     }
-    MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment; MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
-    id<MTLTexture> dtx = da.texture ? da.texture : sa.texture;
+    id<MTLTexture> dtx = depthTarget ?: stencilTarget;
     NVMTLTexture *depthTexture = nil, *stencilTexture = nil;
     nvmtl_ds_selection depthSelection = {0}, stencilSelection = {0};
     uint32_t depthViewFormat = 0, depthAspect = 0, stencilViewFormat = 0, stencilAspect = 0;
-    if (da.texture && ![(id)da.texture isKindOfClass:[NVMTLTexture class]])
+    if (depthTarget && ![(id)depthTarget isKindOfClass:[NVMTLTexture class]])
         return [self nvmtlPassRefusal:@"depth attachment: texture is not owned by this Metal backend; pass refused"];
-    if (sa.texture && ![(id)sa.texture isKindOfClass:[NVMTLTexture class]])
+    if (stencilTarget && ![(id)stencilTarget isKindOfClass:[NVMTLTexture class]])
         return [self nvmtlPassRefusal:@"stencil attachment: texture is not owned by this Metal backend; pass refused"];
-    if (da.texture) {
-        depthTexture = (NVMTLTexture *)da.texture;
+    if (depthTarget) {
+        depthTexture = (NVMTLTexture *)depthTarget;
         const char *why = NULL;
         if (!nvmtl_ds_select(depthTexture, da.level, da.slice, da.depthPlane, NL, &depthSelection, &why))
             return [self nvmtlPassRefusal:[NSString stringWithFormat:@"depth attachment: %s; pass refused", why ?: "invalid subresource"]];
@@ -6274,16 +6282,16 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
     }
     BOOL stencilDropped = NO;
     const char *stencilDropReason = NULL;
-    if (sa.texture) {
-        stencilTexture = (NVMTLTexture *)sa.texture;
+    if (stencilTarget) {
+        stencilTexture = (NVMTLTexture *)stencilTarget;
         const char *why = NULL;
         if (!nvmtl_ds_select(stencilTexture, sa.level, sa.slice, sa.depthPlane, NL, &stencilSelection, &why)) {
-            if (!da.texture)
+            if (!depthTarget)
                 return [self nvmtlPassRefusal:[NSString stringWithFormat:@"stencil attachment: %s; pass refused", why ?: "invalid subresource"]];
             stencilDropped = YES; stencilDropReason = why ?: "invalid subresource";
         } else if (nvmtl_depthfmt_public(stencilTexture.pixelFormat, &stencilViewFormat, &stencilAspect) ||
                    !(stencilAspect & VK_IMAGE_ASPECT_STENCIL_BIT) || stencilViewFormat != stencilSelection.image->fmt) {
-            if (!da.texture)
+            if (!depthTarget)
                 return [self nvmtlPassRefusal:@"stencil attachment: pixel format or aspect does not match its backing image; pass refused"];
             stencilDropped = YES; stencilDropReason = "pixel format or aspect does not match its backing image";
         }
@@ -6292,7 +6300,7 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
     // NVK's render-pass model has one depth/stencil reference; paired Metal attachments therefore must select
     // the same combined image subresource so both aspects can use one Vulkan image view. A pair that cannot is
     // rendered with the depth attachment alone, as before, instead of refusing the pass.
-    if (da.texture && sa.texture && !stencilDropped) {
+    if (depthTarget && stencilTarget && !stencilDropped) {
         const BOOL combinedBacking = depthSelection.image && stencilSelection.image &&
             depthSelection.image == stencilSelection.image && depthSelection.image->img &&
             depthSelection.image->img == stencilSelection.image->img &&
@@ -6312,11 +6320,11 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
             nvlog("encoder: apps2 separate depth and stencil attachments (%s) - the stencil texture is NOT attached (one depth/stencil attachment)", stencilDropReason);
         stencilTexture = nil;
     }
-    id<MTLTexture> stencilAttachment = stencilDropped ? nil : sa.texture;
+    id<MTLTexture> stencilAttachment = stencilDropped ? nil : stencilTarget;
     if (dtx) {
-        NVMTLTexture *dt = da.texture ? depthTexture : stencilTexture;
+        NVMTLTexture *dt = depthTarget ? depthTexture : stencilTexture;
         if (nvmtl_frame_trace_on()) _frameDepth = dt;
-        nvmtl_ds_selection source = da.texture ? depthSelection : stencilSelection;
+        nvmtl_ds_selection source = depthTarget ? depthSelection : stencilSelection;
         uint32_t dw = 0, dh = 0;
         if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, source.image, 1, source.level, source.slice, source.layers, 0, 0, &_pass.dsview, &dw, &dh)) return NO;
 
@@ -6325,11 +6333,11 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
             depthAction == MTLStoreActionStoreAndMultisampleResolve;
         const BOOL stencilResolveAction = stencilAction == MTLStoreActionMultisampleResolve ||
             stencilAction == MTLStoreActionStoreAndMultisampleResolve;
-        if (da.texture && depthResolveAction && !da.resolveTexture)
+        if (depthTarget && depthResolveAction && !da.resolveTexture)
             return [self nvmtlPassRefusal:@"depth resolve: multisample resolve store action has no resolve texture; pass refused"];
         if (stencilAttachment && stencilResolveAction && !sa.resolveTexture)
             return [self nvmtlPassRefusal:@"stencil resolve: multisample resolve store action has no resolve texture; pass refused"];
-        const BOOL dr = da.texture && da.resolveTexture &&
+        const BOOL dr = depthTarget && da.resolveTexture &&
             (depthResolveAction || depthAction == MTLStoreActionUnknown);
         const BOOL sr = stencilAttachment && sa.resolveTexture &&
             (stencilResolveAction || stencilAction == MTLStoreActionUnknown);
@@ -6394,35 +6402,36 @@ static BOOL nvmtl_ds_select(NVMTLTexture *texture, NSUInteger level, NSUInteger 
         if (dw < w) w = dw;
         if (dh < h) h = dh;
         any = YES;
-        if (da.texture && nvmtl_load_keeps(da.loadAction)) load |= NVMTL_LOAD_DEPTH;
+        if (depthTarget && nvmtl_load_keeps(da.loadAction)) load |= NVMTL_LOAD_DEPTH;
         if (stencilAttachment && nvmtl_load_keeps(sa.loadAction)) load |= NVMTL_LOAD_STENCIL;
     }
     _pass.clear_depth = (float)da.clearDepth; _pass.clear_stencil = sa.clearStencil;
+    const NSUInteger targetWidth = d.renderTargetWidth, targetHeight = d.renderTargetHeight;
     if (!any) {
         // A pass with no attachments: the fragment shader writes through images or buffers only, sized by the descriptor's
         // renderTargetWidth/Height (Blender Eevee's shadow pages, 8192x8192 with image atomics). Vulkan draws it as a render
         // pass with no attachments and a framebuffer of that size. Refusing it crashed Blender on its first shadowed frame
         // (#152). Metal requires the size for such a pass, so a pass without one is still refused.
-        if (!d.renderTargetWidth || !d.renderTargetHeight) {
+        if (!targetWidth || !targetHeight) {
             nvlog("encoder: apps2 a render pass with no attachments and no renderTargetWidth/Height — pass REFUSED"); return NO; }
-        w = (uint32_t)d.renderTargetWidth; h = (uint32_t)d.renderTargetHeight;
+        w = (uint32_t)targetWidth; h = (uint32_t)targetHeight;
         static int said; if (said++ < 4) nvlog("encoder: render pass with no attachments, %ux%u (writes through images/buffers only)", w, h);
     }
-    if (d.renderTargetWidth && d.renderTargetWidth < w) w = (uint32_t)d.renderTargetWidth;
-    if (d.renderTargetHeight && d.renderTargetHeight < h) h = (uint32_t)d.renderTargetHeight;
+    if (targetWidth && targetWidth < w) w = (uint32_t)targetWidth;
+    if (targetHeight && targetHeight < h) h = (uint32_t)targetHeight;
     _pass.load = _load = load; _pass.w = w; _pass.h = h; _pass.layers = NL;
     { static uint32_t seen[16]; static unsigned nseen;
-      const uint32_t shape = (uint32_t)d.colorAttachments[0].loadAction
-                           | ((uint32_t)(da.texture ? da.loadAction + 1 : 0) << 4)
-                           | ((uint32_t)(sa.texture ? sa.loadAction + 1 : 0) << 8)
+      const uint32_t shape = (uint32_t)primary.loadAction
+                           | ((uint32_t)(depthTarget ? da.loadAction + 1 : 0) << 4)
+                           | ((uint32_t)(stencilTarget ? sa.loadAction + 1 : 0) << 8)
                            | (load << 12);
       unsigned k = 0; for (; k < nseen; k++) if (seen[k] == shape) break;
       if (k == nseen && nseen < 16) {
         seen[nseen++] = shape;
         nvlog("encoder: dontcare pass shape — colour0 load action %lu, depth %s action %lu, stencil %s action %lu, load bits 0x%x (DontCare %s)",
-              (unsigned long)d.colorAttachments[0].loadAction,
-              da.texture ? "present" : "absent", (unsigned long)da.loadAction,
-              sa.texture ? "present" : "absent", (unsigned long)sa.loadAction,
+              (unsigned long)primary.loadAction,
+              depthTarget ? "present" : "absent", (unsigned long)da.loadAction,
+              stencilTarget ? "present" : "absent", (unsigned long)sa.loadAction,
               load, nvmtl_dontcare_clears() ? "CLEARS (old behaviour)" : "keeps, as on Apple");
       } }
     cb->_c.depth_view = _pass.dsview;
@@ -6494,11 +6503,12 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     }
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
-    ps = (id<MTLRenderPipelineState>)[self nvmtlColourTwinPipeline:(NVMTLRenderPipelineState *)ps];
     // The same pipeline again inside a begun pass changes nothing: Apple's OpenGL renderer sets it before every draw, so
     // GL games paid a full bind per draw (the GL-on-Metal per-draw overhead). Not inside an open pass-time pool.
     static int psoSkip = -1;   // NVMTL_NO_PSO_SKIP=1 (nvrm610.conf) sets the pipeline every time again, to A/B a glitch against the saving
     if (psoSkip < 0) psoSkip = !nvmtl_switch_is_off(getenv("NVMTL_NO_PSO_SKIP"));
+    if (nvmtl_pso_skip(psoSkip, (__bridge const void *)ps, (__bridge const void *)_ps, _begun, _cb->_c.pt_open && _cb->_c.pt_pool)) return;
+    ps = (id<MTLRenderPipelineState>)[self nvmtlColourTwinPipeline:(NVMTLRenderPipelineState *)ps];
     if (nvmtl_pso_skip(psoSkip, (__bridge const void *)ps, (__bridge const void *)_ps, _begun, _cb->_c.pt_open && _cb->_c.pt_pool)) return;
     // NVMTL_DUMP_PSO=<text>: the first encoder that sets a pipeline whose label contains it has the fragment buffers bound
     // at its end dumped, as NVMTL_DUMP_GROUP does, for apps that label pipelines but push no debug groups (diagnostic)
@@ -6557,7 +6567,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     }
     if (_begun && p->_p.fetch_mask && nvmtl_hz_mode()) [self nvmtlHzForceFull];
     _ps = p;
-    nvmtl_retain_resource(_cb, p);
+    nvmtl_enc_retain(self, p);
     if (_begun && !_cb->_c.active_render_shadows && nvmtl_vk_pass_needs_fetch_shadow(&_pass, &p->_p)) {
         [self nvmtlHzRestart:NO];
         return;
@@ -7173,7 +7183,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
     NVMTLBuffer *b = (NVMTLBuffer *)ib;
     if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
-    nvmtl_retain_resource(_cb, b);
+    nvmtl_enc_retain(self, b);
     if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
@@ -9949,23 +9959,30 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
-    e->_cb = self; e->_framePart = (uint32_t)_parts.count; e->_target = (NVMTLTexture *)d.colorAttachments[0].texture;
+    MTLRenderPassColorAttachmentDescriptorArray *colors = d.colorAttachments;
+    MTLRenderPassColorAttachmentDescriptor *primary = colors[0];
+    MTLRenderPassDepthAttachmentDescriptor *depth = d.depthAttachment;
+    id<MTLTexture> depthTarget = depth.texture;
+    e->_cb = self; e->_framePart = (uint32_t)_parts.count; e->_target = (NVMTLTexture *)primary.texture;
     if (!_resources) _resources = [NVMTLResSet new];
     if (e->_target) [_resources addObject:e->_target];
-    if (d.depthAttachment.texture) [_resources addObject:d.depthAttachment.texture];
-    { MTLStoreAction sa = d.colorAttachments[0].storeAction;
-      if ((sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionUnknown) && d.colorAttachments[0].resolveTexture) {
-          e->_resolve = (NVMTLTexture *)d.colorAttachments[0].resolveTexture; [_resources addObject:e->_resolve]; } }
-    if (d.visibilityResultBuffer) [_resources addObject:d.visibilityResultBuffer];
+    if (depthTarget) [_resources addObject:depthTarget];
+    { MTLStoreAction sa = primary.storeAction;
+      if (sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionUnknown) {
+          e->_resolve = (NVMTLTexture *)primary.resolveTexture;
+          if (e->_resolve) [_resources addObject:e->_resolve]; } }
+    e->_visBuf = (NVMTLBuffer *)d.visibilityResultBuffer;
+    if (e->_visBuf) [_resources addObject:e->_visBuf];
     if (e->_target) { NVMTLTexture *sr = e->_target->_parent ? e->_target->_parent : e->_target;
-        nvmtl_census("render target", [sr nvi]->w, [sr nvi]->h, sr->_surf != NULL);
-        (void)nvtrace_scope([sr nvi]->w, [sr nvi]->h);
-        nvtrace("PASS target %ux%u surf %u view %d load %lu store %lu clear (%.3g %.3g %.3g %.3g) depth %d", [sr nvi]->w, [sr nvi]->h,
-            sr->_surf ? (unsigned)IOSurfaceGetID(sr->_surf) : 0u, e->_target->_parent != nil, (unsigned long)d.colorAttachments[0].loadAction,
-            (unsigned long)d.colorAttachments[0].storeAction, d.colorAttachments[0].clearColor.red, d.colorAttachments[0].clearColor.green,
-            d.colorAttachments[0].clearColor.blue, d.colorAttachments[0].clearColor.alpha, d.depthAttachment.texture != nil);
+        nvk_image *targetImage = [sr nvi];
+        nvmtl_census("render target", targetImage->w, targetImage->h, sr->_surf != NULL);
+        (void)nvtrace_scope(targetImage->w, targetImage->h);
+        nvtrace("PASS target %ux%u surf %u view %d load %lu store %lu clear (%.3g %.3g %.3g %.3g) depth %d", targetImage->w, targetImage->h,
+            sr->_surf ? (unsigned)IOSurfaceGetID(sr->_surf) : 0u, e->_target->_parent != nil, (unsigned long)primary.loadAction,
+            (unsigned long)primary.storeAction, primary.clearColor.red, primary.clearColor.green,
+            primary.clearColor.blue, primary.clearColor.alpha, depthTarget != nil);
         if (sr->_surf) {
-            if (d.colorAttachments[0].loadAction == MTLLoadActionClear) nvmtl_surface_overwrite_recorded(self, sr);
+            if (primary.loadAction == MTLLoadActionClear) nvmtl_surface_overwrite_recorded(self, sr);
             else nvmtl_surface_in_for_cb(self, sr);
             nvmtl_surf_dirty(self, sr); } }
     const float defaultBlend[4] = { 0, 0, 0, 0 };
@@ -9977,11 +9994,10 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvmtl_vk_cmd_set_depth_bias(&_c, 0.0f, 0.0f, 0.0f);
     nvmtl_vk_cmd_set_provoking_last(&_c, 0);
     (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
-    e->_visBuf = (NVMTLBuffer *)d.visibilityResultBuffer;
-    MTLClearColor cc = d.colorAttachments[0].clearColor;
-    BOOL ca8 = d.colorAttachments[0].texture && d.colorAttachments[0].texture.pixelFormat == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
+    MTLClearColor cc = primary.clearColor;
+    BOOL ca8 = e->_target && e->_target.pixelFormat == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
-    if (![e nvmtlBuildPass:d]) e->_refused = YES;
+    if (![e nvmtlBuildPass:d colors:colors primary:primary depth:depth depthTexture:depthTarget]) e->_refused = YES;
     return e;
 }
 // Late frames reported to the integrated GPU's service (nvmtl_late_frames.h). Only when the GPU service says it wants them:
