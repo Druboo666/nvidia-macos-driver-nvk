@@ -633,6 +633,93 @@ done:
     return result;
 }
 
+static void count_p010_lease_release(void *context) {
+    source_lease_owner *owner = context;
+    pthread_mutex_lock(&owner->lock);
+    const unsigned n = atomic_fetch_add_explicit(&owner->releases, 1, memory_order_release);
+    if (n != 0) abort();
+    pthread_cond_broadcast(&owner->released);
+    pthread_mutex_unlock(&owner->lock);
+}
+
+static int run_p010_backlog(backend_api *api, nvk_queue *queue, void *library) {
+    enum { Width = 3840, Height = 2160, Slots = 5 };
+    nvk_image images[Slots][2] = {{{0}}};
+    nvmtl_p010_source_lease leases[Slots] = {{0}};
+    source_lease_owner *owned[Slots] = {0};
+    int direct[Slots] = {0};
+    unsigned count = 0;
+    uint8_t *out = malloc((size_t)Width * Height * 2);
+    if (!out) return -1;
+    void (*hold)(int) = dlsym(library, "nvmtl_probe_hold_retirement");
+    const char *check = getenv("P010_TEST_HELD_SLOTS");
+    int result = -1;
+    if ((hold && !check) || (!hold && check)) goto done;
+    for (unsigned k = 0; k < Slots; ++k) {
+        owned[k] = make_source_lease(api, Width, Height, k + 101, &leases[k]);
+        if (!owned[k]) goto done;
+        leases[k].release = count_p010_lease_release;
+        for (unsigned p = 0; p < 2; ++p) {
+            const uint32_t fmt = p ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R16_UNORM;
+            if (api->image_create(Width >> p, Height >> p, fmt, 2u << p, 0, 1, 0,
+                                  2, 1, &images[k][p])) goto done;
+        }
+    }
+    if (hold) hold(1);
+    for (unsigned k = 0; k < Slots; ++k) {
+        nvk_image *pair[2] = { &images[k][0], &images[k][1] };
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        int status = api->lease_upload(queue, pair, 2, leases[k]);
+        if (status == NVMTL_SURFACE_UPLOAD_FALLBACK) {
+            if (atomic_load_explicit(&owned[k]->releases, memory_order_acquire) != 1) break;
+            const void *bases[2] = { owned[k]->memory, (uint8_t *)owned[k]->memory + leases[k].offsets[1] };
+            const size_t available[2] = { leases[k].offsets[1], owned[k]->buffer.size - leases[k].offsets[1] };
+            status = api->async_upload(queue, pair, bases, leases[k].row_bytes, available, 2);
+        } else if (status == NVMTL_SURFACE_UPLOAD_QUEUED) {
+            direct[k] = 1;
+        }
+        const uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t;
+        const uint64_t wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        if (status != NVMTL_SURFACE_UPLOAD_QUEUED) break;
+        printf("burst,%u,%d,%llu,%llu\n", k + 1, direct[k], wall, cpu);
+        ++count;
+    }
+    if (hold) {
+        for (unsigned k = 0; k < count; ++k) {
+            if (atomic_load_explicit(&owned[k]->releases, memory_order_acquire) != (unsigned)!direct[k] ||
+                direct[k] != ((int)k < atoi(check))) count = 0;
+        }
+        hold(0);
+    }
+    if (count != Slots) {
+        fprintf(stderr, "incomplete submission or incorrect slot ownership\n");
+        return -1;
+    }
+    for (unsigned k = Slots; k-- > 0;) {
+        for (unsigned p = 0; p < 2; ++p) {
+            api->image_upload_barrier(&images[k][p]);
+            if (verify_image(api, queue, &images[k][p], out, Width >> p, Height >> p, 2u << p, k + 101, p))
+                return -1;
+        }
+        if (wait_for_source_release(owned[k])) return -1;
+    }
+    puts("PASS five 4K source leases, reverse readback, exact Y and UV, one release each");
+    result = 0;
+done:
+    for (unsigned k = 0; k < Slots; ++k) {
+        if (owned[k]) {
+            api->buffer_destroy(&owned[k]->buffer);
+            free(owned[k]->memory);
+            free_source_owner(owned[k]);
+        }
+        for (unsigned p = 0; p < 2; ++p)
+            if (images[k][p].img) api->image_destroy(&images[k][p]);
+    }
+    free(out);
+    return result;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || argv[1][0] != '/') {
         fprintf(stderr, "usage: %s /absolute/path/to/candidate/NVMTLDriver\n", argv[0]);
@@ -673,6 +760,11 @@ int main(int argc, char **argv) {
     if (api.vendor() != 0x10de) return 77;
     nvk_queue queue = {0};
     if (api.queue_create(&queue)) return 2;
+    if (getenv("P010_TEST_BACKLOG")) {
+        int rc = run_p010_backlog(&api, &queue, library);
+        if (!rc) api.queue_destroy(&queue);
+        return rc;
+    }
     int result = run_exact_frames(&api, &queue);
     if (!result) result = run_leased_source_case(&api, &queue);
     if (!result) result = run_4k_leased_pairs(&api, &queue);

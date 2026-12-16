@@ -11607,6 +11607,7 @@ static int nvmtl_asyncup_stage_take(size_t bytes, nvk_buffer *out)
 #define NVMTL_ASYNC_PLANES_MAX_COUNT 8u
 #define NVMTL_ASYNC_PLANES_MAX_BYTES (128ull << 20)
 #define NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT 2u
+#define NVMTL_ASYNC_PLANES_BURST_MAX_COUNT 4u
 #define NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES (128ull << 20)
 #define NVMTL_ASYNC_PLANES_CACHE_BYTES (64ull << 20)
 #define NVMTL_ASYNC_PLANES_CACHE_COUNT 8u
@@ -11624,6 +11625,7 @@ struct nvmtl_asyncplanes {
     size_t reserved_bytes;
     unsigned planes;
     unsigned direct;
+    unsigned burst;
     VkBuffer source;
     VkDeviceSize offsets[2];
     uint32_t row_lengths[2];        // texels per row; 0 means tightly packed
@@ -11749,14 +11751,15 @@ static void nvmtl_asyncplanes_finish(void *context)
     nvmtl_image_grace_reap();
 }
 
-static int nvmtl_asyncplanes_reserve(nvmtl_asyncplanes *au, size_t bytes, int direct)
+static int nvmtl_asyncplanes_reserve(nvmtl_asyncplanes *au, size_t bytes, int direct, int allow_burst)
 {
     pthread_mutex_lock(&g_asyncplanes_mutex);
     const unsigned count = direct ? g_asyncplanes_direct_count : g_asyncplanes_snapshot_count;
     const uint64_t used = direct ? g_asyncplanes_direct_bytes : g_asyncplanes_snapshot_bytes;
-    const unsigned max_count = direct ? NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT : NVMTL_ASYNC_PLANES_MAX_COUNT;
+    const unsigned max_count = !direct ? NVMTL_ASYNC_PLANES_MAX_COUNT :
+        allow_burst ? NVMTL_ASYNC_PLANES_BURST_MAX_COUNT : NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT;
     const uint64_t max_bytes = direct ? NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES : NVMTL_ASYNC_PLANES_MAX_BYTES;
-    if (count >= max_count || bytes > max_bytes - used) {
+    if (!bytes || count >= max_count || used > max_bytes || bytes > max_bytes - used) {
         pthread_mutex_unlock(&g_asyncplanes_mutex);
         return -1;
     }
@@ -11764,6 +11767,7 @@ static int nvmtl_asyncplanes_reserve(nvmtl_asyncplanes *au, size_t bytes, int di
     else { g_asyncplanes_snapshot_count++; g_asyncplanes_snapshot_bytes += bytes; }
     au->reserved_bytes = bytes;
     au->direct = direct != 0;
+    au->burst = direct && count >= NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT;
     pthread_mutex_unlock(&g_asyncplanes_mutex);
     return 0;
 }
@@ -11862,6 +11866,48 @@ static int nvmtl_p010_vtd_active(void)
     return 1;
 }
 
+static int nvmtl_p010_linear_mode(void)
+{
+    static _Atomic int enabled = -1;
+    int mode = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (mode < 0) {
+        mode = nvmtl_p010_linear_enabled(getenv("NVMTL_P010_LINEAR_VRAM"), getprogname(), nvmtl_p010_vtd_active);
+        const char *profile = mode ? getenv("NVMTL_P010_MAPPING_PROFILE") : NULL;
+        if (profile && !strcmp(profile, "dual-pool-ring")) mode = 2;
+        atomic_store_explicit(&enabled, mode, memory_order_relaxed);
+    }
+    return mode;
+}
+
+static int nvmtl_p010_pair(nvk_image *const images[2], unsigned count)
+{
+    return count == 2 && images[0]->bpp == 2 && images[1]->bpp == 4 &&
+           !(images[0]->w & 1u) && !(images[0]->h & 1u) &&
+           images[1]->w == images[0]->w / 2 && images[1]->h == images[0]->h / 2;
+}
+
+static int nvmtl_p010_allows_burst(nvk_image *const images[2], unsigned count,
+                                    const nvmtl_p010_source_lease *lease, const size_t spans[2])
+{
+    return nvmtl_p010_pair(images, count) && nvmtl_p010_linear_mode() == 2 && bpark_on() &&
+           lease->buffer->size <= NVMTL_P010_LINEAR_CAP &&
+           nvmtl_p010_linear_bytes(lease->buffer->size, lease->offsets[0], spans[0],
+                                   lease->offsets[1], spans[1]) != 0;
+}
+
+static void nvmtl_p010_burst_note(int accepted, size_t bytes)
+{
+    static _Atomic uint64_t taken, refused;
+    _Atomic uint64_t *counter = accepted ? &taken : &refused;
+    const uint64_t n = atomic_fetch_add_explicit(counter, 1, memory_order_relaxed) + 1;
+    if (n == 1 || !(n & 255u))
+        nvlog("P010 direct backlog accepted=%d bytes=%zu count=%llu", accepted, bytes, (unsigned long long)n);
+    if (nvmtl_compositor_wait_trace_enabled())
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                         "P010 direct backlog t=%{public}llu accepted=%{public}d bytes=%{public}llu count=%{public}llu",
+                         (unsigned long long)mach_absolute_time(), accepted, (unsigned long long)bytes, (unsigned long long)n);
+}
+
 static _Atomic uint64_t g_p010_linear_reused;
 
 static int nvmtl_p010_reuse_linear(size_t bytes, nvk_buffer *out)
@@ -11880,16 +11926,8 @@ static int nvmtl_p010_reuse_linear(size_t bytes, nvk_buffer *out)
 
 static void nvmtl_asyncplanes_prepare_linear(nvmtl_asyncplanes *au, nvk_image *const images[2])
 {
-    if (!au->direct || au->planes != 2 || images[0]->bpp != 2 || images[1]->bpp != 4 ||
-        (images[0]->w & 1u) || (images[0]->h & 1u) ||
-        images[1]->w != images[0]->w / 2 || images[1]->h != images[0]->h / 2) return;
-    static _Atomic int enabled = -1;
-    int on = atomic_load_explicit(&enabled, memory_order_relaxed);
-    if (on < 0) {
-        on = nvmtl_p010_linear_enabled(getenv("NVMTL_P010_LINEAR_VRAM"), getprogname(), nvmtl_p010_vtd_active);
-        atomic_store_explicit(&enabled, on, memory_order_relaxed);
-    }
-    if (!on || !bpark_on()) return;
+    if (!au->direct || au->burst || !nvmtl_p010_pair(images, au->planes) ||
+        !nvmtl_p010_linear_mode() || !bpark_on()) return;
     const size_t bytes = nvmtl_p010_linear_bytes(au->reserved_bytes, au->offsets[0], au->spans[0],
                                                 au->offsets[1], au->spans[1]);
     if (!bytes) return;
@@ -12022,6 +12060,7 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
         }
         // The process-lifetime serial queue is initialized before recording. dispatch_async_f has no recoverable
         // enqueue refusal, so after QueueSubmit the completion token always reaches its waiter.
+        if (au->burst) nvmtl_p010_burst_note(1, au->reserved_bytes);
         dispatch_async_f(g_asyncplanes_queue, au, nvmtl_asyncplanes_finish);
         return NVMTL_SURFACE_UPLOAD_QUEUED;
     }
@@ -12105,7 +12144,7 @@ int nvmtl_vk_image_write_host_planes_async_traced(nvk_queue *q, nvk_image *const
 
     nvmtl_asyncplanes *au = calloc(1, sizeof *au);
     if (!au) return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
-    if (nvmtl_asyncplanes_reserve(au, stage_bytes, 0)) {
+    if (nvmtl_asyncplanes_reserve(au, stage_bytes, 0, 0)) {
         free(au);
         return nvmtl_asyncplanes_trace_refusal(&trace, NVMTL_SURFACE_UPLOAD_FALLBACK);
     }
@@ -12194,7 +12233,9 @@ int nvmtl_vk_image_copy_p010_source_planes_async_traced(nvk_queue *q, nvk_image 
 
     nvmtl_asyncplanes *au = calloc(1, sizeof *au);
     if (!au) return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
-    if (nvmtl_asyncplanes_reserve(au, lease.buffer->size, 1)) {
+    const int allow_burst = nvmtl_p010_allows_burst(images, plane_count, &lease, spans);
+    if (nvmtl_asyncplanes_reserve(au, lease.buffer->size, 1, allow_burst)) {
+        if (allow_burst) nvmtl_p010_burst_note(0, lease.buffer->size);
         free(au);
         return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
     }

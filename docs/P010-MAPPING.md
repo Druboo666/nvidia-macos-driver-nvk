@@ -51,11 +51,20 @@ source lease and completion fence. After completion, the existing buffer
 cache can supply the exact private allocation for the next pair. The driver
 checks its placement, age and binding status before using it. A cache miss
 or a pending budget refresh still takes the allocation budget check. Each eligible pair requires 8 to 32 MiB
-and the existing two-upload limit still applies. A 3840 × 2160 pair with
+and up to two transfers can allocate this storage at once. A 3840 × 2160 pair with
 packed rows uses 24,883,200 bytes. Under VRAM pressure the plugin keeps the
 direct route and skips the next 240 allocation attempts. Single planes,
 snapshot uploads and processes with buffer reuse disabled keep their current
 paths.
+
+With the linear upload option and `dual-pool-ring` selected together, a
+validated pair can keep its source lease through a short retirement backlog.
+Transfers three and four read the mapped source directly on the GPU. They
+use the same queue, barriers, image pins and completion rules. These two
+additional slots allocate no linear staging and share the original 128 MiB
+limit for all outstanding source leases. A source larger than 32 MiB cannot
+take an additional slot. Further requests retain the snapshot fallback.
+The regular limit remains two when either option or buffer reuse is off.
 
 The P010 fence trace reports `pool_linear` for this route and `pool_async`
 for the original direct route. Compare fence completion and the cost of
