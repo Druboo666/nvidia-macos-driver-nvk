@@ -10,9 +10,24 @@ On the imported host page path, a single ordered color upload larger than 8 MiB
 and at most 32 MiB can copy into a linear device buffer before the image
 transfer. The GPU performs both copies in the original submission. A transfer
 barrier separates them. Source offsets and pitch remain bounded by the
-validated page range. Aligned linear image aliases with a known backing extent
-use the same barriers and destination as the direct route. The call still waits
-for completion before the source can be reused.
+validated page range. The call waits for completion before the source can be reused.
+
+For a single shared surface used as both a render target and a sampled texture,
+the plugin can copy directly into the buffer that backs its linear image. It
+checks the memory object, actual layout, format, offset, pitch and byte range
+before it starts. The image enters GENERAL layout for the transfer. Memory
+barriers order accesses across the two aliases and the image returns to the
+shader read layout before completion. A failed submission stops the batch.
+
+The [Vulkan aliasing rules](https://docs.vulkan.org/spec/latest/chapters/resources.html#resources-memory-aliasing)
+describe access through a linear image and its buffer. The
+[layout query](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetImageSubresourceLayout.html)
+selects plane zero for the DRM linear modifier.
+
+Run `python3 tools/test_surfin_alias.py` for rejection paths and barriers.
+The `test_surfin_alias_gpu.m` probe compares the full buffer and image after
+rewriting the CPU source. The `test_surfin_alias_metal.m` probe does the
+same through a Metal blit on newly created and reused 4K surfaces.
 
 The process admits one such transfer at a time. Busy transfers, a disabled
 buffer cache and unsupported layouts keep the original direct route. A VRAM

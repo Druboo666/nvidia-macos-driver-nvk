@@ -4002,6 +4002,19 @@ static BOOL nvmtl_ws_snapshot_candidate(NVMTLTexture *r) {
            r->_usage == MTLTextureUsageShaderRead && IOSurfaceGetPlaneCount(r->_surf) <= 1;
 }
 
+static int nvmtl_try_shared_upload(nvk_queue *q, __unsafe_unretained NVMTLTexture *texture, const nvmtl_host_upload_item *item) {
+    if (!item || item->bytes <= (8u << 20) || !texture || !texture->_vramOn ||
+        texture->_parent || !texture->_surf || texture->_plane ||
+        texture->_surfaceLinear.img || texture->_fbo || item->img != &texture->_i ||
+        texture->_usage != (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) ||
+        (!g_process_is_windowserver && !nvmtl_process_env_on()) ||
+        IOSurfaceGetPlaneCount(texture->_surf) > 1 ||
+        IOSurfaceGetWidth(texture->_surf) != texture->_i.w || IOSurfaceGetHeight(texture->_surf) != texture->_i.h ||
+        IOSurfaceGetBytesPerElement(texture->_surf) != 4 || IOSurfaceGetBytesPerRow(texture->_surf) != item->row_bytes ||
+        IOSurfaceGetBaseAddress(texture->_surf) != item->base) return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    return nvmtl_vk_write_surface_alias(q, item, &texture->_vramBuf);
+}
+
 void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
     if (!cb || !cb->_surfInPending.count) return;
     NSMutableArray *pending = cb->_surfInPending;
@@ -4091,7 +4104,9 @@ void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
             if (observe && nitems == 1) g_ws_stage.active = 1;
             const int result = snapshots && eligible
                 ? nvmtl_vk_ws_snapshot_batch(&cb->_queue->_q, items, nitems)
-                : NVMTL_SURFACE_UPLOAD_FALLBACK;
+                : total == 1 && nitems == 1
+                    ? nvmtl_try_shared_upload(&cb->_queue->_q, texs[item_slot[0]], &items[0])
+                    : NVMTL_SURFACE_UPLOAD_FALLBACK;
             if (result == NVMTL_SURFACE_UPLOAD_FALLBACK) {
                 (void)nvmtl_vk_image_write_host_batch(&cb->_queue->_q, items, nitems, per_rc);
                 for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = per_rc[j];

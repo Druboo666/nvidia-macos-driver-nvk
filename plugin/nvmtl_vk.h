@@ -467,6 +467,7 @@ int  nvmtl_vk_image_write_traced(nvk_queue *q, nvk_image *img, const void *src, 
 int  nvmtl_vk_image_write_host_traced(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes,
                                       nvk_buffer *cache, const nvmtl_surface_upload_trace *trace);
 int  nvmtl_vk_ws_snapshot_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count);
+int  nvmtl_vk_write_surface_alias(nvk_queue *q, const nvmtl_host_upload_item *item, const nvk_buffer *backing);
 int  nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc);
 int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
 void nvmtl_vk_host_pages_drop(nvk_buffer *cache);

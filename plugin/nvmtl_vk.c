@@ -10904,6 +10904,17 @@ static int nvmtl_surfin_vtd_active(void)
     return 1;
 }
 
+static int nvmtl_surfin_linear_on(void)
+{
+    static _Atomic int selected = -1;
+    int use = atomic_load_explicit(&selected, memory_order_relaxed);
+    if (use < 0) {
+        use = nvmtl_surfin_linear_selected(getenv("NVMTL_SURFIN_LINEAR_VRAM"), getprogname(), nvmtl_surfin_vtd_active);
+        atomic_store_explicit(&selected, use, memory_order_relaxed);
+    }
+    return use;
+}
+
 static void nvmtl_surfin_linear_acquire(nvk_buffer *tmp, const nvmtl_host_upload_item *item,
                                        const nvk_buffer *host, size_t offset)
 {
@@ -10915,13 +10926,7 @@ static void nvmtl_surfin_linear_acquire(nvk_buffer *tmp, const nvmtl_host_upload
     if (!bytes) return;
     if (img->linear && (img->linear != 1 || !img->placed || !img->mem || (img->hz_off & 127u) ||
                         img->hz_len < (uint64_t)img->w * img->h * 4u)) return;
-    static _Atomic int selected = -1;
-    int use = atomic_load_explicit(&selected, memory_order_relaxed);
-    if (use < 0) {
-        use = nvmtl_surfin_linear_selected(getenv("NVMTL_SURFIN_LINEAR_VRAM"), getprogname(), nvmtl_surfin_vtd_active);
-        atomic_store_explicit(&selected, use, memory_order_relaxed);
-    }
-    if (!use || !bpark_on()) return;
+    if (!nvmtl_surfin_linear_on() || !bpark_on()) return;
     int idle = 0;
     if (!atomic_compare_exchange_strong_explicit(&g_surfin_linear_busy, &idle, 1,
                                                  memory_order_acquire, memory_order_relaxed)) return;
@@ -11103,6 +11108,122 @@ int nvmtl_vk_ws_snapshot_batch(nvk_queue *q, const nvmtl_host_upload_item *items
     }
     for (unsigned i = 0; i < count; ++i) nvmtl_vk_image_upload_barrier(images[i]);
     return nvmtl_vk_image_write_host_planes_async(q, images, bases, pitches, spans, count);
+}
+
+static int nvmtl_surfin_alias_format(uint32_t fmt)
+{
+    switch (fmt) {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static size_t nvmtl_surfin_alias_span(const nvmtl_host_upload_item *item, const nvk_buffer *backing)
+{
+    if (!item || !item->base || !item->cache || !item->img || !backing || !backing->buf ||
+        !backing->mem || !backing->imported || backing->sysmem || backing->map || backing->moff ||
+        backing->placed || backing->pool || backing->sparse || backing->bind_lost) return 0;
+    const nvk_image *img = item->img;
+    if (!img->img || !img->is_surface || !img->placed || img->linear != 1 || img->mem != backing->mem ||
+        img->hz_off || img->pool || img->sysmem || img->sparse || img->alias_a8 ||
+        img->samples > 1 || img->mips != 1 || img->layers != 1 || img->mtl_type != 2 ||
+        img->bpp != 4 || img->bw > 1 || img->bh > 1 || !nvmtl_surfin_alias_format(img->fmt) ||
+        !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !(img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        item->row_bytes != (uint64_t)img->w * 4 || (item->row_bytes & 127u)) return 0;
+    const size_t n = nvmtl_surfin_linear_span(item->bytes, 0, item->row_bytes, img->w, img->h);
+    if (!n || n != backing->size || n > img->hz_len) return 0;
+    return n;
+}
+
+static void nvmtl_surfin_alias_encode(VkCommandBuffer command, VkImage image, VkBuffer src,
+                                      VkBuffer dst, VkDeviceSize size)
+{
+    const VkAccessFlags access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkPipelineStageFlags transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkImageMemoryBarrier layout = {
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, access, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    pvkCmdPipelineBarrier(command, all, transfer, 0, 0, NULL, 0, NULL, 1, &layout);
+    VkMemoryBarrier before = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT };
+    pvkCmdPipelineBarrier(command, all | VK_PIPELINE_STAGE_HOST_BIT, transfer, 0, 1, &before, 0, NULL, 0, NULL);
+    const VkBufferCopy copy = { 0, 0, size };
+    pvkCmdCopyBuffer(command, src, dst, 1, &copy);
+    VkMemoryBarrier after = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, access };
+    pvkCmdPipelineBarrier(command, transfer, all, 0, 1, &after, 0, NULL, 0, NULL);
+    layout.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    layout.dstAccessMask = access;
+    layout.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    layout.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    pvkCmdPipelineBarrier(command, transfer, all, 0, 0, NULL, 0, NULL, 1, &layout);
+}
+
+int nvmtl_vk_write_surface_alias(nvk_queue *q, const nvmtl_host_upload_item *item, const nvk_buffer *backing)
+{
+    const size_t bytes = nvmtl_surfin_alias_span(item, backing);
+    if (!q || !bytes || !nvmtl_surfin_ordered_on() || !nvmtl_surfin_linear_on() || !bpark_on())
+        return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    nvk_image *img = item->img;
+    void *source = item->base;
+    size_t span = item->bytes, offset = 0;
+    if (nvmtl_host_page_span(&source, &span, 4, item->row_bytes, img->w, img->h, &offset) ||
+        offset || source != item->base || span < bytes) return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    PFN_vkGetImageSubresourceLayout query = (PFN_vkGetImageSubresourceLayout)
+        pvkGetDeviceProcAddr(g_dev, "vkGetImageSubresourceLayout");
+    if (!query) return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    VkImageSubresource plane = {
+        g_linmod ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0
+    };
+    VkSubresourceLayout actual = {0};
+    query(g_dev, (VkImage)img->img, &plane, &actual);
+    if (actual.offset || actual.rowPitch != item->row_bytes || actual.size < bytes)
+        return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    int idle = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_surfin_linear_busy, &idle, 1,
+                                                 memory_order_acquire, memory_order_relaxed))
+        return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    nvmtl_vk_image_upload_barrier(img);
+    nvk_buffer tmp = {0};
+    nvk_buffer *host = nvmtl_host_pages(item->cache, source, span, &tmp);
+    if (!host) {
+        atomic_store_explicit(&g_surfin_linear_busy, 0, memory_order_release);
+        return NVMTL_SURFACE_UPLOAD_FALLBACK;
+    }
+    int result = NVMTL_SURFACE_UPLOAD_FALLBACK;
+    if (host->imported && host->map == source && host->size >= bytes && host->buf && host->mem &&
+        host->buf != backing->buf && host->mem != backing->mem) {
+        nvk_cmdbuf cmd;
+        if (!nvmtl_vk_cmd_begin(q, &cmd)) {
+            nvmtl_surfin_alias_encode((VkCommandBuffer)cmd.cb, (VkImage)img->img,
+                                       (VkBuffer)host->buf, (VkBuffer)backing->buf, bytes);
+            result = nvmtl_vk_submit_wait_at(&cmd, "shared surface alias") ?
+                     NVMTL_SURFACE_UPLOAD_FAILED : NVMTL_SURFACE_UPLOAD_QUEUED;
+            if (!result) {
+                static _Atomic uint64_t count;
+                const uint64_t n = atomic_fetch_add_explicit(&count, 1, memory_order_relaxed) + 1;
+                if (n == 1 || !(n & 255u))
+                    nvlog("surface-in linear VRAM alias completed=%llu bytes=%zu", (unsigned long long)n, bytes);
+                if (nvmtl_compositor_wait_trace_enabled())
+                    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                     "surface-in linear VRAM alias completed=%{public}llu bytes=%{public}llu",
+                                     (unsigned long long)n, (unsigned long long)bytes);
+            }
+        }
+    }
+    nvmtl_host_pages_done(item->cache, host);
+    atomic_store_explicit(&g_surfin_linear_busy, 0, memory_order_release);
+    return result;
 }
 
 int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc)
