@@ -11,6 +11,32 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 
+@interface NVMTLCommittedMembers : NSSet {
+    NVMTLResSet *_owner;
+}
+- (instancetype)initWithOwner:(NVMTLResSet *)owner;
+@end
+@implementation NVMTLCommittedMembers
+- (instancetype)initWithOwner:(NVMTLResSet *)owner {
+    if ((self = [super init])) _owner = owner;
+    return self;
+}
+- (NSUInteger)count { return _owner->_s.count; }
+- (id)member:(id)obj { return [_owner->_s member:obj]; }
+- (NSEnumerator *)objectEnumerator { return [_owner->_s objectEnumerator]; }
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained [])items count:(NSUInteger)count {
+    return [_owner->_s countByEnumeratingWithState:state objects:items count:count];
+}
+- (id)copyWithZone:(NSZone *)zone { return self; }
+@end
+
+static NSSet *nvmtl_take_submission_members(NVMTLResSet *active) __attribute__((ns_returns_retained)) {
+    NVMTLResSet *owner = [active nvmtlTakeAll];
+    if (!owner || !nvmtl_compact_resources()) return owner;
+    NSSet *view = [[NVMTLCommittedMembers alloc] initWithOwner:owner];
+    return view ?: owner;
+}
+
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
 @interface NVMTLSubmissionPart : NSObject {
@@ -999,7 +1025,7 @@ static BOOL nvmtl_record_present_copy(NVMTLCommandBuffer *cb, NVMTLSubmissionPar
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
     __atomic_fetch_add(&_sealGen, 1u, __ATOMIC_RELEASE);
-    part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+    part->resources = nvmtl_take_submission_members((NVMTLResSet *)_resources); part->surfaces = [_surfDirty copy];
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     nvmtl_vk_get_host_copy_bindings(&part->commands, part->encoders, &part->copyBindings);

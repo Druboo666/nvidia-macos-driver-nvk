@@ -1083,13 +1083,106 @@ static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
 // A Metal object is equal only to itself, so the set hashes and compares pointers: NSMutableSet sends -hash and
 // -isEqual: to every object it probes, two message sends per lookup on every bind of every draw (addObject: was the
 // top plugin leaf on a game's render-encoding threads). CFRetain/CFRelease keep the set's ownership unchanged.
-static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
+static NSMutableSet *nvmtl_identity_set(NSUInteger cap) __attribute__((ns_returns_retained)) {
     CFSetCallBacks cb = kCFTypeSetCallBacks; cb.equal = NULL; cb.hash = NULL;
     return (__bridge_transfer NSMutableSet *)CFSetCreateMutable(kCFAllocatorDefault, (CFIndex)cap, &cb);
 }
+static BOOL nvmtl_compact_resources(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *selected = getenv("NVMTL_WS_COMPACT_RESOURCES");
+        const char *process = getprogname();
+        enabled = selected && *selected && process && !strcmp(selected, process);
+    });
+    return enabled;
+}
+
+enum { NVMTLInlineMemberLimit = 32 };
+@interface NVMTLInlineMembers : NSMutableSet {
+    id _objects[NVMTLInlineMemberLimit];
+    unsigned long _version;
+    NSUInteger _used;
+    NSMutableSet *_overflow;
+}
+@end
+@implementation NVMTLInlineMembers
+- (instancetype)initWithCapacity:(NSUInteger)capacity {
+    if ((self = [super init]) && capacity > NVMTLInlineMemberLimit)
+        _overflow = nvmtl_identity_set(capacity);
+    return self;
+}
+- (NSUInteger)count { return _overflow ? _overflow.count : _used; }
+- (id)member:(__unsafe_unretained id)object {
+    if (_overflow) return [_overflow member:object];
+    for (NSUInteger i = 0; i < _used; ++i)
+        if (_objects[i] == object) return object;
+    return nil;
+}
+- (void)addObject:(__unsafe_unretained id)object {
+    if (!object) return;
+    if (!_overflow) {
+        for (NSUInteger i = 0; i < _used; ++i) if (_objects[i] == object) return;
+        ++_version;
+        if (_used < NVMTLInlineMemberLimit) {
+            _objects[_used++] = object;
+            return;
+        }
+        NSMutableSet *more = nvmtl_identity_set(2 * NVMTLInlineMemberLimit);
+        for (NSUInteger i = 0; i < _used; ++i) [more addObject:_objects[i]];
+        _overflow = more;
+        while (_used) _objects[--_used] = nil;
+    }
+    [_overflow addObject:object];
+}
+- (void)removeObject:(id)object {
+    if (_overflow) { [_overflow removeObject:object]; return; }
+    for (NSUInteger i = 0; i < _used; ++i) {
+        if (_objects[i] != object) continue;
+        ++_version;
+        --_used;
+        if (i < _used) _objects[i] = _objects[_used];
+        _objects[_used] = nil;
+        break;
+    }
+}
+- (void)removeAllObjects {
+    if (_overflow) { [_overflow removeAllObjects]; return; }
+    if (_used) ++_version;
+    while (_used) _objects[--_used] = nil;
+}
+- (NSEnumerator *)objectEnumerator {
+    if (_overflow) return [_overflow objectEnumerator];
+    NSMutableArray *snapshot = [NSMutableArray arrayWithCapacity:_used];
+    for (NSUInteger i = 0; i < _used; ++i) [snapshot addObject:_objects[i]];
+    return snapshot.objectEnumerator;
+}
+- (id)mutableCopyWithZone:(NSZone *)zone {
+    NVMTLInlineMembers *other = [[NVMTLInlineMembers allocWithZone:zone] initWithCapacity:self.count];
+    for (id obj in self) [other addObject:obj];
+    return other;
+}
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained [])buffer count:(NSUInteger)limit {
+    if (!state || !buffer || !limit) return 0;
+    if (_overflow) return [_overflow countByEnumeratingWithState:state objects:buffer count:limit];
+    NSUInteger first = state->state;
+    if (first >= _used) return 0;
+    NSUInteger length = MIN(_used - first, limit);
+    for (NSUInteger i = 0; i < length; ++i) buffer[i] = _objects[first + i];
+    state->mutationsPtr = &_version;
+    state->itemsPtr = buffer;
+    state->state += length;
+    return length;
+}
+@end
+
+static NSMutableSet *nvmtl_recording_members(NSUInteger capacity) __attribute__((ns_returns_retained)) {
+    return nvmtl_compact_resources() ? [[NVMTLInlineMembers alloc] initWithCapacity:capacity] : nvmtl_identity_set(capacity);
+}
+
 @implementation NVMTLResSet
-- (instancetype)init { if ((self = [super init])) _s = nvmtl_identity_set(0); return self; }
-- (instancetype)initWithCapacity:(NSUInteger)n { if ((self = [super init])) _s = nvmtl_identity_set(n); return self; }
+- (instancetype)init { if ((self = [super init])) _s = nvmtl_recording_members(0); return self; }
+- (instancetype)initWithCapacity:(NSUInteger)n { if ((self = [super init])) _s = nvmtl_recording_members(n); return self; }
 // 10-07 (a user's crash report, RTX 5060 Ti): Hackintool died in -[__NSSetM member:] under -addObject:, called
 // from setFragmentTexture on CoreAnimation's async-render workqueue thread. NSMutableSet is not thread-safe and nothing
 // here serialised it, so every operation now holds _lk. Enumeration hands out a snapshot, never the live set.
@@ -1170,7 +1263,7 @@ _Static_assert(NVMTL_RESSET_DM == 128, "nvmtl_resset_dm_slot keeps 7 bits");
 // these run on the app's own commit thread: Geekbench 7 never drains that pool, so every resource a command buffer had
 // ever touched stayed alive, and Super Resolution filled VRAM with 9 MB MPS buffers until allocations were refused.
 // The sets below are owned (+1) and released at the end of scope.
-- (void)removeAllObjects { NSMutableSet *fresh = nvmtl_identity_set(0), *old;
+- (void)removeAllObjects { NSMutableSet *fresh = nvmtl_recording_members(0), *old;
     os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); memset(_dm, 0, sizeof _dm); os_unfair_lock_unlock(&_lk);
     for (id o in old) nvmtl_resref(o, -1); }
 - (id)copyWithZone:(NSZone *)z { atomic_fetch_add(&gRes2Tick, 1);
