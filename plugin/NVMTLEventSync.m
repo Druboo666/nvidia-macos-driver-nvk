@@ -1444,6 +1444,42 @@ static void nvmtl_gsub_ahead_pass1(void) {
     }
 }
 static BOOL nvmtl_commit_ahead_on(void);
+static BOOL nvmtl_ws_followup_enabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("NVMTL_WS_FOLLOWUP_SUBMIT");
+        if (!value || !*value) return;
+        if (!strcmp(value, "applevtd")) {
+            if (!nvmtl_ws_is_windowserver()) return;
+            CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
+            if (!match) return;
+            io_service_t vtd = IOServiceGetMatchingService(kIOMainPortDefault, match);
+            if (!vtd) return;
+            IOObjectRelease(vtd);
+            enabled = YES;
+        } else {
+            enabled = nvmtl_process_env_on() && getprogname() && !strcmp(value, getprogname());
+        }
+    });
+    return enabled;
+}
+
+static uint64_t nvmtl_ws_submit_time(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void nvmtl_ws_record_followup(void) {
+    static _Atomic uint64_t accepted;
+    uint64_t n = atomic_fetch_add_explicit(&accepted, 1, memory_order_relaxed) + 1;
+    if (n == 1 || !(n & 1023u)) {
+        nvlog("adjacent submit accepted=%llu", (unsigned long long)n);
+        if (nvmtl_compositor_wait_trace_enabled())
+            os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                             "NVMTL adjacent submit accepted=%{public}llu", (unsigned long long)n);
+    }
+}
+
 static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first) {
     const NSUInteger count = nvmtl_pending_buffers.count;
     if (!nvmtl_ready_submit_allowed || !nvmtl_pumping || nvmtl_idle_submitting || count < 2 || count > 4 ||
@@ -1474,6 +1510,17 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     nvmtl_prepare_submission_copies(first);
     return !earlierCopies || !first->copyInputs.count;
 }
+static _Thread_local uint64_t nvmtl_ws_last_submit;
+
+static BOOL nvmtl_ws_take_followup(BOOL requested) {
+    uint64_t last = nvmtl_ws_last_submit;
+    nvmtl_ws_last_submit = 0;
+    if (!last || requested || nvmtl_waiting_submit || nvmtl_inline_callbacks ||
+        !nvmtl_ready_submit_allowed || !nvmtl_commit_ahead_on()) return NO;
+    uint64_t now = nvmtl_ws_submit_time();
+    return now >= last && now - last <= UINT64_C(2000000);
+}
+
 - (BOOL)nvmtlAdvancePart {
     if (_executionDone) return NO;
     if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
@@ -1633,6 +1680,7 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     const uint64_t afterMarks = measureCommit ? mach_absolute_time() : 0;
     _scheduleAfterPublish = nvmtl_surface_schedule_after_publish(self);
     const BOOL requested = nvmtl_waiting_submit == (__bridge const void *)self;
+    const BOOL followup = nvmtl_ws_take_followup(requested);
     const BOOL measureIdle = requested && nvmtl_compositor_wait_trace_enabled();
     NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
     unsigned flags = 0;
@@ -1642,7 +1690,7 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
         nvmtl_surface_register_writes(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
-        if (requested) {
+        if (requested || followup) {
             enum {
                 busy = 1u, reserved = 2u, retired = 4u, publishFirst = 8u, unavailable = 16u,
                 complexParts = 32u, workingCopy = 64u, withSignal = 256u, withShadow = 512u, readyPeer = 1024u,
@@ -1691,6 +1739,8 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
                 }
             }
             direct = !(flags & unavailableMask);
+            if (followup && direct && (pieces != 1 || first->signalEvent || first->signals.count ||
+                                      first->copyInputs.count || !first->encoders)) direct = NO;
         }
         if (direct) nvmtl_idle_submitting = YES;
         else nvmtl_pump_buffers();
@@ -1698,7 +1748,7 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     BOOL accepted = NO;
     if (direct) {
         nvmtl_inline_scope scope = {};
-        if (nvmtl_inline_allowed && (!overlap || reservations == 1)) nvmtl_inline_callbacks = &scope;
+        if (requested && nvmtl_inline_allowed && (!overlap || reservations == 1)) nvmtl_inline_callbacks = &scope;
         @try { accepted = [self nvmtlSubmitAheadBefore:1]; }
         @finally {
             nvmtl_inline_callbacks = NULL;
@@ -1720,6 +1770,9 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
             } else reopen();
         }
     }
+    if (accepted && requested && nvmtl_ready_submit_allowed && nvmtl_ws_followup_enabled())
+        nvmtl_ws_last_submit = nvmtl_ws_submit_time();
+    if (accepted && followup) nvmtl_ws_record_followup();
     if (measureIdle) {
         os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
             "event=ws_submit_route pid=%{public}d cb=%{public}llx flags=%{public}u pending=%{public}llu reservations=%{public}llu parts=%{public}llu",

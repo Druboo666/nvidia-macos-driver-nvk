@@ -33,6 +33,11 @@ static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
 static BOOL nvmtl_inline_allowed;
 static BOOL nvmtl_idle_submitting, nvmtl_pumping, nvmtl_ready_submit_allowed;
 static BOOL commitAhead;
+static uint64_t fakeTime = 10000000;
+static unsigned followupCount;
+static BOOL nvmtl_ws_followup_enabled(void) { return YES; }
+static uint64_t nvmtl_ws_submit_time(void) { return fakeTime; }
+static void nvmtl_ws_record_followup(void) { ++followupCount; }
 static BOOL nvmtl_commit_ahead_on(void) { return commitAhead; }
 static unsigned nvmtl_gsub_cap(void) { return 4; }
 static unsigned observedOverlap;
@@ -96,7 +101,7 @@ NSMutableArray *_parts;
         ++observedOverlap;
     }
     ++directCalls;
-    if (nvmtl_inline_allowed && (!overlap || _queue->_reservations.count==1)) {
+    if (nvmtl_waiting_submit && nvmtl_inline_allowed && (!overlap || _queue->_reservations.count==1)) {
         assert(nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch);
         nvmtl_inline_callbacks->order=dispatch_queue_create("test.inline",DISPATCH_QUEUE_SERIAL);
         nvmtl_inline_callbacks->batch=^{
@@ -125,8 +130,9 @@ NSMutableArray *_parts;
 ''' + method + r'''
 @end
 int main(void) {
-    for(int pass=0;pass<2;pass++) for(int arm=0;arm<70;arm++)@autoreleasepool{
+    for(int pass=0;pass<2;pass++) for(int arm=0;arm<88;arm++)@autoreleasepool{
         nvmtl_inline_allowed=(pass==1); inlineCount=0;
+        nvmtl_ws_last_submit=0; followupCount=0;
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
         cb->_queue=[NVMTLQueue new];cb->_reservation=[NSObject new];
         cb->_queue->_reservations=[NSMutableArray arrayWithObject:cb->_reservation];
@@ -160,7 +166,29 @@ int main(void) {
             [nvmtl_pending_buffers addObject:prev];
             nvmtl_pumping=YES;
             atomic_store(&gsub_inflight,1);
+            if (arm>=70) {
+                nvmtl_ws_last_submit=fakeTime-2000000;
+                nvmtl_waiting_submit=NULL;
+                p->copyInputs=nil;
+            }
             switch(arm){
+                case 71:nvmtl_ws_last_submit--;break;
+                case 72:nvmtl_ws_last_submit=fakeTime+1;break;
+                case 73:nvmtl_ws_last_submit=0;break;
+                case 74:p->copyInputs=@[b];break;
+                case 75:p->signals=@[@1];break;
+                case 76:p->signalEvent=@1;break;
+                case 77:p->waitEvent=@1;break;
+                case 78:p->encoders=0;break;
+                case 79:[cb->_parts addObject:p];break;
+                case 80:prior->queueSubmitted=NO;break;
+                case 81:prev->_commitMarking=YES;break;
+                case 82:nvmtl_ready_submit_allowed=NO;break;
+                case 83:commitAhead=NO;break;
+                case 84:nvmtl_waiting_submit=(__bridge const void *)prev;break;
+                case 85:late=YES;break;
+                case 86:prior->copyInputs=@[b];break;
+                case 87:failSubmit=YES;break;
                 case 36:prev->_queue=[NVMTLQueue new];[cb->_queue->_reservations removeObjectAtIndex:0];break;
                 case 37:prev->_nextSubmit=0;break;
                 case 38:prev->_nextPart=1;break;
@@ -243,17 +271,19 @@ int main(void) {
         assert(threw==raiseError);
         const BOOL expected = (arm==0 || arm==4 || arm==11 || arm==12 || arm==18 ||
                                 arm==23 || arm==24 || arm==25 || arm==33 || arm==35 || arm==36 ||
-                                arm==49 || arm==55 || arm==56 || arm>=67);
+                                arm==49 || arm==55 || arm==56 || (arm>=67 && arm<=70) || arm==86 || arm==87);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(directCalls==(unsigned)expected);
         assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && (!observedOverlap || arm==36)?directCalls:0));
-        assert(logged==(unsigned)(expected && !raiseError));
-        const BOOL keepWorker = arm==35 || arm==36 || arm==49;
+        assert(logged==(unsigned)(expected && !raiseError && arm<70));
+        assert(followupCount==(unsigned)(arm==70 || arm==86));
+        if (arm>=70) assert(!nvmtl_ws_last_submit);
+        const BOOL keepWorker = arm==35 || arm==36 || arm==49 || arm==70 || arm==86;
         assert(nvmtl_pump_generation==(uint64_t)keepWorker);
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
-    puts("PASS idle and ready submissions, reservation and dependency refusals, lock handoff and error cleanup");
+    puts("PASS idle, ready and adjacent submissions, expiry, dependency refusals, lock handoff and error cleanup");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:
