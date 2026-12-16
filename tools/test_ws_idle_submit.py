@@ -152,7 +152,10 @@ NSMutableArray *_parts;
         assert(nvmtl_pumping);
         if (nvmtl_inline_callbacks && nvmtl_inline_callbacks->paired) {
             assert(peerHandoff && nvmtl_waiting_submit && batchAllowed && nvmtl_ready_submit_allowed &&
-                   !peerCalls && _queue->_reservations.count==2 && nvmtl_pending_buffers.count==3);
+                   !peerCalls && _queue->_reservations.count==2);
+            assert(nvmtl_pending_buffers.count==3 || (nvmtl_pending_buffers.count==4 &&
+                   (!((NVMTLSubmissionPart *)_parts.firstObject)->copyInputs.count ||
+                    ((NVMTLBuffer *)((NVMTLSubmissionPart *)_parts.firstObject)->copyInputs.firstObject)->_storage==MTLStorageModeManaged)));
             ++handoffOffered;
         } else assert(!nvmtl_inline_callbacks || _queue->_reservations.count==1);
         ++observedOverlap;
@@ -209,10 +212,13 @@ int main(void) {
     assert(nvmtl_ws_select_submit_option("applevtd") && releasedVtd==1);
 
     unsigned acceptedPeers=0;
-    for(int pass=0;pass<5;pass++) for(int arm=0;arm<192;arm++)@autoreleasepool{
-        if(pass>=3 && arm!=35) continue;
+    for(int pass=0;pass<13;pass++) for(int arm=0;arm<192;arm++)@autoreleasepool{
+        if(pass>=3) {
+            const int selected = pass==8 ? 94 : (pass==7 || pass>=11) ? 92 : 35;
+            if(arm!=selected) continue;
+        }
         handoffOffered=handoffTaken=0;
-        peerHandoff=pass==2 || pass==4;
+        peerHandoff=pass==2 || (pass>=4 && pass!=9);
         nvmtl_inline_allowed=(pass>0); inlineCount=0;
         nvmtl_ws_last_submit=0; followupCount=0;batchHits=0;
         peerMarks=peerCalls=refusal=0;
@@ -250,7 +256,10 @@ int main(void) {
             prior->claimed=YES;
             prev->_parts=[NSMutableArray arrayWithObject:prior];
             [nvmtl_pending_buffers addObject:prev];
-            if (pass>=3) {
+            if(pass==6 || pass==9 || pass==10) p->copyInputs=nil;
+            if(pass==10) batchAllowed=NO;
+            int extra = pass>=11 ? pass-8 : pass>=5 ? 2 : pass>=3 ? 1 : 0;
+            for (int i=0;i<extra;++i) {
                 NVMTLCommandBuffer *other=[NVMTLCommandBuffer new];
                 other->_committed=YES;
                 other->_queue=[NVMTLQueue new];
@@ -531,7 +540,7 @@ int main(void) {
         if(observedOverlap!=(unsigned)(arm>=35 && expected))fprintf(stderr,"arm=%d overlap=%u expected=%u\n",arm,observedOverlap,(unsigned)expected);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(directCalls==(unsigned)expected);
-        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4));
+        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4 || pass==6 || pass==7));
         if(handoffOffered) {
             assert(peerHandoff && observedOverlap && expected && !peerCalls && handoffOffered==1);
             ++acceptedPeers;
@@ -546,7 +555,8 @@ int main(void) {
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
-    assert(acceptedPeers==1);
+    assert(acceptedPeers==3);
+    puts("PASS fourth command with no copies or checked disjoint input, alias, policy and deeper exclusions");
     puts("PASS eligible paired callback handoff and fallback exclusions");
     puts("PASS 40 reserved-tail paths with and without inline callbacks, ownership, ordering, cap, alias, failure and recheck");
     puts("PASS idle, ready, managed, bounded batches and adjacent submissions, expiry, dependency refusals, lock handoff and error cleanup");

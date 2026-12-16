@@ -1935,7 +1935,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
     unsigned flags = 0;
     const BOOL batch = requested && nvmtl_ready_submit_allowed && nvmtl_ws_batch_enabled();
-    BOOL usedBatch = NO, assisted = NO;
+    BOOL usedBatch = NO, assisted = NO, fourthReady = NO;
     BOOL direct = NO, overlap = NO, followup = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
@@ -1981,6 +1981,8 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
                 if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first, batch, &usedBatch, &assisted)) {
                     flags = (flags & ~(busy | reserved)) | readyPeer;
                     overlap = YES;
+                    fourthReady = pending == 4 && reservations == 2 && batch && !assisted &&
+                        (usedBatch || !first->copyInputs.count);
                 }
                 if (!(flags & unavailableMask)) {
                     nvmtl_prepare_submission_copies(first);
@@ -2005,7 +2007,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     if (direct) {
         nvmtl_inline_scope scope = {};
         if (requested && nvmtl_inline_allowed) {
-            scope.paired = overlap && !assisted && batch && reservations == 2 && pending == 3 &&
+            scope.paired = overlap && !assisted && batch && reservations == 2 && (pending == 3 || fourthReady) &&
                 nvmtl_ws_peer_scheduled_enabled();
             if (!overlap || reservations == 1 || scope.paired) nvmtl_inline_callbacks = &scope;
         }
