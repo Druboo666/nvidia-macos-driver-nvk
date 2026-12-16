@@ -62,6 +62,7 @@ static dispatch_block_t checkedCreate(dispatch_block_flags_t flags, dispatch_blo
 static int nvmtl_cbt_on(void) { return 0; }
 static uint64_t nvmtl_cbt_now(void) { return 0; }
 #define nvmtl_cbt_line(...) ((void)0)
+#define NVMTL_WS_SPAN(start, finish) ((void)0)
 
 typedef long MTLCommandBufferStatus;
 enum { MTLCommandBufferStatusNotEnqueued = 0, MTLCommandBufferStatusScheduled = 2,

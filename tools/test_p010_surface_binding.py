@@ -284,6 +284,9 @@ static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t) 
 }
 
 static void nvlog(const char *fmt, ...) { (void)fmt; }
+enum { NVG_UPLOAD = 12 };
+static void nvmtl_ws_gap_stage(unsigned tag) { assert(tag == NVG_UPLOAD); }
+static void nvmtl_ws_gap_binding(IOSurfaceRef s, uint32_t seed) { assert(s); (void)seed; }
 static id nvmtl_surface_sync(NVMTLTexture *t) { return t->_monitor ?: t; }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     pending_checks++;

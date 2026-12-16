@@ -234,6 +234,13 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+#include "nvmtl_ws_gap.h"
+static inline void nvmtl_ws_gap_stage(unsigned phase);
+static inline void nvmtl_ws_gap_leave(unsigned *phase) { nvmtl_ws_gap_stage(*phase); }
+#define NVMTL_WS_SPAN(first, last) \
+    __attribute__((cleanup(nvmtl_ws_gap_leave))) unsigned nvmtl_ws_done = (last); \
+    nvmtl_ws_gap_stage(first)
+
 #import "NVMTLSystemInformation.m"
 static void nvmtl_photobooth_install(void);
 static void nvmtl_webkit_install(void);
@@ -2281,6 +2288,7 @@ static BOOL nvmtl_ws_cpu_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUIn
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
+    NVMTL_WS_SPAN(NVG_IMPORT, NVG_IMPORTED);
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];

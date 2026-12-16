@@ -85,6 +85,35 @@ static BOOL nvmtl_debug_log_enabled(nvmtl_debug_log_gate *gate, os_log_t (*logFo
     }
     return atomic_load_explicit(&gate->enabled, memory_order_relaxed) != 0;
 }
+static _Thread_local nvmtl_ws_gap_state nvmtl_ws_gap;
+static os_log_t nvmtl_ws_gap_log(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ log = os_log_create("org.nullmoth.nvmtl", "compositor-gap"); });
+    return log;
+}
+static inline void nvmtl_ws_gap_stage(unsigned phase) {
+    if (!g_process_is_windowserver || !nvmtl_ws_gap.bound) return;
+    const uint64_t tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    nvmtl_ws_gap_note(&nvmtl_ws_gap, tick, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), phase);
+}
+static void nvmtl_ws_gap_binding(IOSurfaceRef surface, uint32_t seed) {
+    static nvmtl_debug_log_gate gate;
+    if (!g_process_is_windowserver) return;
+    if (!nvmtl_debug_log_enabled(&gate, nvmtl_ws_gap_log)) {
+        if (nvmtl_ws_gap.bound) nvmtl_ws_gap = (nvmtl_ws_gap_state){0};
+        return;
+    }
+    const uint64_t tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    nvmtl_ws_gap_record out;
+    if (!nvmtl_ws_gap_observe(&nvmtl_ws_gap, tick, cpu, IOSurfaceGetID(surface), seed, &out)) return;
+    os_log_with_type(nvmtl_ws_gap_log(), OS_LOG_TYPE_DEFAULT,
+        "event=ws_cadence end=%{public}llu span=%{public}llu cpu=%{public}llu peak=%{public}llu peak_cpu=%{public}llu offset=%{public}llu from=%{public}u to=%{public}u points=%{public}u",
+        (unsigned long long)out.end, (unsigned long long)out.span, (unsigned long long)out.cpu,
+        (unsigned long long)out.peak, (unsigned long long)out.peakCpu, (unsigned long long)out.offset,
+        out.from, out.to, out.events);
+}
 static BOOL nvmtl_p010_debug_log_enabled(void) {
     static nvmtl_debug_log_gate gate;
     return nvmtl_debug_log_enabled(&gate, nvmtl_p010_upload_log);
@@ -3750,6 +3779,7 @@ static BOOL nvmtl_p010_already_current(NVMTLTexture *t, NVMTLTexture *companion,
     return YES;
 }
 static void nvmtl_p010_trace_binding(NVMTLCommandBuffer *cb, NVMTLTexture *texture, uint32_t seed) {
+    nvmtl_ws_gap_binding(texture->_surf, seed);
     if (!nvmtl_compositor_wait_trace_enabled()) return;
     nvmtl_compositor_wait_trace_p010_bind(nvmtl_global_trace_id(cb),
                                          (uint32_t)IOSurfaceGetID(texture->_surf), seed);
@@ -3768,6 +3798,7 @@ static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb
     if (!nvmtl_p010_async_enabled()) return NVMTL_P010_UPLOAD_FALLBACK;
     NVMTLTexture *root = nvmtl_p010_binding_root(t);
     if (!cb || !root || !root->_q || !nvmtl_surfin_import()) return NVMTL_P010_UPLOAD_FALLBACK;
+    nvmtl_ws_gap_stage(NVG_UPLOAD);
     NVMTLTexture *companion = root->_biplanarCompanion;
     const BOOL pair = companion && nvmtl_p010_windowserver_texture(companion) &&
         companion->_surf == root->_surf && companion->_q == root->_q && companion->_plane != root->_plane &&
@@ -6998,6 +7029,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     [self nvmtlBeginVisibility];
 }
 - (void)endEncoding {
+    NVMTL_WS_SPAN(NVG_END, NVG_ENDED);
     _cb->_nEnd++;
     _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
@@ -10065,6 +10097,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    NVMTL_WS_SPAN(NVG_PASS, NVG_PREPARED);
     if (_recordingUnavailable) return nil;
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
@@ -10289,7 +10322,9 @@ static void nvmtl_late_present(void) {
 }
 - (void)commit {
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
+    nvmtl_ws_gap_stage(NVG_COMMIT);
     [self nvmtlSubmitWithEvents];
+    nvmtl_ws_gap_stage(NVG_COMMITTED);
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.
     static int each = -1; if (each < 0) { const char *e = getenv("NVMTL_DEBUG_WAIT_EACH"); each = e && e[0] == '1'; }
@@ -10379,6 +10414,7 @@ static void nvmtl_late_present(void) {
     if (cbt0) nvmtl_cbt_line("W %llu %llu %llu\n", (unsigned long long)_cbtSeq, (unsigned long long)cbt0, (unsigned long long)nvmtl_cbt_now());
 }
 - (void)waitUntilScheduled {
+    NVMTL_WS_SPAN(NVG_WAIT, NVG_SCHEDULED);
     [_completionCondition lock]; _nWait++;
     if (!_wasScheduled && !_executionDone) nvmtl_ahead_wait_once(_completionCondition);
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
@@ -10426,6 +10462,7 @@ static void nvmtl_late_present(void) {
 }
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
 - (id<MTLCommandBuffer>)commandBuffer {
+    NVMTL_WS_SPAN(NVG_CREATE, NVG_CREATED);
     dispatch_semaphore_t cap = nil;
     if (nvmtl_async_commit_on()) {
         @synchronized ([NVMTLCommandQueue class]) { if (!_capacity) _capacity = dispatch_semaphore_create(_capacityCount ? _capacityCount : 64); cap = _capacity; }
