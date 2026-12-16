@@ -1444,24 +1444,23 @@ static void nvmtl_gsub_ahead_pass1(void) {
     }
 }
 static BOOL nvmtl_commit_ahead_on(void);
+static BOOL nvmtl_ws_select_submit_option(const char *value) {
+    if (!value || !*value) return NO;
+    if (strcmp(value, "applevtd"))
+        return nvmtl_process_env_on() && getprogname() && !strcmp(value, getprogname());
+    if (!nvmtl_ws_is_windowserver()) return NO;
+    CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
+    if (!match) return NO;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!service) return NO;
+    IOObjectRelease(service);
+    return YES;
+}
+
 static BOOL nvmtl_ws_followup_enabled(void) {
     static BOOL enabled;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *value = getenv("NVMTL_WS_FOLLOWUP_SUBMIT");
-        if (!value || !*value) return;
-        if (!strcmp(value, "applevtd")) {
-            if (!nvmtl_ws_is_windowserver()) return;
-            CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
-            if (!match) return;
-            io_service_t vtd = IOServiceGetMatchingService(kIOMainPortDefault, match);
-            if (!vtd) return;
-            IOObjectRelease(vtd);
-            enabled = YES;
-        } else {
-            enabled = nvmtl_process_env_on() && getprogname() && !strcmp(value, getprogname());
-        }
-    });
+    dispatch_once(&once, ^{ enabled = nvmtl_ws_select_submit_option(getenv("NVMTL_WS_FOLLOWUP_SUBMIT")); });
     return enabled;
 }
 
@@ -1480,9 +1479,87 @@ static void nvmtl_ws_record_followup(void) {
     }
 }
 
-static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first) {
+static BOOL nvmtl_ws_batch_enabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ enabled = nvmtl_ws_select_submit_option(getenv("NVMTL_WS_READY_BATCH")); });
+    return enabled;
+}
+
+static void nvmtl_ws_record_batch(NSUInteger depth) {
+    static _Atomic uint64_t accepted;
+    const uint64_t n = atomic_fetch_add_explicit(&accepted, 1, memory_order_relaxed) + 1;
+    if (n == 1 || !(n & 511u)) {
+        nvlog("ready batch accepted=%llu depth=%lu", (unsigned long long)n, (unsigned long)depth);
+        if (nvmtl_compositor_wait_trace_enabled())
+            os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVMTL ready batch accepted=%{public}llu depth=%{public}lu",
+                             (unsigned long long)n, (unsigned long)depth);
+    }
+}
+
+static BOOL nvmtl_ws_known_buffer(const nvk_buffer *buffer) {
+    if (!buffer->buf || !buffer->mem || !buffer->size || buffer->imported ||
+        buffer->sparse || buffer->bind_lost || buffer->moff > SIZE_MAX - buffer->size) return NO;
+    if (!buffer->pool) return !buffer->placed;
+    return buffer->placed && buffer->poff <= buffer->moff && buffer->poff <= SIZE_MAX - buffer->alloc &&
+        buffer->moff + buffer->size <= buffer->poff + buffer->alloc;
+}
+
+static BOOL nvmtl_ws_separate_buffers(const nvk_buffer *a, const nvk_buffer *b) {
+    if (a->buf == b->buf) return NO;
+    if (a->mem != b->mem) return YES;
+    return a->pool && a->pool == b->pool &&
+        (a->moff + a->size <= b->moff || b->moff + b->size <= a->moff);
+}
+
+static BOOL nvmtl_ws_managed_disjoint(NVMTLBuffer *incoming, NVMTLBuffer *other) {
+    if (incoming == other || !other || other->_swc || other->_heap || other->_subHeap ||
+        !nvmtl_ws_known_buffer(&other->_b) ||
+        !nvmtl_ws_separate_buffers(&incoming->_b, &other->_b) ||
+        !nvmtl_ws_separate_buffers(&incoming->_shadow, &other->_b)) return NO;
+    if (other->_shadow.buf || other->_shadow.map || other->_shadow.mem || other->_shadow.size ||
+        other->_shadow.placed || other->_shadow.sparse || other->_shadow.imported || other->_shadow.bind_lost ||
+        other->_shadow.pool) {
+        if (!nvmtl_ws_known_buffer(&other->_shadow) ||
+            !nvmtl_ws_separate_buffers(&incoming->_b, &other->_shadow) ||
+            !nvmtl_ws_separate_buffers(&incoming->_shadow, &other->_shadow)) return NO;
+    }
+    const uintptr_t start = (uintptr_t)incoming->_shadow.map;
+    const size_t size = incoming->_shadow.size;
+    if (!start || !size || start > UINTPTR_MAX - size) return NO;
+    const uintptr_t addresses[] = { (uintptr_t)other->_hostPtr, (uintptr_t)other->_shadow.map, (uintptr_t)other->_b.map };
+    const size_t lengths[] = { other->_hostLen, other->_shadow.size, other->_b.size };
+    for (unsigned k = 0; k < 3; ++k) {
+        const uintptr_t address = addresses[k];
+        const size_t length = lengths[k];
+        if (!address) continue;
+        if (!length || address > UINTPTR_MAX - length ||
+            (address < start + size && start < address + length)) return NO;
+    }
+    return YES;
+}
+
+static BOOL nvmtl_ws_managed_input(NVMTLSubmissionPart *first, NSUInteger count) {
+    if (first->copyInputs.count != 1) return NO;
+    NVMTLBuffer *incoming = first->copyInputs.firstObject;
+    if (!incoming || incoming->_storage != MTLStorageModeManaged || incoming->_hostPtr ||
+        incoming->_swc || incoming->_heap || incoming->_subHeap || !incoming->_shadow.map ||
+        incoming->_b.map || !nvmtl_ws_known_buffer(&incoming->_b) ||
+        !nvmtl_ws_known_buffer(&incoming->_shadow) ||
+        !nvmtl_ws_separate_buffers(&incoming->_b, &incoming->_shadow)) return NO;
+    for (NSUInteger i = 0; i + 1 < count; ++i) {
+        NVMTLCommandBuffer *earlier = nvmtl_pending_buffers[i];
+        NVMTLSubmissionPart *p = earlier->_parts.firstObject;
+        if (p->copyInputs.count > 4) return NO;
+        for (NVMTLBuffer *other in p->copyInputs)
+            if (!nvmtl_ws_managed_disjoint(incoming, other)) return NO;
+    }
+    return YES;
+}
+
+static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first, BOOL batch, BOOL *used) {
     const NSUInteger count = nvmtl_pending_buffers.count;
-    if (!nvmtl_ready_submit_allowed || !nvmtl_pumping || nvmtl_idle_submitting || count < 2 || count > 4 ||
+    if (!nvmtl_ready_submit_allowed || !nvmtl_pumping || nvmtl_idle_submitting || count < 2 || count > (batch ? 6u : 4u) ||
         !nvmtl_commit_ahead_on() ||
         nvmtl_pending_buffers.lastObject != current || !current->_queue || !current->_reservation ||
         current->_parts.count != 1 || first->signalEvent || first->signals.count ||
@@ -1508,7 +1585,11 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     }
     if (position + 1 != reservations.count) return NO;
     nvmtl_prepare_submission_copies(first);
-    return !earlierCopies || !first->copyInputs.count;
+    if (count <= 4 && (!earlierCopies || !first->copyInputs.count)) return YES;
+    if (!batch || count > nvmtl_gsub_cap() || !atomic_load(&gsub_inflight)) return NO;
+    if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count)) return NO;
+    *used = YES;
+    return YES;
 }
 static _Thread_local uint64_t nvmtl_ws_last_submit;
 
@@ -1683,6 +1764,8 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     const BOOL measureIdle = requested && nvmtl_compositor_wait_trace_enabled();
     NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
     unsigned flags = 0;
+    const BOOL batch = requested && nvmtl_ready_submit_allowed && nvmtl_ws_batch_enabled();
+    BOOL usedBatch = NO;
     BOOL direct = NO, overlap = NO, followup = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
@@ -1725,7 +1808,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
             }
             if (!(flags & unavailable)) {
                 if (first->signalEvent || first->signals.count) flags |= withSignal;
-                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first)) {
+                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first, batch, &usedBatch)) {
                     flags = (flags & ~(busy | reserved)) | readyPeer;
                     overlap = YES;
                 }
@@ -1776,6 +1859,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     if (accepted && requested && nvmtl_ready_submit_allowed && nvmtl_ws_followup_enabled())
         nvmtl_ws_last_submit = nvmtl_ws_submit_time();
     if (accepted && followup) nvmtl_ws_record_followup();
+    if (accepted && usedBatch) nvmtl_ws_record_batch(pending);
     if (measureIdle) {
         os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
             "event=ws_submit_route pid=%{public}d cb=%{public}llx flags=%{public}u pending=%{public}llu reservations=%{public}llu parts=%{public}llu",
