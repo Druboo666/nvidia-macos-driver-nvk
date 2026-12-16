@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include "../kexts/NVRMFB/fb/nvrmfb_vbl_phase.h"
+static std::atomic<uint64_t> clockValue{0};
+static uint64_t mach_absolute_time() { return clockValue.load(); }
 
 using SInt64 = int64_t;
 using UInt32 = uint32_t;
@@ -57,6 +60,8 @@ struct NVRMNVDAFramebuffer {
     IOReturn setInterruptState(void *,UInt32);
     IOReturn unregisterInterrupt(void *);
     bool fHwVblArmed=false;
+    uint64_t fVblPhasePeriod=0;
+    NvrmVblPhase fVblPhase;
     bool fHwVblTracePending=false;
     UInt64 fHwVblTraceTick=0,fHwVblTracePendingCount=0;
     FakeCall hw, cursor, timer;
@@ -242,9 +247,115 @@ static void deferred()
     gVblQueueMask=0;
     printf("PASS %u queue and request combinations, deferred re-arm, pending merge, tracing, timer, teardown\n",cases);
 }
+static void phaseGuard()
+{
+    using V = NvrmVblPhase;
+    assert(gVblPhaseMask==0);
+    for (int m=-1;m<=16;++m) for (unsigned h=0;h<=3;++h) {
+        const int value=m>=0 && m<=15 && h<2 ? ((m>>h)&5) : 0;
+        assert(V::mode(m,h)==(value==1?V::Guard:value==4?V::Observe:V::Off));
+    }
+    unsigned runs=0;
+    for (uint64_t period : {16666666ull,13333333ull,6944444ull,4166666ull}) {
+        for (unsigned h=0;h<2;++h) for (unsigned mask : {0u,1u,2u,3u,4u,5u,6u,8u,9u,12u,16u})
+        for (unsigned q : {0u,3u}) for (unsigned cause=0;cause<13;++cause) {
+            NVRMNVDAFramebuffer fb;
+            OSObject target;
+            Listener v={&fb,&target,nullptr,0,0};
+            fb.fHead=h;
+            fb.fVblPhasePeriod=period;
+            gVblPhaseMask=mask;
+            gVblRequestMask=3;
+            gVblQueueMask=q;
+            const V::Mode policy=V::mode(mask,h);
+            fb.install(callback,&target,&v,&v.handle);
+            auto before=gVblRequests[h];
+            assert(!fb.setInterruptState(v.handle,kDisabledInterruptState));
+            const uint64_t origin=period*1024;
+            for (unsigned i=0;i<9;++i) {
+                uint64_t noise=(i%4)*1511;
+                if (cause==6 && (i==5 || i==7)) noise+=period/8;
+                clockValue=origin+i*period+noise;
+                fb.scheduleCall(&fb.hw,0);
+                if (fb.hw.pending) fb.fire();
+            }
+            assert(!v.calls);
+            if (cause==8) fb.install(callback,&target,&v,&v.handle);
+            assert(!fb.setInterruptState(v.handle,kEnabledInterruptState));
+            uint64_t lateness=period*3/16;
+            if (cause==1) lateness=period/32;
+            if (cause==2 && period==16666666) lateness=4222438;
+            if (cause==3) lateness=period*3;
+            if (cause==4) lateness=0;
+            if (cause==9) lateness=period/2;
+            if (cause==10) lateness=period;
+            const uint64_t due=origin+9*period;
+            clockValue=due+(cause==4?0:lateness);
+            fb.scheduleCall(&fb.hw,0,cause==5,clockValue,1);
+            if (cause==4)clockValue=due+period/8;
+            if (cause==7)fb.fVblPhasePeriod=0;
+            if (cause==10){
+                clockValue=due+period;
+                fb.scheduleCall(&fb.hw,0);
+            }
+            if (cause==11)gVblPhaseMask=0;
+            if (cause==12)fb.deliverRequestedVbl();
+            fb.fire();
+            bool outlier=cause==0||cause==2||cause==4;
+            const bool held=policy==V::Guard&&outlier;
+            assert(v.calls==(cause==12?2u:held?0u:1u));
+            assert(gVblRequests[h].phaseDeferred-before.phaseDeferred==static_cast<int>(held));
+            assert(gVblRequests[h].phaseLate-before.phaseLate==static_cast<int>(outlier && policy!=V::Off));
+            unsigned sent=v.calls;
+            for (unsigned n=1;n<=22;++n) {
+                clockValue=due+(n+4)*period;
+                fb.scheduleCall(&fb.hw,0);
+                clockValue+=period/8;
+                fb.fire();
+                assert(v.calls==sent+n);
+            }
+            assert(gVblRequests[h].forwarded-before.forwarded==v.calls);
+            assert(fb.refs==1 && target.refs==1 && !locked);
+            ++runs;
+        }
+    }
+    for (bool cancel : {false,true}) {
+        const uint64_t interval=16666666;
+        NVRMNVDAFramebuffer fb;
+        fb.fVblPhasePeriod=interval;
+        OSObject target;
+        Listener v={&fb,&target,nullptr,0,0};
+        gVblPhaseMask=1;
+        gVblRequestMask=3;
+        gVblQueueMask=0;
+        fb.install(callback,&target,&v,&v.handle);
+        assert(!fb.setInterruptState(v.handle,kDisabledInterruptState));
+        for (unsigned j=0;j<16;++j) {
+            if (j==15)assert(!fb.setInterruptState(v.handle,kEnabledInterruptState));
+            clockValue=(100+j)*interval;
+            fb.scheduleCall(&fb.hw,0);
+            if (j==15)clockValue+=4222438;
+            fb.fire();
+        }
+        assert(!v.calls);
+        if(cancel)assert(!fb.unregisterInterrupt(v.handle));
+        clockValue=116*interval;
+        fb.scheduleCall(&fb.hw,0);
+        clockValue+=4222438;
+        fb.fire();
+        assert(v.calls==(cancel?0u:1u));
+        assert(!fb.hw.pending && fb.refs==1 && target.refs==1);
+    }
+    gVblPhaseMask=0;
+    gVblRequestMask=3;
+    gVblQueueMask=0;
+    printf("PASS %u isolated VBL cases, next edge, cancellation and live streams\n",runs);
+}
+
 int main()
 {
     deferred();
+    phaseGuard();
     OSObject target;
     for(int mask=0;mask<=4;++mask)for(unsigned head=0;head<=2;++head) {
         gVblRequestMask=mask;

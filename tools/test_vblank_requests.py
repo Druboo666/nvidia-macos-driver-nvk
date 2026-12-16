@@ -20,7 +20,12 @@ assert src.index('queueHwVblLocked(',schedule) < src.index('retain();',schedule)
 assert 'const bool hwLive = me->fHwVblLast' in src
 assert 'me->scheduleCall(me->fHwVblCall, 0, traceActive, traceTick, traceCount);' in src
 assert 'fVblTimer, me->fVblNext' in src
-for counter in ['enables','disables','forwarded','masked','skipped','unarmed']:
+assert src.count('sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_mask);')==1
+assert 'static int gVblPhaseMask = 0;' in src
+assert 'fVblPhase.edge(phase,' in src and 'fVblPhase.delivery(phase,' in src
+assert 'me->fOwnsHead && !me->fVrrOn' in src
+assert '__atomic_store_n(&me->fVblPhasePeriod, stablePeriod,' in src
+for counter in ['enables','disables','forwarded','masked','skipped','unarmed','phase_checks','phase_late','phase_deferred']:
     for h in [0,1]:
         assert src.count('sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_'+counter+'_h'+str(h)+');')==1
 with TemporaryDirectory() as t:
