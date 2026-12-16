@@ -48,7 +48,7 @@ stats_start = OBJECTS.index("static _Atomic uint64_t g_p010_host_import_bytes")
 stats_end = OBJECTS.index("static int nvmtl_p010_host_budget_reserve", stats_start)
 P010_MAPPING_STATS = OBJECTS[stats_start:stats_end]
 
-binding = extract_function(OBJECTS, "static void nvmtl_surface_in_for_cb(")
+binding = extract_function(DEVICE, "static BOOL nvmtl_defer_render_tag(") + "\n" + extract_function(OBJECTS, "static BOOL nvmtl_accept_render_tag(") + "\n" + extract_function(OBJECTS, "static void nvmtl_surface_in_for_cb(")
 # nvmtl_surfin_batch_on reads the once-guard and flag statics declared directly
 # above it, so the compiled fixture needs that prelude beside the function.
 _batch_fn = extract_function(OBJECTS, "static int nvmtl_surfin_batch_on(")
@@ -298,7 +298,17 @@ static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger p) {
     if (advanceOnRead) __atomic_add_fetch(&advanceOnRead->_surfSeed, 1, __ATOMIC_RELEASE);
     return (uint32_t)(20 + p + generationBias);
 }
-static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger p, uint32_t seed) { (void)s; (void)p; (void)seed; return 0; }
+static unsigned tag_reads, tag_active, seed_race;
+static int nvmtl_process_env_on(void) { return 0; }
+static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger p, uint32_t seed) {
+    if (tag_active) {
+        assert(!p && s->seed==seed);
+        ++tag_reads;
+        if(seed_race) ++s->seed;
+        return tag_active==1;
+    }
+    return 0;
+}
 static void nvmtl_vram_tag_set(IOSurfaceRef s, NSUInteger p, uint32_t seed) { (void)s; (void)p; (void)seed; }
 static NVMTLP010HostMapping *nvmtl_p010_mapping_get(NVMTLTexture *root, NVMTLTexture *companion,
         IOSurfaceRef surface, void *base, size_t size, BOOL *warm) {
@@ -524,6 +534,37 @@ static void test_legacy_paired_fallback(NVMTLCommandBuffer *cb) {
     assert(direct_uploads==0 && legacy_pair_uploads==1 && sync_uploads==0);
 }
 
+static void deferred_render_checks(void){
+    setenv("NVMTL_WS_FIRST_USE","WindowServer",1);
+    assert(nvmtl_defer_render_tag(MTLTextureUsageRenderTarget));
+    assert(!nvmtl_defer_render_tag(MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead));
+    assert(!nvmtl_defer_render_tag(MTLTextureUsageShaderRead) && !nvmtl_defer_render_tag(0));
+    for(unsigned mode=0;mode<7;++mode) @autoreleasepool{
+        Surface s=make_surface();
+        s.pixel_format=0x42475241; s.plane_count=1;
+        NVMTLTexture *t=make_texture(&s,0,80,MTLTextureUsageRenderTarget);
+        t->_vramOn=YES;
+        NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
+        tag_active=mode==1?2:1;seed_race=mode==2;tag_reads=0;
+        if(mode==3)[cb->_pendingWrites addObject:t];
+        if(mode==4)[cb->_surfOverwrites addObject:t];
+        if(mode==5){t->_surfSynced=YES;t->_surfSeed=s.seed;}
+        if(mode==6)assert(!nvmtl_accept_render_tag(t,s.seed-1));
+        nvmtl_surface_in_for_cb(cb,t);
+        if(mode==0||mode==6) {
+            assert(tag_reads==1 && t->_surfSynced && t->_surfSeed==s.seed && !cb->_surfInPending.count);
+            nvmtl_surface_in_for_cb(cb,t);
+            assert(tag_reads==1);
+        }else if(mode==1||mode==2) {
+            assert(!t->_surfSynced && tag_reads==1 && cb->_surfInPending.count==1);
+        }else {
+            assert(!tag_reads && !cb->_surfInPending.count);
+        }
+    }
+    tag_active=seed_race=tag_reads=0;
+    reset_counts();
+    puts("PASS unchanged seed, tag miss, concurrent update, pending writer, overwrite and first load");
+}
 int main(int argc, char **argv) { @autoreleasepool {
     unsetenv("NVMTL_SURFIN_UPLOAD");
     if (argc > 1 && !strcmp(argv[1], "--cpu-gate")) {
@@ -885,7 +926,7 @@ static void test_mapping_stats_gate(void) {
 
 checks = checks.replace(
     'int main(int argc, char **argv) { @autoreleasepool {',
-    'int main(int argc, char **argv) { @autoreleasepool {\n    test_mapping_profile();\n    test_mapping_stats_gate();',
+    'int main(int argc, char **argv) { @autoreleasepool {\n    test_mapping_profile();\n    test_mapping_stats_gate();\n    if (argc==1) deferred_render_checks();',
     1,
 )
 source = (ROOT / "plugin/nvmtl_trace_gate.h").read_text() + "\n" + TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \

@@ -31,7 +31,7 @@ static const char *program;
 #define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT 0x10u
 typedef struct { int storage; unsigned usage; void *img; } nvk_image;
 typedef struct { int allocated; } nvk_buffer;
-typedef struct { uint64_t _vramBorn; nvk_buffer _vramBuf; BOOL _vramOn; uint32_t _surfSeed; BOOL _surfSynced; NSUInteger _ropt; nvk_image _surfaceLinear; nvk_image _i; nvk_buffer _hostPages; } NVMTLTexture;
+typedef struct { uint64_t _vramBorn; nvk_buffer _vramBuf; BOOL _vramOn; uint32_t _surfSeed; BOOL _surfSynced; NSUInteger _ropt, _usage; nvk_image _surfaceLinear; nvk_image _i; nvk_buffer _hostPages; } NVMTLTexture;
 typedef void *IOSurfaceRef;
 static unsigned g_surf_vram,g_surf_private;
 static unsigned image_drops,buffer_drops,private_requests,alias_requests,host_requests;
@@ -46,10 +46,12 @@ static size_t IOSurfaceGetBytesPerElement(IOSurfaceRef s) { return surface_eleme
 static size_t IOSurfaceGetElementWidth(IOSurfaceRef s) { return surface_ew; }
 static unsigned IOSurfaceGetHeight(IOSurfaceRef s) { return 64; }
 static unsigned IOSurfaceGetID(IOSurfaceRef s) { return 1; }
-static unsigned IOSurfaceGetSeed(IOSurfaceRef s) { return 7; }
+static unsigned tag_reads, seed_reads, defer_render;
+static BOOL nvmtl_defer_render_tag(NSUInteger usage) { return defer_render && usage==MTLTextureUsageRenderTarget; }
+static unsigned IOSurfaceGetSeed(IOSurfaceRef s) { ++seed_reads; return 7; }
 static int nvmtl_vk_surface_share_on(void) { return 1; }
 static int nvmtl_vk_format_is_storage(uint32_t f) { return 1; }
-static int nvmtl_vram_tag_current(IOSurfaceRef s, unsigned p, uint32_t seed) { return tag_current; }
+static int nvmtl_vram_tag_current(IOSurfaceRef s, unsigned p, uint32_t seed) { ++tag_reads; return tag_current; }
 static int nvmtl_vram_keep_get(int host,IOSurfaceRef s,NSUInteger p,size_t n,nvk_buffer *b,uint64_t *born) { if(host)host_requests++;b->allocated=!host&&!import_failure;if(born)*born=10;return host||import_failure?-1:0; }
 static int nvmtl_vk_image_create_buffer_alias(uint32_t w,uint32_t h,uint32_t f,uint32_t bpp,int a8,int storage,int render,nvk_buffer *b,size_t offset,size_t row,nvk_image *out) { alias_requests++;if(alias_failure)return -1;assert(b->allocated);out->img=(void*)2;out->storage=storage&&!drop_storage;out->usage=render&&!drop_render?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:0;return 0; }
 static void nvmtl_vk_image_destroy(nvk_image *i) { assert(i->img);image_drops++;memset(i,0,sizeof *i); }
@@ -68,6 +70,19 @@ int main(int argc,char **argv) {
  for(unsigned fbo=0;fbo<2;fbo++)for(unsigned storage=0;storage<2;storage++)
   assert(nvmtl_surface_usage(MTLTextureUsageUnknown,fbo,storage)==(!ws&&!fbo&&storage?7:MTLTextureUsageUnknown));
  NVMTLTexture t={0};reset();
+ for(unsigned kind=0;kind<=7;kind++)for(unsigned enable=0;enable<=1;enable++) {
+  memset(&t,0,sizeof t);reset();tag_current=1;defer_render=enable;t._usage=kind;
+  tag_reads=seed_reads=0;
+  assert(!nvmtl_surface_image_create(&t,(void*)1,0,512,64,44,4,0,0));
+  unsigned eager=!(enable&&kind==MTLTextureUsageRenderTarget);
+  assert(seed_reads==eager && tag_reads==eager && t._surfSynced==eager);
+  memset(&t,0,sizeof t);reset();tag_current=1;t._ropt=MTLStorageModeManaged<<MTLResourceStorageModeShift;t._usage=kind;
+  tag_reads=seed_reads=0;
+  assert(!nvmtl_surface_image_create(&t,(void*)1,0,512,64,44,4,0,1));
+  assert(t._surfaceLinear.img && !t._surfSynced && !seed_reads && !tag_reads);
+ }
+ defer_render=0;memset(&t,0,sizeof t);reset();
+ puts("PASS initial seed and tag reads, exact render usage, tiled publications and opt-out");
  assert(!nvmtl_surface_image_create(&t,(void*)1,0,512,64,44,4,0,1));
  assert(t._vramOn && t._i.storage && alias_requests==1 && !private_requests && !buffer_drops && !image_drops);
  // Partial width/height must not import VRAM or mark untouched pixels current.

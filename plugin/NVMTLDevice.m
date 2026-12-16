@@ -1771,6 +1771,19 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+static BOOL nvmtl_defer_render_tag(NSUInteger usage) {
+    if (usage != MTLTextureUsageRenderTarget) return NO;
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *selected = getenv("NVMTL_WS_FIRST_USE");
+        const char *me = getprogname();
+        enabled = selected && *selected && me && !strcmp(selected, me) &&
+            (!strcmp(me, "WindowServer") || nvmtl_process_env_on());
+    });
+    return enabled;
+}
+
 // A family VRAM import costs four RM calls to make (share, dup, GPU VA, map) and two to free: ~1 ms of CPU per wrapper
 // on a TU106. WindowServer wraps the same window and capture surfaces in a fresh texture every composite (~400 a second
 // with one browser window, more while a screen capture runs), so the imports alone kept a core busy. The import of a
@@ -2120,9 +2133,12 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                     }
                     t->_vramBorn = born;
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
-                    uint32_t seed = IOSurfaceGetSeed(surf);
-                    int current = nvmtl_vram_tag_current(surf, 0, seed);
-                    if (current && !t->_surfaceLinear.img) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                    int current = 0;
+                    if (!t->_surfaceLinear.img && !nvmtl_defer_render_tag(t->_usage)) {
+                        const uint32_t seed = IOSurfaceGetSeed(surf);
+                        current = nvmtl_vram_tag_current(surf, 0, seed);
+                        if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                    }
                     static unsigned n; if (n++ < 8 || n % 2000 == 0)
                         nvlog("item 7: surface %u %ux%u pitch %zu -> the family's VRAM%s (vram %llu, private %llu)", (unsigned)IOSurfaceGetID(surf),
                               w, h, row, t->_surfaceLinear.img ? ", tiled GPU backing" : current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
@@ -2290,7 +2306,8 @@ static BOOL nvmtl_ws_cpu_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUIn
     }
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
-    int wantStex = nvmtl_texture_usage_writable(d.usage);
+    t->_usage = d.usage;
+    int wantStex = nvmtl_texture_usage_writable(t->_usage);
     // Core Image can receive a ShaderRead-only descriptor for a non-FBO
     // drawable. Request the real storage view before importing family VRAM;
     // the private fallback already makes eligible formats writable.
@@ -2332,7 +2349,7 @@ static BOOL nvmtl_ws_cpu_input(MTLTextureDescriptor *d, IOSurfaceRef surf, NSUIn
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;
-    t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
+    t->_usage = nvmtl_surface_usage(t->_usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
     if (key && (!t->_vramOn || t->_surfaceLinear.img)) {
         [cache setObject:t forKey:key];

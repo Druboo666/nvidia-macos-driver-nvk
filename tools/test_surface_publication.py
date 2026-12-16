@@ -36,7 +36,7 @@ assert 'submit_seq"' in trace_publish
 assert 'nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq)' in events
 assert 'nvmtl_frame_trace_submit(self, _nextPart, part->commands.fx_seq)' in events
 
-start = source.index('static id nvmtl_surface_sync(')
+start = source.index('static id nvmtl_surface_sync(NVMTLTexture *t) {')
 end = source.index('- (NSUInteger)width ', start)
 methods = source[start:end]
 fixture = r'''
