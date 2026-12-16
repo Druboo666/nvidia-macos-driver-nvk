@@ -44,6 +44,7 @@
 #include "nvmtl_copy_compat.h"
 #include "nvmtl_sampler_state.h"
 #include "nvmtl_p010_copy.h"
+#include "nvmtl_p010_linear.h"
 #include "../kexts/NVRM/nvrm_surfshare_abi.h"
 #include "nvmtl_shared_wc.h"
 
@@ -11487,6 +11488,7 @@ typedef struct nvmtl_asyncplanes_stage {
 } nvmtl_asyncplanes_stage;
 struct nvmtl_asyncplanes {
     nvmtl_inflight infl;
+    nvk_buffer linear;
     nvk_buffer stage;
     nvk_cmdbuf cb;
     VkImage dst[2];
@@ -11608,6 +11610,7 @@ static void nvmtl_asyncplanes_finish(void *context)
     // The fence is complete, so this exact-size coherent stage can be reused. Image grace saw the token during
     // submit_finish and deferred its destination; after dropping the token, run grace once more.
     nvmtl_asyncplanes_stage_retire(&au->stage);
+    if (au->linear.buf) nvmtl_vk_buffer_retire(&au->linear);
     pthread_mutex_lock(&g_asyncplanes_mutex);
     nvmtl_asyncplanes_remove_locked(au);
     pthread_mutex_unlock(&g_asyncplanes_mutex);
@@ -11691,7 +11694,10 @@ static void nvmtl_asyncplanes_discard(nvmtl_asyncplanes *au, int tracked)
 {
     if (tracked) nvmtl_asyncplanes_untrack(au);
     else nvmtl_asyncplanes_release_reservation(au);
-    if (g_state == 1) nvmtl_asyncplanes_stage_retire(&au->stage);
+    if (g_state == 1) {
+        nvmtl_asyncplanes_stage_retire(&au->stage);
+        if (au->linear.buf) nvmtl_vk_buffer_retire(&au->linear);
+    }
     nvmtl_asyncplanes_release_lease(au);
     free(au);
     if (tracked) nvmtl_image_grace_reap();
@@ -11717,8 +11723,73 @@ static int nvmtl_asyncplanes_lease_refusal(nvmtl_p010_fence_context *trace,
     return nvmtl_asyncplanes_trace_refusal(trace, status);
 }
 
+static int nvmtl_p010_vtd_active(void)
+{
+    CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
+    if (!match) return 0;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!service) return 0;
+    IOObjectRelease(service);
+    return 1;
+}
+
+static void nvmtl_asyncplanes_prepare_linear(nvmtl_asyncplanes *au, nvk_image *const images[2])
+{
+    if (!au->direct || au->planes != 2 || images[0]->bpp != 2 || images[1]->bpp != 4 ||
+        (images[0]->w & 1u) || (images[0]->h & 1u) ||
+        images[1]->w != images[0]->w / 2 || images[1]->h != images[0]->h / 2) return;
+    static _Atomic int enabled = -1;
+    int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (on < 0) {
+        on = nvmtl_p010_linear_enabled(getenv("NVMTL_P010_LINEAR_VRAM"), getprogname(), nvmtl_p010_vtd_active);
+        atomic_store_explicit(&enabled, on, memory_order_relaxed);
+    }
+    if (!on || !bpark_on()) return;
+    const size_t bytes = nvmtl_p010_linear_bytes(au->reserved_bytes, au->offsets[0], au->spans[0],
+                                                au->offsets[1], au->spans[1]);
+    if (!bytes) return;
+    static _Atomic unsigned backoff;
+    unsigned left = atomic_load_explicit(&backoff, memory_order_relaxed);
+    if (left) {
+        atomic_compare_exchange_strong_explicit(&backoff, &left, left - 1u,
+                                                memory_order_relaxed, memory_order_relaxed);
+        return;
+    }
+    if (nvmtl_vk_vram_wall0(bytes, NULL, NULL, NULL, NULL) ||
+        nvmtl_vk_buffer_create(bytes, 0, &au->linear) || au->linear.sysmem) {
+        if (au->linear.buf) nvmtl_vk_buffer_destroy(&au->linear);
+        memset(&au->linear, 0, sizeof au->linear);
+        atomic_store_explicit(&backoff, 240, memory_order_relaxed);
+    }
+}
+
+static VkBuffer nvmtl_asyncplanes_copy_linear(nvmtl_asyncplanes *au, VkBufferImageCopy copies[2])
+{
+    if (!au->linear.buf) return au->source;
+    VkBuffer linear = (VkBuffer)au->linear.buf;
+    VkBufferCopy ranges[2] = {
+        { au->offsets[0], 0, au->spans[0] },
+        { au->offsets[1], au->spans[0], au->spans[1] }
+    };
+    unsigned count = 2;
+    if (au->offsets[1] == au->offsets[0] + au->spans[0]) {
+        ranges[0].size += au->spans[1];
+        count = 1;
+    }
+    pvkCmdCopyBuffer((VkCommandBuffer)au->cb.cb, au->source, linear, count, ranges);
+    const VkBufferMemoryBarrier ready = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, linear, 0, au->linear.size };
+    pvkCmdPipelineBarrier((VkCommandBuffer)au->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &ready, 0, NULL);
+    copies[0].bufferOffset = 0;
+    copies[1].bufferOffset = au->spans[0];
+    return linear;
+}
+
 static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_image *const images[2])
 {
+    nvmtl_asyncplanes_prepare_linear(au, images);
     if (nvmtl_vk_cmd_begin(q, &au->cb)) {
         const int status = g_state == 1 ? NVMTL_SURFACE_UPLOAD_FALLBACK : NVMTL_SURFACE_UPLOAD_FAILED;
         nvmtl_asyncplanes_trace_refusal(&au->p010_trace, status);
@@ -11763,8 +11834,9 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, au->dst[p],
             { nvmtl_barrier_aspect(img), 0, 1, 0, 1 } };
     }
+    VkBuffer source = nvmtl_asyncplanes_copy_linear(au, copies);
     for (uint32_t p = 0; p < au->planes; p++)
-        pvkCmdCopyBufferToImage((VkCommandBuffer)au->cb.cb, au->source, au->dst[p],
+        pvkCmdCopyBufferToImage((VkCommandBuffer)au->cb.cb, source, au->dst[p],
                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copies[p]);
     pvkCmdPipelineBarrier((VkCommandBuffer)au->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, au->planes, to_read);
@@ -11778,6 +11850,18 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
     if (submit_rc == 0) {
         for (uint32_t p = 0; p < au->planes; p++) images[p]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         pthread_mutex_unlock(&nvmtl_submit_mutex);
+        if (au->linear.buf) {
+            au->p010_trace.route = NVMTL_P010_FENCE_ROUTE_POOL_LINEAR;
+            static _Atomic uint64_t linear_queued;
+            const uint64_t n = atomic_fetch_add_explicit(&linear_queued, 1, memory_order_relaxed) + 1;
+            if (n == 1 || !(n & 255u)) {
+                nvlog("P010 linear VRAM queued=%llu bytes=%zu", (unsigned long long)n, au->linear.size);
+                if (nvmtl_compositor_wait_trace_enabled())
+                    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                     "P010 linear VRAM queued=%{public}llu bytes=%{public}llu",
+                                     (unsigned long long)n, (unsigned long long)au->linear.size);
+            }
+        }
         if (au->p010_trace.active) {
             nvmtl_p010_fence_context deferred = au->p010_trace;
             nvmtl_p010_fence_emit(&deferred, NVMTL_P010_FENCE_DEFERRED, VK_SUCCESS, 0);

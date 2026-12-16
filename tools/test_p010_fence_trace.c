@@ -65,6 +65,9 @@ int main(int argc, char **argv)
                 !strcmp(nvmtl_surface_upload_plane_name(NVMTL_SURFACE_UPLOAD_UV), "uv") &&
                 !strcmp(nvmtl_surface_upload_plane_name(NVMTL_SURFACE_UPLOAD_PAIR), "pair"),
                 "plane output uses stable labels");
+    ok &= check(!strcmp(nvmtl_p010_fence_route_name(NVMTL_P010_FENCE_ROUTE_POOL_ASYNC), "pool_async") &&
+                !strcmp(nvmtl_p010_fence_route_name(NVMTL_P010_FENCE_ROUTE_POOL_LINEAR), "pool_linear"),
+                "direct and VRAM staged uploads remain distinguishable");
     ok &= check(!strcmp(nvmtl_p010_fence_result_name(NVMTL_P010_FENCE_SUCCESS), "success") &&
                 !strcmp(nvmtl_p010_fence_result_name(NVMTL_P010_FENCE_DEFERRED), "deferred") &&
                 !strcmp(nvmtl_p010_fence_result_name(NVMTL_P010_FENCE_NOT_SUBMITTED), "not_submitted") &&

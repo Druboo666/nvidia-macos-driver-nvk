@@ -75,8 +75,8 @@ static void release_source_lease(void *context) {
     destroy_lease_buffer(&owner->buffer);
     free(owner->memory);
     owner->memory = NULL;
-    atomic_fetch_add_explicit(&owner->releases, 1, memory_order_release);
     pthread_mutex_lock(&owner->lock);
+    atomic_fetch_add_explicit(&owner->releases, 1, memory_order_release);
     pthread_cond_broadcast(&owner->released);
     pthread_mutex_unlock(&owner->lock);
 }
@@ -382,6 +382,71 @@ done:
     return result;
 }
 
+static int run_4k_leased_pairs(backend_api *api, nvk_queue *queue) {
+    enum { Width = 3840, Height = 2160, Slots = 2, Batches = 6 };
+    nvk_image image[Slots][2] = {{{0}}};
+    nvmtl_p010_source_lease leases[Slots] = {{0}};
+    unsigned submitted[Slots] = {0};
+    uint8_t *readback = malloc((size_t)Width * Height * 2);
+    int result = -1;
+    if (!readback) return -1;
+    for (unsigned i = 0; i < Slots; ++i) {
+        for (unsigned p = 0; p < 2; ++p) {
+            const uint32_t fmt = p ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R16_UNORM;
+            if (api->image_create(Width >> p, Height >> p, fmt, 2u << p, 0, 1, 0,
+                                  2, 1, &image[i][p])) goto done;
+        }
+    }
+    for (unsigned b = 0; b < Batches; ++b) {
+        const unsigned base = 101 + b * Slots;
+        for (unsigned i = 0; i < Slots; ++i) {
+            const unsigned padded = (b + i) & 1u;
+            source_lease_owner *o = make_source_lease(api, Width + padded * 256,
+                Height + padded * 2, base + i, &leases[i]);
+            if (!o) goto done;
+            if (padded) {
+                for (unsigned p = 0; p < 2; ++p) {
+                    leases[i].offsets[p] += 256;
+                    fill_plane((uint8_t *)o->memory + leases[i].offsets[p], leases[i].row_bytes[p],
+                               Width >> p, Height >> p, 2u << p, base + i, p);
+                }
+            }
+        }
+        for (unsigned i = 0; i < Slots; ++i) {
+            nvk_image *pair[2] = { &image[i][0], &image[i][1] };
+            submitted[i] = 1;
+            if (api->lease_upload(queue, pair, 2, leases[i]) != NVMTL_SURFACE_UPLOAD_QUEUED)
+                goto done;
+        }
+        for (unsigned k = Slots; k; --k) {
+            const unsigned i = k - 1;
+            for (unsigned p = 0; p < 2; ++p) {
+                api->image_upload_barrier(&image[i][p]);
+                if (verify_image(api, queue, &image[i][p], readback, Width >> p,
+                                 Height >> p, 2u << p, base + i, p)) goto done;
+            }
+            if (wait_for_source_release(leases[i].context)) goto done;
+            free_source_owner(leases[i].context);
+            leases[i].context = NULL;
+            submitted[i] = 0;
+        }
+    }
+    puts("PASS: 12 leased 4K pairs, tight and padded rows, plane gaps, reverse readback, exact source releases");
+    result = 0;
+done:
+    for (unsigned i = 0; i < Slots; ++i) {
+        source_lease_owner *o = leases[i].context;
+        if (o) {
+            if (!submitted[i]) release_source_lease(o);
+            if (!wait_for_source_release(o)) free_source_owner(o);
+        }
+        for (unsigned p = 0; p < 2; ++p)
+            if (image[i][p].img) api->image_destroy(&image[i][p]);
+    }
+    free(readback);
+    return result;
+}
+
 static int run_exact_frames(backend_api *api, nvk_queue *queue) {
     enum { Width = 257, Height = 73, Frames = 6 };
     const uint32_t width[2] = { Width, (Width + 1) / 2 };
@@ -610,6 +675,7 @@ int main(int argc, char **argv) {
     if (api.queue_create(&queue)) return 2;
     int result = run_exact_frames(&api, &queue);
     if (!result) result = run_leased_source_case(&api, &queue);
+    if (!result) result = run_4k_leased_pairs(&api, &queue);
     if (!result) result = run_4k_queue_test(&api, &queue);
     api.queue_destroy(&queue);
     return result;

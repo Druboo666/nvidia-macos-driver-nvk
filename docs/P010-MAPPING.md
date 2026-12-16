@@ -36,6 +36,30 @@ WindowServer it goes in the user's `nvrm610.conf` block, like the mapping
 profile below; remove it and reboot to restore the default. The mapping profile
 and statistics variables only take effect while this switch is on.
 
+## Optional VRAM copy for AppleVTD
+
+When a paired P010 upload spends several milliseconds reading a mapped host
+buffer into tiled textures, try `NVMTL_P010_LINEAR_VRAM=applevtd` with
+`NVMTL_P010_ASYNC=1`. The plugin checks for the AppleVTD service in WindowServer
+and caches the answer for that process. Remove the setting and restart the
+session to restore the original upload path. The option is off by default.
+Use `NVMTL_P010_LINEAR_VRAM=1` only to force the path in an isolated test.
+
+The GPU copies the two validated plane ranges into a private, linear buffer
+before writing the textures. Both operations share the original submission,
+source lease and completion fence. The existing buffer cache recycles the
+temporary storage after completion. Each eligible pair requires 8 to 32 MiB
+and the existing two-upload limit still applies. A 3840 × 2160 pair with
+packed rows uses 24,883,200 bytes. Under VRAM pressure the plugin keeps the
+direct route and skips the next 240 allocation attempts. Single planes,
+snapshot uploads and processes with buffer reuse disabled keep their current
+paths.
+
+The P010 fence trace reports `pool_linear` for this route and `pool_async`
+for the original direct route. Compare fence completion and the cost of
+submission separately. Check both contiguous and padded leases with
+`tools/test_p010_async_upload_gpu.c` before timing desktop playback.
+
 ## Controlled comparison
 
 For a non-root test process, set these before launch:

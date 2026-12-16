@@ -44,6 +44,7 @@ typedef enum {
     NVMTL_P010_FENCE_ROUTE_STAGING_ASYNC = 3,
     NVMTL_P010_FENCE_ROUTE_POOL_ASYNC = 4,
     NVMTL_P010_FENCE_ROUTE_SNAPSHOT_ASYNC = 5,
+    NVMTL_P010_FENCE_ROUTE_POOL_LINEAR = 6,
 } nvmtl_p010_fence_route;
 
 typedef struct {
@@ -79,6 +80,7 @@ static inline const char *nvmtl_p010_fence_route_name(nvmtl_p010_fence_route rou
     case NVMTL_P010_FENCE_ROUTE_STAGING_ASYNC: return "staging_async";
     case NVMTL_P010_FENCE_ROUTE_POOL_ASYNC: return "pool_async";
     case NVMTL_P010_FENCE_ROUTE_SNAPSHOT_ASYNC: return "snapshot_async";
+    case NVMTL_P010_FENCE_ROUTE_POOL_LINEAR: return "pool_linear";
     default: return "unknown";
     }
 }
