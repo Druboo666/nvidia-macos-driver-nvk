@@ -17,7 +17,7 @@ test = r'''
 #include "nvmtl_surfin_linear.h"
 
 typedef struct { void *buf; size_t size; int sysmem, imported; } nvk_buffer;
-typedef struct { unsigned w, h, bpp, linear, sysmem, usage; } nvk_image;
+typedef struct { unsigned w, h, bpp, linear, sysmem, usage, placed; void *mem; size_t hz_off, hz_len; } nvk_image;
 typedef struct { nvk_image *img; size_t row_bytes; } nvmtl_host_upload_item;
 typedef struct { void *cb; } nvk_cmdbuf;
 typedef struct { int queue_submit_attempted; } nvmtl_inflight;
@@ -132,7 +132,11 @@ int main(int argc, char **argv) {
 #define TAKE(x) nvmtl_surfin_linear_acquire(&(x), &item, &host, 256)
     host.imported = 0; TAKE(tmp); host.imported = 1;
     img.bpp = 2; TAKE(tmp); img.bpp = 4;
-    img.linear = 1; TAKE(tmp); img.linear = 0;
+    img.linear = 1; TAKE(tmp);
+    img.placed = 1; TAKE(tmp);
+    img.mem = (void *)3; img.hz_len = frame - 1; TAKE(tmp);
+    img.hz_len = frame; img.hz_off = 32; TAKE(tmp);
+    img.hz_off = 0; img.linear = 2; TAKE(tmp); img.linear = 0;
     img.sysmem = 1; TAKE(tmp); img.sysmem = 0;
     img.usage = 0; TAKE(tmp); img.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     cache = 0; TAKE(tmp); cache = 1;
@@ -150,7 +154,8 @@ int main(int argc, char **argv) {
     assert(nvmtl_surfin_linear_copy(&cmd, host.buf, &tmp, &r) == tmp.buf && !r.bufferOffset && sequence == 3);
     begin = -1;
     assert(nvmtl_surfin_submit_host(&cmd, &tmp) == -1 && retired == 1 && !g_surfin_linear_busy);
-    TAKE(tmp); begin = 0; submitted = 1;
+    img.linear = 1; TAKE(tmp); begin = 0; submitted = 1;
+    assert(tmp.buf && allocated == 4);
     assert(nvmtl_surfin_submit_host(&cmd, &tmp) == 0 && retired == 2 && !g_surfin_linear_busy);
     TAKE(tmp);
     if (!strcmp(argv[1], "failure")) begin = -4;

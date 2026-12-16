@@ -17,7 +17,7 @@ static int compare_ticks(const void *a, const void *b)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || argv[1][0] != '/') return 2;
+    if ((argc != 2 && argc != 3) || (argc == 3 && strcmp(argv[2], "alias")) || argv[1][0] != '/') return 2;
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     CHECK(lib);
     LOAD(init);
@@ -26,6 +26,10 @@ int main(int argc, char **argv)
     LOAD(queue_create);
     LOAD(queue_destroy);
     LOAD(image_create_typed);
+    LOAD(image_create_buffer_alias);
+    LOAD(buffer_create);
+    LOAD(buffer_destroy);
+    LOAD(buffer_readback);
     LOAD(image_destroy);
     LOAD(image_read);
     LOAD(image_write_host_batch);
@@ -43,11 +47,12 @@ int main(int argc, char **argv)
     CHECK(expected && actual);
     const uint32_t formats[] = {
         VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM,
-        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+        VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32
     };
-    for (unsigned mode = 0; mode < sizeof formats / sizeof *formats; ++mode) {
+    for (unsigned mode = argc == 3 ? 5 : 0; mode < sizeof formats / sizeof *formats; ++mode) {
         const size_t pitch = mode == 2 ? row + 128 : row;
-        const size_t offset = mode == 1 || mode == 2 ? 256u : 0u;
+        const size_t offset = mode == 1 || mode == 2 || mode == 6 ? 256u : 0u;
         const size_t alloc = (offset + pitch * H + align - 1u) & ~(align - 1u);
         const uint32_t fmt = formats[mode];
         uint8_t *mem = NULL;
@@ -55,7 +60,16 @@ int main(int argc, char **argv)
         uint8_t *base = mem + offset;
         nvk_buffer cache = {0};
         nvk_image img = {0};
-        CHECK(!image_create_typed(W, H, fmt, 4, 0, 1, 0, 2, 1, &img));
+        nvk_buffer backing = {0};
+        if (mode >= 5) {
+            CHECK(!buffer_create(32u << 20, 0, &backing));
+            CHECK(!backing.sysmem && backing.mem);
+            CHECK(!image_create_buffer_alias(W, H, fmt, 4, 0, 0, 1, &backing, 0, row, &img));
+            CHECK(img.placed && img.linear == 1 && img.mem == backing.mem);
+            CHECK(img.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        } else {
+            CHECK(!image_create_typed(W, H, fmt, 4, 0, 1, 0, 2, 1, &img));
+        }
         nvmtl_host_upload_item item = { &img, base, pitch, alloc - offset, &cache };
         uint64_t wall[Frames], cpu[Frames], cold[Cold];
         for (unsigned i = 0; i < Cold + Frames; ++i) {
@@ -78,6 +92,10 @@ int main(int argc, char **argv)
             memset(mem, 0x7c, alloc);
             CHECK(!image_read(&q, &img, actual, row));
             CHECK(!memcmp(expected, actual, bytes));
+            if (backing.buf) {
+                CHECK(!buffer_readback(&backing, 0, bytes, actual));
+                CHECK(!memcmp(expected, actual, bytes));
+            }
         }
         qsort(cold, Cold, sizeof *cold, compare_ticks);
         qsort(wall, Frames, sizeof *wall, compare_ticks);
@@ -88,6 +106,7 @@ int main(int argc, char **argv)
             cpu[(Frames - 1) / 2] / 1e6, cpu[(95 * Frames - 1) / 100] / 1e6);
         if (cache.buf) host_pages_drop(&cache);
         image_destroy(&img);
+        if (backing.buf) buffer_destroy(&backing);
         free(mem);
     }
     queue_destroy(&q);

@@ -10887,11 +10887,13 @@ static void nvmtl_surfin_linear_acquire(nvk_buffer *tmp, const nvmtl_host_upload
                                        const nvk_buffer *host, size_t offset)
 {
     const nvk_image *img = item->img;
-    if (!host->imported || img->bpp != 4 || img->linear || img->sysmem ||
+    if (!host->imported || img->bpp != 4 || img->sysmem ||
         !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || nvmtl_copy_aspect(img) != VK_IMAGE_ASPECT_COLOR_BIT)
         return;
     const size_t bytes = nvmtl_surfin_linear_span(host->size, offset, item->row_bytes, img->w, img->h);
     if (!bytes) return;
+    if (img->linear && (img->linear != 1 || !img->placed || !img->mem || (img->hz_off & 127u) ||
+                        img->hz_len < (uint64_t)img->w * img->h * 4u)) return;
     static _Atomic int selected = -1;
     int use = atomic_load_explicit(&selected, memory_order_relaxed);
     if (use < 0) {
