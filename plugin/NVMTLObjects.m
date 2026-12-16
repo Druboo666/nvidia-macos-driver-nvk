@@ -10450,6 +10450,10 @@ static void nvmtl_late_present(void) {
     nvmtl_res2_cb_done(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
+    if (_committed && _executionDone && !_cbError && !_reservation && nvmtl_async_commit_on()) {
+        nvmtl_ws_configure();
+        if (nvmtl_idle_submit_allowed) return;
+    }
     @synchronized ([NVMTLCommandBuffer class]) {
         [self nvmtlReleaseReservation];
         nvmtl_pump_buffers();
