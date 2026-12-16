@@ -5,6 +5,11 @@
  */
 
 #include "nvmtl_game_priority.h"
+#ifdef NVMTL_WS_GAP_H
+#define NVMTL_UPLOAD_TICK(phase) do { if (g_process_is_windowserver && nvmtl_ws_gap.record.upload.start) nvmtl_ws_gap_stage(phase); } while (0)
+#else
+#define NVMTL_UPLOAD_TICK(phase) ((void)0)
+#endif
 #include "nvmtl_devtmp.h"
 #include <dlfcn.h>
 #include <notify.h>
@@ -9828,7 +9833,9 @@ static int nvmtl_vk_submit_begin_context_at(nvk_cmdbuf *c, nvmtl_inflight *f, co
         f->accounting_submitted = mach_absolute_time();
     if (g_state == 1) {
         f->queue_submit_attempted = 1;
+        NVMTL_UPLOAD_TICK(NVG_QUEUE);
         result = pvkQueueSubmit(g_queue, 1, &si, fence);
+        NVMTL_UPLOAD_TICK(NVG_ACCEPTED);
     } else result = VK_ERROR_DEVICE_LOST;
     if (result == VK_SUCCESS && f->compositor_cb_token)
         f->compositor_submit_accepted_mach = mach_absolute_time();
@@ -11898,6 +11905,7 @@ static VkBuffer nvmtl_asyncplanes_copy_linear(nvmtl_asyncplanes *au, VkBufferIma
 static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_image *const images[2])
 {
     nvmtl_asyncplanes_prepare_linear(au, images);
+    NVMTL_UPLOAD_TICK(NVG_BEGIN);
     if (nvmtl_vk_cmd_begin(q, &au->cb)) {
         const int status = g_state == 1 ? NVMTL_SURFACE_UPLOAD_FALLBACK : NVMTL_SURFACE_UPLOAD_FAILED;
         nvmtl_asyncplanes_trace_refusal(&au->p010_trace, status);
@@ -11905,6 +11913,7 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
         return status;
     }
 
+    NVMTL_UPLOAD_TICK(NVG_RECORD);
     VkBufferMemoryBarrier host_writes[2];
     memset(host_writes, 0, sizeof host_writes);
     for (uint32_t p = 0; p < au->planes; p++) {
@@ -11950,14 +11959,18 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, au->planes, to_read);
 
     // Register before submit so image-grace cannot drop either destination between QueueSubmit and retirement.
+    NVMTL_UPLOAD_TICK(NVG_TRACK);
     nvmtl_asyncplanes_track(au);
     // Keep queue order and layout publication atomic with other submitters. The submit mutex is recursive and is also
     // taken by submit_begin_at; the outer hold spans its return through CPU-side layout publication.
+    NVMTL_UPLOAD_TICK(NVG_MUTEX);
     pthread_mutex_lock(&nvmtl_submit_mutex);
+    NVMTL_UPLOAD_TICK(NVG_SUBMIT);
     const int submit_rc = nvmtl_vk_submit_begin_at(&au->cb, &au->infl, au->direct ? "P010 imported upload async" : "P010 surface upload async");
     if (submit_rc == 0) {
         for (uint32_t p = 0; p < au->planes; p++) images[p]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         pthread_mutex_unlock(&nvmtl_submit_mutex);
+        NVMTL_UPLOAD_TICK(NVG_RELEASED);
         if (au->linear.buf) {
             au->p010_trace.route = NVMTL_P010_FENCE_ROUTE_POOL_LINEAR;
             static _Atomic uint64_t linear_queued;
@@ -12096,6 +12109,7 @@ int nvmtl_vk_image_write_host_planes_async_traced(nvk_queue *q, nvk_image *const
         g_ws_stage.stride = (uint32_t)(stride ? stride : tight[0]);
     }
     au->source = (VkBuffer)au->stage.buf;
+    NVMTL_UPLOAD_TICK(NVG_STAGE);
     return nvmtl_asyncplanes_submit(q, au, images);
 }
 
@@ -12162,6 +12176,7 @@ int nvmtl_vk_image_copy_p010_source_planes_async_traced(nvk_queue *q, nvk_image 
         au->row_lengths[p] = row_lengths[p];
         au->spans[p] = spans[p];
     }
+    NVMTL_UPLOAD_TICK(NVG_STAGE);
     return nvmtl_asyncplanes_submit(q, au, images);
 }
 

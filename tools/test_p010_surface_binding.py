@@ -284,8 +284,7 @@ static BOOL nvmtl_upload_biplanar_pair(NVMTLCommandBuffer *cb, NVMTLTexture *t) 
 }
 
 static void nvlog(const char *fmt, ...) { (void)fmt; }
-enum { NVG_UPLOAD = 12 };
-static void nvmtl_ws_gap_stage(unsigned tag) { assert(tag == NVG_UPLOAD); }
+static void nvmtl_ws_gap_stage(unsigned tag) { assert(tag == NVG_UPLOAD || (tag >= NVG_LOCKING && tag <= NVG_NOTIFIED)); }
 static void nvmtl_ws_gap_binding(IOSurfaceRef s, uint32_t seed) { assert(s); (void)seed; }
 static id nvmtl_surface_sync(NVMTLTexture *t) { return t->_monitor ?: t; }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
@@ -932,7 +931,7 @@ checks = checks.replace(
     'int main(int argc, char **argv) { @autoreleasepool {\n    test_mapping_profile();\n    test_mapping_stats_gate();\n    if (argc==1) deferred_render_checks();',
     1,
 )
-source = (ROOT / "plugin/nvmtl_trace_gate.h").read_text() + "\n" + TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \
+source = (ROOT / "plugin/nvmtl_ws_gap.h").read_text() + "\n" + (ROOT / "plugin/nvmtl_trace_gate.h").read_text() + "\n" + TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \
     P010_STATS_GATE_TEST + "\n" + surfin_import + "\n" + frame_lease + "\n" + \
     frame_lease_release + "\n" + "\n".join(P010_HELPERS) + "\n" + pair_registration + "\n" + batch_on + "\n" + binding + "\n" + checks
 source = source.replace("#define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)", P010_HOST_IMPORT_CAP, 1)

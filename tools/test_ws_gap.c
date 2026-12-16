@@ -53,7 +53,60 @@ static void *exercise(void *ctx) {
     assert(!nvmtl_ws_gap_observe(s,t+60000000,cpu+1000000,22,1,&r));
     return NULL;
 }
+static void exercise_upload(void) {
+    uint64_t t = 991000000, cpu = 923;
+    nvmtl_ws_gap_state s = {0};
+    nvmtl_ws_gap_record r = {0};
+    for (unsigned i = 0; i < 7; ++i) {
+        int rc = nvmtl_ws_gap_observe(&s, t, cpu, 5, i, &r);
+        assert(rc == (i == 4));
+        if (i < 6) nvmtl_ws_gap_note(&s, t + 6000000, cpu + 100000, NVG_WAIT);
+        t += 16666666;
+        cpu += 1024000;
+    }
+    t = s.bound;
+    cpu = s.cpu;
+    nvmtl_ws_gap_note(&s, t + 1000, cpu + 900, NVG_UPLOAD);
+    nvmtl_ws_gap_note(&s, t + 2000, cpu + 1000, NVG_LOCKING);
+    assert(!nvmtl_ws_gap_observe(&s, t + 3000, cpu + 1200, 5, 6, &r));
+    assert(!s.record.upload.start);
+    nvmtl_ws_gap_note(&s, t + 1000000, cpu + 100000, NVG_SCHEDULED);
+    nvmtl_ws_gap_note(&s, t + 11500000, cpu + 200000, NVG_CREATE);
+    nvmtl_ws_gap_note(&s, t + 14500000, cpu + 230000, NVG_UPLOAD);
+    nvmtl_ws_gap_note(&s, t + 14600000, cpu + 270000, NVG_WARM);
+    nvmtl_ws_gap_note(&s, t + 14640000, cpu + 300000, NVG_SOURCE);
+    nvmtl_ws_gap_note(&s, t + 14679000, cpu + 311000, NVG_MUTEX);
+    nvmtl_ws_gap_note(&s, t + 16569000, cpu + 315000, NVG_SUBMIT);
+    nvmtl_ws_gap_note(&s, t + 16600000, cpu + 325000, NVG_ACCEPTED);
+    assert(nvmtl_ws_gap_observe(&s, t + 16666666, cpu + 351000, 42, 5, &r));
+    assert(r.peak == 10500000 && r.from == NVG_SCHEDULED);
+    assert(r.upload.peak == 1890000 && r.upload.peakCpu == 4000);
+    assert(r.upload.from == NVG_MUTEX && r.upload.to == NVG_SUBMIT);
+    assert(r.upload.path == 5 && r.upload.offset == 179000);
+    assert(r.upload.start == t + 14500000 && r.upload.cpuStart == cpu + 230000);
+    assert(!s.record.upload.start);
+    t = s.bound;
+    cpu = s.cpu;
+    nvmtl_ws_gap_note(&s, t + 365000, cpu + 70160, NVG_UPLOAD);
+    nvmtl_ws_gap_note(&s, t + 381000, cpu + 71000, NVG_COLD);
+    nvmtl_ws_gap_note(&s, t + 391000, cpu + 74000, NVG_SNAPSHOT);
+    nvmtl_ws_gap_note(&s, t + 23746500, cpu + 23311650, NVG_STAGE);
+    assert(nvmtl_ws_gap_observe(&s, t + 23900000, cpu + 23400000, 55, 10, &r));
+    assert(r.upload.peak == 23355500 && r.upload.peakCpu == 23237650 && r.upload.path == 10);
+    assert(r.upload.from == NVG_SNAPSHOT && r.upload.to == NVG_STAGE);
+    t = s.bound;
+    cpu = s.cpu;
+    nvmtl_ws_gap_note(&s, t + 1000, cpu + 100, NVG_UPLOAD);
+    nvmtl_ws_gap_note(&s, t + 1100, cpu + 150, NVG_COLD);
+    nvmtl_ws_gap_note(&s, t + 1200, cpu + 200, NVG_COMMIT);
+    assert(!s.record.upload.start && !s.record.upload.path);
+    nvmtl_ws_gap_note(&s, t + 1500, cpu + 300, NVG_UPLOAD);
+    nvmtl_ws_gap_note(&s, t + 1300, cpu + 400, NVG_LOCKING);
+    assert(!s.bound && !s.record.upload.start);
+}
 int main(void) {
+    exercise_upload();
+    puts("PASS upload tracker duplicate, CPU cost, lock wait, fallback, cancellation and timer reset");
     pthread_t threads[4];
     for(uintptr_t i=0;i<4;i++)assert(!pthread_create(&threads[i],NULL,exercise,(void*)i));
     for(unsigned i=0;i<4;i++)assert(!pthread_join(threads[i],NULL));

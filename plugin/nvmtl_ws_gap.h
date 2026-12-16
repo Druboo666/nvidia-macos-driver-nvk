@@ -3,11 +3,20 @@
 #include <stdint.h>
 enum nvmtl_ws_gap_event {
     NVG_BIND = 1, NVG_IMPORT, NVG_IMPORTED, NVG_PASS, NVG_PREPARED, NVG_END, NVG_ENDED,
-    NVG_COMMIT, NVG_COMMITTED, NVG_WAIT, NVG_SCHEDULED, NVG_UPLOAD, NVG_CREATE, NVG_CREATED
+    NVG_COMMIT, NVG_COMMITTED, NVG_WAIT, NVG_SCHEDULED, NVG_UPLOAD, NVG_CREATE, NVG_CREATED,
+    NVG_LOCKING, NVG_LOCKED, NVG_READ, NVG_PLANES, NVG_GENERATION, NVG_ROWS,
+    NVG_MARKER, NVG_MAP, NVG_WARM, NVG_COLD, NVG_LEASE, NVG_SOURCE, NVG_SNAPSHOT,
+    NVG_STAGE, NVG_BEGIN, NVG_RECORD, NVG_TRACK, NVG_MUTEX, NVG_SUBMIT,
+    NVG_QUEUE, NVG_ACCEPTED, NVG_RELEASED, NVG_PUBLISH, NVG_NOTIFIED
 };
+typedef struct {
+    uint64_t start, cpuStart, peak, peakCpu, offset;
+    unsigned from, to, path;
+} nvmtl_ws_upload_gap;
 typedef struct {
     uint64_t end, span, cpu, peak, peakCpu, offset;
     unsigned from, to, events;
+    nvmtl_ws_upload_gap upload;
 } nvmtl_ws_gap_record;
 typedef struct {
     uint64_t bound, cpu, last, lastCpu;
@@ -28,6 +37,26 @@ static inline void nvmtl_ws_gap_note(nvmtl_ws_gap_state *s, uint64_t now, uint64
         s->record.from = s->phase;
         s->record.to = phase;
     }
+    nvmtl_ws_upload_gap *u = &s->record.upload;
+    if (phase == NVG_UPLOAD) {
+        *u = (nvmtl_ws_upload_gap){ .start = now, .cpuStart = cpu };
+    } else if (u->start) {
+        if (phase != NVG_BIND && (phase < NVG_LOCKING || phase > NVG_NOTIFIED)) {
+            *u = (nvmtl_ws_upload_gap){0};
+        } else {
+            if (phase == NVG_WARM) u->path |= 1u;
+            if (phase == NVG_COLD) u->path |= 2u;
+            if (phase == NVG_SOURCE) u->path |= 4u;
+            if (phase == NVG_SNAPSHOT) u->path |= 8u;
+            if (now - s->last > u->peak) {
+                u->peak = now - s->last;
+                u->peakCpu = cpu - s->lastCpu;
+                u->offset = s->last - u->start;
+                u->from = s->phase;
+                u->to = phase;
+            }
+        }
+    }
     ++s->record.events;
     s->last = now;
     s->lastCpu = cpu;
@@ -40,12 +69,17 @@ static inline int nvmtl_ws_gap_observe(nvmtl_ws_gap_state *s, uint64_t now, uint
         return 0;
     }
     nvmtl_ws_gap_note(s, now, cpu, NVG_BIND);
-    if (s->bound && s->sid == sid && s->seed == seed) return 0;
+    if (s->bound && s->sid == sid && s->seed == seed) {
+        s->record.upload = (nvmtl_ws_upload_gap){0};
+        return 0;
+    }
     int emit = 0;
     if (s->bound) {
         const uint64_t span = now - s->bound;
         if (s->stable >= 3 && span <= 150000000 &&
-            (span >= 24000000 || s->record.peak >= 13000000 || !(s->counted++ & 511u))) {
+            (span >= 24000000 || s->record.peak >= 13000000 ||
+             (s->record.upload.start && now - s->record.upload.start >= 1500000) ||
+             !(s->counted++ & 511u))) {
             *out = s->record;
             out->end = now;
             out->span = span;

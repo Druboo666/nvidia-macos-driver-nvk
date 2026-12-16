@@ -109,10 +109,16 @@ static void nvmtl_ws_gap_binding(IOSurfaceRef surface, uint32_t seed) {
     nvmtl_ws_gap_record out;
     if (!nvmtl_ws_gap_observe(&nvmtl_ws_gap, tick, cpu, IOSurfaceGetID(surface), seed, &out)) return;
     os_log_with_type(nvmtl_ws_gap_log(), OS_LOG_TYPE_DEFAULT,
-        "event=ws_cadence end=%{public}llu span=%{public}llu cpu=%{public}llu peak=%{public}llu peak_cpu=%{public}llu offset=%{public}llu from=%{public}u to=%{public}u points=%{public}u",
+        "event=ws_cadence end=%{public}llu span=%{public}llu cpu=%{public}llu peak=%{public}llu peak_cpu=%{public}llu offset=%{public}llu from=%{public}u to=%{public}u points=%{public}u"
+        " upload=%{public}llu upload_cpu=%{public}llu part=%{public}llu part_cpu=%{public}llu"
+        " u_offset=%{public}llu u_from=%{public}u u_to=%{public}u path=%{public}u",
         (unsigned long long)out.end, (unsigned long long)out.span, (unsigned long long)out.cpu,
         (unsigned long long)out.peak, (unsigned long long)out.peakCpu, (unsigned long long)out.offset,
-        out.from, out.to, out.events);
+        out.from, out.to, out.events,
+        (unsigned long long)(out.upload.start ? tick - out.upload.start : 0),
+        (unsigned long long)(out.upload.start ? cpu - out.upload.cpuStart : 0),
+        (unsigned long long)out.upload.peak, (unsigned long long)out.upload.peakCpu,
+        (unsigned long long)out.upload.offset, out.upload.from, out.upload.to, out.upload.path);
 }
 static BOOL nvmtl_p010_debug_log_enabled(void) {
     static nvmtl_debug_log_gate gate;
@@ -3646,6 +3652,7 @@ static void nvmtl_p010_note_queued(BOOL pair, BOOL pool, BOOL warm, NVMTLTexture
 }
 static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb, NVMTLTexture *t,
                                                           NVMTLTexture *companion, uint32_t seed) {
+    nvmtl_ws_gap_stage(NVG_PLANES);
     NVMTLTexture *planes[2] = { t, NULL };
     uint32_t count = 1;
     NVMTLTexture *reusedPlane = nil;
@@ -3673,11 +3680,13 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
         nvmtl_frame_p010_cache_use(t, seed, NO, "binding_locked_cache", "reused");
         return NVMTL_P010_UPLOAD_HANDLED;
     }
+    nvmtl_ws_gap_stage(NVG_GENERATION);
     const uint32_t generations[2] = {
         nvmtl_vram_gen(t->_surf, (uint32_t)planes[0]->_plane),
         count == 2 ? nvmtl_vram_gen(t->_surf, (uint32_t)planes[1]->_plane) : 0
     };
 
+    nvmtl_ws_gap_stage(NVG_ROWS);
     const void *bases[2] = { NULL, NULL };
     size_t rows[2] = { 0, 0 }, available[2] = { 0, 0 }, offsets[2] = { 0, 0 };
     nvk_image *images[2] = { NULL, NULL };
@@ -3696,6 +3705,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
             (planes[0]->_plane == 0 ? NVMTL_SURFACE_UPLOAD_Y : NVMTL_SURFACE_UPLOAD_UV);
         uploadTag = &uploadTrace;
     }
+    nvmtl_ws_gap_stage(NVG_MARKER);
     BOOL pool = NO, mappingWarm = NO;
     const uintptr_t allocation = (uintptr_t)IOSurfaceGetBaseAddress(t->_surf);
     const size_t allocationBytes = IOSurfaceGetAllocSize(t->_surf);
@@ -3715,10 +3725,13 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
         }
         if (spansFit) {
             NVMTLTexture *mappingCompanion = pair ? (planes[0] == t ? companion : t) : nil;
+            nvmtl_ws_gap_stage(NVG_MAP);
             NVMTLP010HostMapping *mapping = nvmtl_p010_mapping_get(planes[0], mappingCompanion,
                 t->_surf, (void *)allocation, importBytes, &mappingWarm);
+            nvmtl_ws_gap_stage(mappingWarm ? NVG_WARM : NVG_COLD);
             NVMTLP010FrameLease *frame = mapping ? [[NVMTLP010FrameLease alloc] initWithSurface:t->_surf mapping:mapping] : nil;
             if (frame) {
+                nvmtl_ws_gap_stage(NVG_LEASE);
                 if (IOSurfaceGetSeed(t->_surf) != seed) {
                     [frame releaseSurfaceUseCount];
                     return NVMTL_P010_UPLOAD_FALLBACK;
@@ -3727,6 +3740,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
                     nvmtl_p010_source_lease lease = { .buffer = &mapping->_buffer, .context = (__bridge_retained void *)frame,
                         .release = nvmtl_p010_source_lease_release };
                     for (uint32_t i = 0; i < count; ++i) { lease.offsets[i] = offsets[i]; lease.row_bytes[i] = rows[i]; }
+                    nvmtl_ws_gap_stage(NVG_SOURCE);
                     const int direct = nvmtl_vk_image_copy_p010_source_planes_async_traced(
                         t->_q, images, count, lease, uploadTag);
                     if (direct == NVMTL_SURFACE_UPLOAD_QUEUED) pool = YES;
@@ -3747,6 +3761,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
     // this IOSurface is unlocked. NVMTL_SURFIN_UPLOAD=cpu is gated by the
     // binding entry point and keeps the legacy synchronous path.
     if (!pool && IOSurfaceGetSeed(t->_surf) != seed) return NVMTL_P010_UPLOAD_FALLBACK;
+    if (!pool) nvmtl_ws_gap_stage(NVG_SNAPSHOT);
     const int rc = pool ? NVMTL_SURFACE_UPLOAD_QUEUED :
         nvmtl_vk_image_write_host_planes_async_traced(t->_q, images, bases, rows, available, count, uploadTag);
     if (rc == NVMTL_SURFACE_UPLOAD_FALLBACK) return NVMTL_P010_UPLOAD_FALLBACK;
@@ -3757,6 +3772,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
             count == 2 ? "pair" : "single-plane", rc, (unsigned)IOSurfaceGetID(planes[0]->_surf), seed);
         return NVMTL_P010_UPLOAD_FATAL;
     }
+    nvmtl_ws_gap_stage(NVG_PUBLISH);
     planes[0]->_surfGen = generations[0];
     __atomic_store_n(&planes[0]->_surfSeed, seed, __ATOMIC_RELEASE);
     __atomic_store_n(&planes[0]->_surfSynced, YES, __ATOMIC_RELEASE);
@@ -3769,6 +3785,7 @@ static nvmtl_p010_upload_result nvmtl_p010_upload_locked(NVMTLCommandBuffer *cb,
         if (planes[i]->_vramOn && !planes[i]->_surfaceLinear.img)
             nvmtl_vram_tag_set(planes[i]->_surf, planes[i]->_plane, seed);
     nvmtl_p010_note_queued(count == 2, pool, mappingWarm, planes[0], seed);
+    nvmtl_ws_gap_stage(NVG_NOTIFIED);
     if (reusedPlane)
         nvmtl_frame_p010_cache_use(reusedPlane, seed, NO, "binding_partial_cache", "reused");
     return NVMTL_P010_UPLOAD_HANDLED;
@@ -3805,15 +3822,18 @@ static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb
         ![cb->_surfOverwrites containsObject:companion] && !nvmtl_surface_pending_write(cb, companion);
     NVMTLTexture *first = pair && root->_plane == 1 ? companion : root;
     NVMTLTexture *second = pair ? (first == root ? companion : root) : nil;
+    nvmtl_ws_gap_stage(NVG_LOCKING);
     id firstLock = nvmtl_surface_sync(first);
     if (!second) {
         @synchronized (firstLock) {
+            nvmtl_ws_gap_stage(NVG_LOCKED);
             const uint32_t currentSeed = IOSurfaceGetSeed(root->_surf);
             if (nvmtl_p010_already_current(root, nil, NO, currentSeed)) {
                 nvmtl_p010_trace_binding(cb, root, currentSeed);
                 return NVMTL_P010_UPLOAD_HANDLED;
             }
             uint32_t seed = 0;
+            nvmtl_ws_gap_stage(NVG_READ);
             if (IOSurfaceLock(root->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NVMTL_P010_UPLOAD_FALLBACK;
             nvmtl_p010_upload_result result = nvmtl_p010_upload_locked(cb, root, nil, seed);
             if (result == NVMTL_P010_UPLOAD_HANDLED) nvmtl_p010_trace_binding(cb, root, seed);
@@ -3824,12 +3844,14 @@ static nvmtl_p010_upload_result nvmtl_upload_p010_binding(NVMTLCommandBuffer *cb
     id secondLock = nvmtl_surface_sync(second);
     @synchronized (firstLock) {
         @synchronized (secondLock) {
+            nvmtl_ws_gap_stage(NVG_LOCKED);
             const uint32_t currentSeed = IOSurfaceGetSeed(root->_surf);
             if (nvmtl_p010_already_current(root, companion, YES, currentSeed)) {
                 nvmtl_p010_trace_binding(cb, root, currentSeed);
                 return NVMTL_P010_UPLOAD_HANDLED;
             }
             uint32_t seed = 0;
+            nvmtl_ws_gap_stage(NVG_READ);
             if (IOSurfaceLock(root->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NVMTL_P010_UPLOAD_FALLBACK;
             nvmtl_p010_upload_result result = nvmtl_p010_upload_locked(cb, root, companion, seed);
             if (result == NVMTL_P010_UPLOAD_HANDLED) nvmtl_p010_trace_binding(cb, root, seed);
