@@ -12,29 +12,37 @@
 #include <pthread/qos.h>
 
 @interface NVMTLCommittedMembers : NSSet {
-    NVMTLResSet *_owner;
+    NSMutableSet *_members;
 }
-- (instancetype)initWithOwner:(NVMTLResSet *)owner;
+- (instancetype)initByTaking:(NVMTLResSet *)active;
 @end
 @implementation NVMTLCommittedMembers
-- (instancetype)initWithOwner:(NVMTLResSet *)owner {
-    if ((self = [super init])) _owner = owner;
+- (instancetype)initByTaking:(NVMTLResSet *)active {
+    if ((self = [super init])) {
+        _members = nvmtl_recording_members(0);
+        if (!_members) return nil;
+        atomic_fetch_add(&gRes2Tick, 1);
+        nvmtl_move_members(active, &_members);
+    }
     return self;
 }
-- (NSUInteger)count { return _owner->_s.count; }
-- (id)member:(id)obj { return [_owner->_s member:obj]; }
-- (NSEnumerator *)objectEnumerator { return [_owner->_s objectEnumerator]; }
+- (NSUInteger)count { return _members.count; }
+- (id)member:(id)obj { return [_members member:obj]; }
+- (NSEnumerator *)objectEnumerator { return [_members objectEnumerator]; }
 - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained [])items count:(NSUInteger)count {
-    return [_owner->_s countByEnumeratingWithState:state objects:items count:count];
+    return [_members countByEnumeratingWithState:state objects:items count:count];
 }
 - (id)copyWithZone:(NSZone *)zone { return self; }
+- (void)dealloc { for (id resource in _members) nvmtl_resref(resource, -1); }
 @end
 
 static NSSet *nvmtl_take_submission_members(NVMTLResSet *active) __attribute__((ns_returns_retained)) {
-    NVMTLResSet *owner = [active nvmtlTakeAll];
-    if (!owner || !nvmtl_compact_resources()) return owner;
-    NSSet *view = [[NVMTLCommittedMembers alloc] initWithOwner:owner];
-    return view ?: owner;
+    if (!active) return nil;
+    if (nvmtl_compact_resources()) {
+        NSSet *view = [[NVMTLCommittedMembers alloc] initByTaking:active];
+        if (view) return view;
+    }
+    return [active nvmtlTakeAll];
 }
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end

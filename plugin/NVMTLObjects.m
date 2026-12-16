@@ -1140,6 +1140,7 @@ enum { NVMTLInlineMemberLimit = 32 };
     NSUInteger _used;
     NSMutableSet *_overflow;
 }
+- (BOOL)nvmtlInsertObject:(__unsafe_unretained id)object;
 @end
 @implementation NVMTLInlineMembers
 - (instancetype)initWithCapacity:(NSUInteger)capacity {
@@ -1154,21 +1155,29 @@ enum { NVMTLInlineMemberLimit = 32 };
         if (_objects[i] == object) return object;
     return nil;
 }
-- (void)addObject:(__unsafe_unretained id)object {
-    if (!object) return;
-    if (!_overflow) {
-        for (NSUInteger i = 0; i < _used; ++i) if (_objects[i] == object) return;
-        ++_version;
-        if (_used < NVMTLInlineMemberLimit) {
-            _objects[_used++] = object;
-            return;
-        }
-        NSMutableSet *more = nvmtl_identity_set(2 * NVMTLInlineMemberLimit);
-        for (NSUInteger i = 0; i < _used; ++i) [more addObject:_objects[i]];
-        _overflow = more;
-        while (_used) _objects[--_used] = nil;
+- (BOOL)nvmtlInsertObject:(__unsafe_unretained id)object {
+    if (!object) return NO;
+    if (_overflow) {
+        CFMutableSetRef members = (__bridge CFMutableSetRef)_overflow;
+        const CFIndex before = CFSetGetCount(members);
+        CFSetAddValue(members, (__bridge const void *)object);
+        return CFSetGetCount(members) > before;
     }
-    [_overflow addObject:object];
+    for (NSUInteger i = 0; i < _used; ++i) if (_objects[i] == object) return NO;
+    ++_version;
+    if (_used < NVMTLInlineMemberLimit) {
+        _objects[_used++] = object;
+        return YES;
+    }
+    NSMutableSet *more = nvmtl_identity_set(2 * NVMTLInlineMemberLimit);
+    for (NSUInteger i = 0; i < _used; ++i) [more addObject:_objects[i]];
+    [more addObject:object];
+    _overflow = more;
+    while (_used) _objects[--_used] = nil;
+    return YES;
+}
+- (void)addObject:(__unsafe_unretained id)object {
+    [self nvmtlInsertObject:object];
 }
 - (void)removeObject:(id)object {
     if (_overflow) { [_overflow removeObject:object]; return; }
@@ -1213,6 +1222,16 @@ enum { NVMTLInlineMemberLimit = 32 };
 
 static NSMutableSet *nvmtl_recording_members(NSUInteger capacity) __attribute__((ns_returns_retained)) {
     return nvmtl_compact_resources() ? [[NVMTLInlineMembers alloc] initWithCapacity:capacity] : nvmtl_identity_set(capacity);
+}
+
+static inline void nvmtl_move_members(NVMTLResSet *active, NSMutableSet *__strong *destination) {
+    NSMutableSet *empty = *destination;
+    os_unfair_lock_lock(&active->_lk);
+    *destination = active->_s;
+    active->_s = empty;
+    memset(active->_mru, 0, sizeof active->_mru);
+    memset(active->_dm, 0, sizeof active->_dm);
+    os_unfair_lock_unlock(&active->_lk);
 }
 
 @implementation NVMTLResSet
@@ -1282,8 +1301,16 @@ _Static_assert(NVMTL_RESSET_DM == 128, "nvmtl_resset_dm_slot keeps 7 bits");
     // outside the default zone, reads 0 and a LIVE resource would be dropped untracked, manufacturing
     // the very use-after-free the test existed to prevent. A zone lookup under the hottest lock in the
     // driver, that both misses the bug and invents one, is worse than no test.
-    id member = [_s member:o]; BOOL had = member != nil;
-    if (!had) { [_s addObject:o]; member = o; }
+    id member;
+    BOOL had;
+    if (nvmtl_compact_resources()) {
+        had = ![(NVMTLInlineMembers *)_s nvmtlInsertObject:o];
+        member = o;
+    } else {
+        member = [_s member:o];
+        had = member != nil;
+        if (!had) { [_s addObject:o]; member = o; }
+    }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
     _mru[_mruNext++ & 7] = (__bridge const void *)member;
     if (dm) _dm[nvmtl_resset_dm_slot((__bridge const void *)member)] = (__bridge const void *)member;
@@ -1298,9 +1325,17 @@ _Static_assert(NVMTL_RESSET_DM == 128, "nvmtl_resset_dm_slot keeps 7 bits");
 // these run on the app's own commit thread: Geekbench 7 never drains that pool, so every resource a command buffer had
 // ever touched stayed alive, and Super Resolution filled VRAM with 9 MB MPS buffers until allocations were refused.
 // The sets below are owned (+1) and released at the end of scope.
-- (void)removeAllObjects { NSMutableSet *fresh = nvmtl_recording_members(0), *old;
-    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); memset(_dm, 0, sizeof _dm); os_unfair_lock_unlock(&_lk);
-    for (id o in old) nvmtl_resref(o, -1); }
+- (void)removeAllObjects {
+    if (nvmtl_compact_resources()) {
+        os_unfair_lock_lock(&_lk);
+        const BOOL empty = !_s.count;
+        os_unfair_lock_unlock(&_lk);
+        if (empty) return;
+    }
+    NSMutableSet *old = nvmtl_recording_members(0);
+    nvmtl_move_members(self, &old);
+    for (id o in old) nvmtl_resref(o, -1);
+}
 - (id)copyWithZone:(NSZone *)z { atomic_fetch_add(&gRes2Tick, 1);
     NVMTLResSet *c = [NVMTLResSet new];
     os_unfair_lock_lock(&_lk); NSMutableSet *m = [_s mutableCopy]; os_unfair_lock_unlock(&_lk);
@@ -1313,8 +1348,8 @@ _Static_assert(NVMTL_RESSET_DM == 128, "nvmtl_resset_dm_slot keeps 7 bits");
 // being in the part: the command buffer stopped holding it while the GPU work still used it. Membership moves to one
 // new owner, so each resource's residency count is unchanged; the new set's -dealloc gives it back.
 - (NVMTLResSet *)nvmtlTakeAll { atomic_fetch_add(&gRes2Tick, 1);
-    NVMTLResSet *taken = [NVMTLResSet new]; NSMutableSet *empty = taken->_s;
-    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; memset(_mru, 0, sizeof _mru); memset(_dm, 0, sizeof _dm); os_unfair_lock_unlock(&_lk);
+    NVMTLResSet *taken = [NVMTLResSet new];
+    nvmtl_move_members(self, &taken->_s);
     return taken; }
 - (void)dealloc { for (id o in _s) nvmtl_resref(o, -1); }
 @end

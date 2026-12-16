@@ -85,6 +85,12 @@ static void verify(NSUInteger n, BOOL compact) {
         @autoreleasepool {
             NVMTLResSet *copy = [live mutableCopy];
             inventory(copy, items);
+            Item *alias = [Item new];
+            [copy addObject:alias];
+            [copy addObject:alias];
+            assert(copy.count == n + 1 && [copy member:alias] == alias);
+            [copy removeObject:alias];
+            assert(copy.count == n && ![copy member:alias]);
             [copy removeAllObjects];
             assert(atomic_load(&held) == n);
         }
@@ -107,6 +113,37 @@ static void verify(NSUInteger n, BOOL compact) {
         part = nil;
         assert(atomic_load(&held) == n);
         [quarantine removeAllObjects];
+    }
+    assert(!atomic_load(&held) && atomic_load(&made) == atomic_load(&gone));
+}
+static void exchange(BOOL compact) {
+    @autoreleasepool {
+        NVMTLResSet *live = [NVMTLResSet new];
+        NSMutableArray *ordered = [NSMutableArray array];
+        NSMutableArray *pinned = [NSMutableArray array];
+        for (unsigned i = 0; i < 65; ++i) [ordered addObject:[Item new]];
+        for (unsigned k = 0; k < 48; ++k) {
+            unsigned n = k % 3 == 0 ? 32 : k % 3 == 1 ? 33 : 65;
+            for (unsigned pass = 0; pass < 3; ++pass)
+                for (unsigned i = 0; i < n; ++i) [live addObject:ordered[i]];
+            assert(live.count == n);
+            const unsigned long tick = atomic_load(&gRes2Tick);
+            NSSet *sealed = nvmtl_take_submission_members(live);
+            assert(atomic_load(&gRes2Tick) == tick + 1);
+            assert(sealed.count == n && !live.count);
+            [pinned addObject:sealed];
+            __weak id fresh = live->_s;
+            [live removeAllObjects];
+            if (compact) assert(fresh == live->_s);
+            for (unsigned i = 0; i < n; ++i) {
+                assert([sealed member:ordered[i]] == ordered[i]);
+                [live addObject:ordered[i]];
+                [live removeObject:ordered[i]];
+            }
+            assert(!live.count && sealed.count == n);
+        }
+        assert(atomic_load(&held) == 16 * (32 + 33 + 65));
+        [pinned removeAllObjects];
     }
     assert(!atomic_load(&held) && atomic_load(&made) == atomic_load(&gone));
 }
@@ -147,6 +184,7 @@ int main(int argc, char **argv) {
     assert(!nvmtl_take_submission_members(nil));
     const unsigned sizes[] = {0, 1, 7, 8, 15, 16, 23, 31, 32, 33, 63, 64, 127, 256};
     for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) verify(sizes[i], active);
+    exchange(active);
     race();
     printf("PASS active=%d shapes=14 concurrent=8000 balanced=1\n", active);
 }
@@ -161,8 +199,8 @@ def run():
         for flags in (["-O2"], ["-O0"], ["-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], ["-O1", "-fsanitize=thread"]):
             subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Werror", *flags, str(src), "-framework", "Foundation", "-o", str(exe)], check=True)
             print(" ".join(flags), flush=True)
-            for value, active in (("", "0"), ("Other", "0"), ("members", "1")):
-                env = {**os.environ, "NVMTL_WS_COMPACT_RESOURCES": value, "ASAN_OPTIONS": "detect_leaks=0", "TSAN_OPTIONS": "halt_on_error=1"}
+            for value, active, cache in (("", "0", "1"), ("Other", "0", "1"), ("members", "1", "1"), ("members", "1", "0")):
+                env = {**os.environ, "NVMTL_WS_COMPACT_RESOURCES": value, "NVMTL_RESSET_CACHE": cache, "ASAN_OPTIONS": "detect_leaks=0", "TSAN_OPTIONS": "halt_on_error=1"}
                 subprocess.run([str(exe), active], env=env, check=True, timeout=35)
 
 
