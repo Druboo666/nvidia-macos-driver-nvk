@@ -2253,19 +2253,7 @@ static int nvmtl_surfin_batch_on(void) {
 }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger plane);
 static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger plane, uint32_t seed);
-static id nvmtl_surface_sync(NVMTLTexture *t);
-static BOOL nvmtl_accept_render_tag(NVMTLTexture *r, uint32_t seed) {
-    @synchronized (nvmtl_surface_sync(r)) {
-        if (IOSurfaceGetSeed(r->_surf) != seed) return NO;
-        if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE))
-            return __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE) == seed;
-        if (!nvmtl_vram_tag_current(r->_surf, r->_plane, seed) || IOSurfaceGetSeed(r->_surf) != seed) return NO;
-        __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE);
-        __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
-        return YES;
-    }
-}
-
+static BOOL nvmtl_accept_render_tag(NVMTLTexture *r, uint32_t seed);
 static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *t) {
     if (!t) return;
     __unsafe_unretained NVMTLTexture *r = t->_parent ? t->_parent : t;
@@ -3546,6 +3534,18 @@ static BOOL nvmtl_p010_plane_source(NVMTLTexture *t, const void **baseOut, size_
     *baseOut = base; *rowOut = row; *availableOut = planeBytes; *offsetOut = offset;
     return YES;
 }
+static BOOL nvmtl_accept_render_tag(NVMTLTexture *r, uint32_t seed) {
+    @synchronized (nvmtl_surface_sync(r)) {
+        if (IOSurfaceGetSeed(r->_surf) != seed) return NO;
+        if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE))
+            return __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE) == seed;
+        if (!nvmtl_vram_tag_current(r->_surf, r->_plane, seed) || IOSurfaceGetSeed(r->_surf) != seed) return NO;
+        __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
+        return YES;
+    }
+}
+
 static BOOL nvmtl_p010_current(NVMTLTexture *t, uint32_t seed) {
     if (!t || !__atomic_load_n(&t->_surfSynced, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&t->_surfSeed, __ATOMIC_ACQUIRE) != seed) return NO;
