@@ -47,8 +47,10 @@ Use `NVMTL_P010_LINEAR_VRAM=1` only to force the path in an isolated test.
 
 The GPU copies the two validated plane ranges into a private, linear buffer
 before writing the textures. Both operations share the original submission,
-source lease and completion fence. The existing buffer cache recycles the
-temporary storage after completion. Each eligible pair requires 8 to 32 MiB
+source lease and completion fence. After completion, the existing buffer
+cache can supply the exact private allocation for the next pair. The driver
+checks its placement, age and binding status before using it. A cache miss
+or a pending budget refresh still takes the allocation budget check. Each eligible pair requires 8 to 32 MiB
 and the existing two-upload limit still applies. A 3840 × 2160 pair with
 packed rows uses 24,883,200 bytes. Under VRAM pressure the plugin keeps the
 direct route and skips the next 240 allocation attempts. Single planes,

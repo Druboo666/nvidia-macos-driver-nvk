@@ -207,7 +207,8 @@ static long nvmtl_gpu_wait_budget_ms(void)
     return cached;
 }
 static size_t g_alloc_bytes;
-static uint64_t g_buf_made, g_buf_gone, g_img_made, g_img_gone;
+static _Atomic uint64_t g_buf_made, g_buf_gone;
+static uint64_t g_img_made, g_img_gone;
 static uint64_t g_pool_blocks, g_pool_live, g_pool_bytes;
 static uint64_t g_img_align, g_sys_align;
 void (*nvmtl_purge_report_hook)(const char *why);
@@ -2014,10 +2015,14 @@ static void bpark_census(const char *what)
 {
     const uint64_t n = atomic_load(&g_bpark_parked) + atomic_load(&g_bpark_reused);
     if (n & (n - 1)) return;
+    pthread_mutex_lock(&g_bpark_lock);
+    const unsigned held = g_bpark_n;
+    const uint64_t bytes = g_bpark_bytes;
+    pthread_mutex_unlock(&g_bpark_lock);
     nvlog("buffer park (%s): %llu parked, %llu reused, %llu evicted, %llu drained; %u held, %llu bytes", what,
           (unsigned long long)atomic_load(&g_bpark_parked), (unsigned long long)atomic_load(&g_bpark_reused),
           (unsigned long long)atomic_load(&g_bpark_evicted), (unsigned long long)atomic_load(&g_bpark_drained),
-          g_bpark_n, (unsigned long long)g_bpark_bytes);
+          held, (unsigned long long)bytes);
 }
 static void bpark_free(nvk_buffer *b)
 {
@@ -2030,7 +2035,14 @@ static void bpark_free(nvk_buffer *b)
     nvmtl_vk_budget_discharge(b->alloc, b->budget_epoch);
     memset(b, 0, sizeof *b);
 }
-static int bpark_take(size_t size, int host_visible, nvk_buffer *out)
+static int bpark_resident(const nvk_buffer *b, uint64_t now)
+{
+    return b->buf && b->mem && b->alloc >= b->size && !b->pool && !b->placed && !b->imported &&
+           !b->poff && !b->moff && !b->bar1 && !b->map && !b->sysmem && !b->lost_mem && !b->bind_lost &&
+           b->parked_ns && now >= b->parked_ns && now - b->parked_ns <= NVMTL_BUFPARK_AGE_NS;
+}
+
+static int bpark_take(size_t size, int host_visible, nvk_buffer *out, uint64_t resident_at)
 {
     if (!bpark_on()) return -1;
     const int want = host_visible == 2 ? 2 : host_visible ? 1 : 0;
@@ -2038,7 +2050,9 @@ static int bpark_take(size_t size, int host_visible, nvk_buffer *out)
     pthread_mutex_lock(&g_bpark_lock);
     for (unsigned k = g_bpark_n; k-- > 0; ) {
         const int kind = bpark_kind(&g_bpark[k]);
-        if (g_bpark[k].size == size && (kind == want || (want == 2 && kind == 1 && g_bar1_off))) { hit = (int)k; break; } }
+        if (g_bpark[k].size != size || (resident_at && !bpark_resident(&g_bpark[k], resident_at))) continue;
+        if (kind == want || (want == 2 && kind == 1 && g_bar1_off)) { hit = (int)k; break; }
+    }
     if (hit >= 0) {
         got = g_bpark[hit]; g_bpark_bytes -= got.alloc;
         memmove(&g_bpark[hit], &g_bpark[hit + 1], (g_bpark_n - (unsigned)hit - 1) * sizeof got); g_bpark_n--;
@@ -2220,7 +2234,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
     memset(out, 0, sizeof *out); out->size = size;
     if (host_visible && size <= NVMTL_POOL_MAX && pool_buffer_create(size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
-    if (bpark_take(size, host_visible, out) == 0) return 0;
+    if (bpark_take(size, host_visible, out, 0) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
     if (!host_visible && size >= (1u << 20) && nvmtl_vk_sparse_on() && nvmtl_vk_buffer_create_sparse(size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
@@ -11848,6 +11862,22 @@ static int nvmtl_p010_vtd_active(void)
     return 1;
 }
 
+static _Atomic uint64_t g_p010_linear_reused;
+
+static int nvmtl_p010_reuse_linear(size_t bytes, nvk_buffer *out)
+{
+    if (bytes <= NVMTL_POOL_MAX || g_state != 1 || out->buf ||
+        atomic_load_explicit(&g_budget_stale, memory_order_relaxed)) return 0;
+    const uint64_t started = nvmtl_perf_now();
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!now || bpark_take(bytes, 0, out, now) != 0) return 0;
+    if (out->reg) nvmtl_live_relabel(out, NVMTL_LV_BUFFER);
+    else nvmtl_live_add(out, NVMTL_LV_BUFFER);
+    nvmtl_perf_note(NVP_BUFNEW, started, bytes);
+    atomic_fetch_add_explicit(&g_p010_linear_reused, 1, memory_order_relaxed);
+    return 1;
+}
+
 static void nvmtl_asyncplanes_prepare_linear(nvmtl_asyncplanes *au, nvk_image *const images[2])
 {
     if (!au->direct || au->planes != 2 || images[0]->bpp != 2 || images[1]->bpp != 4 ||
@@ -11870,6 +11900,7 @@ static void nvmtl_asyncplanes_prepare_linear(nvmtl_asyncplanes *au, nvk_image *c
                                                 memory_order_relaxed, memory_order_relaxed);
         return;
     }
+    if (g_state != 1 || nvmtl_p010_reuse_linear(bytes, &au->linear)) return;
     if (nvmtl_vk_vram_wall0(bytes, NULL, NULL, NULL, NULL) ||
         nvmtl_vk_buffer_create(bytes, 0, &au->linear) || au->linear.sysmem) {
         if (au->linear.buf) nvmtl_vk_buffer_destroy(&au->linear);
@@ -11976,11 +12007,13 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
             static _Atomic uint64_t linear_queued;
             const uint64_t n = atomic_fetch_add_explicit(&linear_queued, 1, memory_order_relaxed) + 1;
             if (n == 1 || !(n & 255u)) {
-                nvlog("P010 linear VRAM queued=%llu bytes=%zu", (unsigned long long)n, au->linear.size);
+                const uint64_t reused = atomic_load_explicit(&g_p010_linear_reused, memory_order_relaxed);
+                nvlog("P010 linear VRAM queued=%llu bytes=%zu reused=%llu",
+                      (unsigned long long)n, au->linear.size, (unsigned long long)reused);
                 if (nvmtl_compositor_wait_trace_enabled())
                     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
-                                     "P010 linear VRAM queued=%{public}llu bytes=%{public}llu",
-                                     (unsigned long long)n, (unsigned long long)au->linear.size);
+                                     "P010 linear VRAM queued=%{public}llu bytes=%{public}llu reused=%{public}llu",
+                                     (unsigned long long)n, (unsigned long long)au->linear.size, (unsigned long long)reused);
             }
         }
         if (au->p010_trace.active) {
