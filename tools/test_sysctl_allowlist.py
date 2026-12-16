@@ -21,6 +21,7 @@ SOURCES = ["kexts/NVRM/NVRM.cpp", "kexts/NVRM/os-xnu2.cpp", "kexts/NVRM/os-nvkms
 DISPLAY_CONTROL_REVIEW = {
     "nvaccel_iop_copy_retry": "Privileged bounded retry selector. Unknown values disable deferral.",
     "nvaccel_surface_wake_scope": "Privileged wake grouping. Only 1 selects keyed waits. Both wait sets can be woken.",
+    "nvrmfb_vbl_queue_mask": "Privileged deferral filter for requested VBL heads only. Disabled at boot, invalid masks preserve normal delivery.",
     "nvrmfb_vbl_request_mask": "Privileged callback mask for the first two heads. Values outside 0 through 3 do not mask callbacks.",
 }
 WRITABLE = set(DISPLAY_CONTROL_REVIEW) | {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
@@ -87,6 +88,14 @@ for control in DISPLAY_CONTROL_REVIEW:
         contents.count("sysctl_register_oid(&sysctl__debug_" + control + ");") == 1)
     arm(control + " cannot become user writable", bool(problems(
         'SYSCTL_INT(_debug, OID_AUTO, ' + control + ', CTLFLAG_RW | CTLFLAG_ANYBODY, &value, 0, "");')))
+arm("hardware VBL filtering starts disabled", contents.count("static int gVblQueueMask = 0;") == 1)
+for head in (0, 1):
+    for field in ("skipped", "unarmed"):
+        name = f"nvrmfb_vbl_{field}_h{head}"
+        flags = [m.group(2).split(",", 1)[0].strip() for m in DECL.finditer(contents) if m.group(1) == name]
+        arm(name + " is a read-only counter", flags == ["CTLFLAG_RD | CTLFLAG_LOCKED"] and
+            contents.count("SYSCTL_QUAD(_debug, OID_AUTO, " + name + ",") == 1 and
+            contents.count("sysctl_register_oid(&sysctl__debug_" + name + ");") == 1)
 arm("every shipped sysctl is reviewed: none user-writable, writable ones listed, physical-memory ones gated",
     not allp, "; ".join(allp))
 # the check itself fires (negative controls on synthetic sources)
