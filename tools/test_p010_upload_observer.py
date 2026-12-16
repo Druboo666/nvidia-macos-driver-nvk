@@ -33,7 +33,9 @@ def extract_function(source: str, signature: str) -> str:
 
 logger = extract_function(SOURCE, "static os_log_t nvmtl_p010_upload_log(")
 gating_start = SOURCE.index("static BOOL g_process_is_windowserver;")
-gating = SOURCE[gating_start:SOURCE.index("static void nvmtl_frame_p010_upload(", gating_start)]
+gating = SOURCE[gating_start:SOURCE.index("static BOOL nvmtl_debug_log_enabled(", gating_start)]
+gating += extract_function(SOURCE, "static BOOL nvmtl_debug_log_enabled(") + "\n"
+gating += extract_function(SOURCE, "static BOOL nvmtl_p010_debug_log_enabled(")
 cache = extract_function(SOURCE, "static void nvmtl_frame_p010_cache_use(")
 observer = extract_function(SOURCE, "static void nvmtl_frame_p010_upload(")
 queued = extract_function(SOURCE, "static void nvmtl_p010_note_queued(")
