@@ -45,6 +45,15 @@ struct __IOSurface {unsigned id,seed;};
 // Apple's driver: one seed step per GPU write); dirtyBumpsSeed models that, dirtyCalls counts the marks
 static int dirtyBumpsSeed, dirtyCalls, refuseSingle; static struct __IOSurface *dirtySurface;
 static int nvmtl_vk_surface_dirty(uint32_t s,uint32_t p){(void)p;dirtyCalls++;if(dirtyBumpsSeed&&dirtySurface&&dirtySurface->id==s)dirtySurface->seed++;return refuseSingle;}
+static unsigned probeCalls, busyCalls;
+static int nvmtl_compositor_wait_trace_enabled(void){return getenv("NM_TEST_TIMINGS") && atoi(getenv("NM_TEST_TIMINGS"));}
+static int nvmtl_vk_surface_dirty_try(uint32_t s,uint32_t p){
+    assert(nvmtl_compositor_wait_trace_enabled() && nvmtl_vk_accel_surface_wait());
+    probeCalls++;
+    if (atoi(getenv("NM_TEST_TIMINGS"))==2) { ++busyCalls; return 1; }
+    return nvmtl_vk_surface_dirty(s,p);
+}
+#define os_log_with_type(category,level,...) do {} while(0)
 static void nvtrace(const char *f,...) __attribute__((format(printf, 1, 2)));
 static void nvtrace(const char *f,...){(void)f;}
 // cross-process busy marks (PR #398) are off in WindowServer, which this test runs as; the consumer side is covered
@@ -420,6 +429,9 @@ int main(void){@autoreleasepool{
         "the last of them\n", half?"present":"absent",
         half?"VRAM marked newest at commit and the record stamped after the kernel's seed move"
             :"nothing marked newest at commit (old ordering for an accelerator without the page-off wait)");
+    const int timing=atoi(getenv("NM_TEST_TIMINGS"));
+    assert((probeCalls!=0)==(timing!=0 && half));
+    assert(busyCalls==(timing==2?probeCalls:0));
 }return 0;}
 '''
 # The commit's order lives in nvmtlSubmitWithEvents, which this harness cannot run: read it from the source. The kernel
@@ -435,12 +447,19 @@ assert first_lock_end<marks<second_lock<stamp, 'commit order: (class lock) seal,
 assert commit.index('_commitMarking = YES')<first_lock_end and second_lock<commit.index('_commitMarking = NO'), 'no submit-ahead while marking'
 assert commit.count('nvmtl_vk_surface_dirty')==0
 single=function(source,'static BOOL nvmtl_ws_mark_single(')
-assert single.index('nvmtl_vk_surface_dirty(')<single.index('@synchronized (nvmtl_ws_lock())')<single.index('nvmtl_ws_mark(sid, YES)')
-assert single.count('nvmtl_vk_surface_dirty(')==1 and single.count('nvmtl_ws_mark(sid, YES)')==1
+assert single.index('nvmtl_ws_commit_dirty(')<single.index('@synchronized (nvmtl_ws_lock())')<single.index('nvmtl_ws_mark(sid, YES)')
+assert single.count('nvmtl_ws_commit_dirty(')==1 and single.count('nvmtl_ws_mark(sid, YES)')==1
 assert 'nvmtl_frame_trace_enabled()' in single and 'part->surfaces.count != 1' in single
-pend=source[source.index('static void nvmtl_ws_mark_pending('):]
-pend=pend[:pend.index('\n}\n')]
-assert pend.index('nvmtl_vk_surface_dirty(')<pend.index('nvmtl_ws_mark(n.unsignedIntValue, YES)'), 'VRAM marks before pending marks'
+dirty=function(source,'static int nvmtl_ws_commit_dirty(')
+assert 'if (!cost) return nvmtl_vk_surface_dirty(sid, plane);' in dirty
+assert dirty.index('nvmtl_vk_surface_dirty_try(')<dirty.index('if (state != 1) return state;')<dirty.rindex('nvmtl_vk_surface_dirty(')
+assert dirty.count('nvmtl_vk_surface_dirty_try(')==1 and dirty.count('nvmtl_vk_surface_dirty(')==2
+pend=function(source,'static void nvmtl_ws_mark_surfaces(')
+assert pend.index('nvmtl_ws_commit_dirty(')<pend.index('@synchronized (nvmtl_ws_lock())')<pend.index('nvmtl_ws_mark(n.unsignedIntValue, YES)'), 'VRAM marks before pending marks'
+assert pend.count('nvmtl_ws_commit_dirty(')==2
+dispatch=function(source,'static void nvmtl_ws_mark_pending(')
+assert dispatch.count('nvmtl_ws_kernel_waits()')==2 and dispatch.count('nvmtl_ws_mark_surfaces(')==2
+assert dispatch.index('nvmtl_ws_mark_surfaces(cb, &cost)')<dispatch.index('os_log_with_type(')
 print('PASS: production commit order: kernel marks outside the class lock, VRAM marks before pending marks, records after both')
 with tempfile.TemporaryDirectory() as d:
  p=pathlib.Path(d);(p/'test.m').write_text(fixture+helpers+trace_submit+checks)
@@ -453,4 +472,5 @@ with tempfile.TemporaryDirectory() as d:
    env.pop('NVMTL_WS_SINGLE_SURFACE',None)
    if option is not None: env['NVMTL_WS_SINGLE_SURFACE']=option
    env['NM_TEST_SINGLE']='1' if option=='WindowServer' else '0'
-   subprocess.run([str(p/'test')],check=True,env=env)
+   for trace in ('0','1','2'):
+    subprocess.run([str(p/'test')],check=True,env=dict(env,NM_TEST_TIMINGS=trace))

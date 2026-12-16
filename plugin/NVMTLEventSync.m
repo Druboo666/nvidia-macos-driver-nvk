@@ -668,7 +668,26 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
     return ok;
 }
 static BOOL nvmtl_ws_single_surface_on(void);
-static BOOL nvmtl_ws_mark_single(NVMTLCommandBuffer *cb) {
+typedef struct {
+    uint64_t gate, query, retry, lock, held, gpu;
+    unsigned calls, busy, single;
+} nvmtl_ws_mark_cost;
+
+static int nvmtl_ws_commit_dirty(uint32_t sid, uint32_t plane, nvmtl_ws_mark_cost *cost) {
+    if (!cost) return nvmtl_vk_surface_dirty(sid, plane);
+    ++cost->calls;
+    const uint64_t begin = mach_absolute_time();
+    const int state = nvmtl_vk_surface_dirty_try(sid, plane);
+    const uint64_t end = mach_absolute_time();
+    cost->query += end - begin;
+    if (state != 1) return state;
+    ++cost->busy;
+    const int result = nvmtl_vk_surface_dirty(sid, plane);
+    cost->retry += mach_absolute_time() - end;
+    return result;
+}
+
+static BOOL nvmtl_ws_mark_single(NVMTLCommandBuffer *cb, nvmtl_ws_mark_cost *cost) {
     if (!nvmtl_ws_single_surface_on() || cb->_parts.count != 1) return NO;
     NVMTLSubmissionPart *part = cb->_parts.firstObject;
     if (![part isKindOfClass:[NVMTLSubmissionPart class]] || part->surfaceCopyRecorded ||
@@ -681,12 +700,18 @@ static BOOL nvmtl_ws_mark_single(NVMTLCommandBuffer *cb) {
     if (!holds) return NO;
     holds->early = YES;
     holds->singleID = sid;
-    if (!nvmtl_vk_surface_dirty(sid, (uint32_t)texture->_plane)) holds->singleDirty = texture;
+    if (cost) cost->single = 1;
+    if (!nvmtl_ws_commit_dirty(sid, (uint32_t)texture->_plane, cost)) holds->singleDirty = texture;
+    const uint64_t pending = cost ? mach_absolute_time() : 0;
     @synchronized (nvmtl_ws_lock()) {
+        if (cost) cost->lock = mach_absolute_time() - pending;
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
         [nvmtl_ws_pending_holds addObject:@(sid)];
+        const uint64_t begin = cost ? mach_absolute_time() : 0;
         nvmtl_ws_mark(sid, YES);
+        if (cost) cost->gpu = mach_absolute_time() - begin;
     }
+    if (cost) cost->held = mach_absolute_time() - pending - cost->lock;
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return YES;
 }
@@ -707,8 +732,8 @@ static BOOL nvmtl_ws_mark_single(NVMTLCommandBuffer *cb) {
 // (nvmtl_surface_register_writes): a record stamped before the move matched nothing, every frame's read of the surface
 // still in flight took the CPU path (page-off, wait, 8 MB upload) on the compositor's thread, and a 144 Hz desktop ran
 // at 90 frames a second.
-static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
-    if (!nvmtl_ws_kernel_waits() || nvmtl_ws_mark_single(cb)) return;
+static void nvmtl_ws_mark_surfaces(NVMTLCommandBuffer *cb, nvmtl_ws_mark_cost *cost) {
+    if (nvmtl_ws_mark_single(cb, cost)) return;
     NSMutableSet *ids = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
@@ -744,7 +769,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
                 if (slot < used) {
                     result = results[slot];
                 } else if (used < localPlanes) {
-                    result = nvmtl_vk_surface_dirty(sid, plane);
+                    result = nvmtl_ws_commit_dirty(sid, plane, cost);
                     planes[used] = key;
                     results[used++] = result;
                 } else {
@@ -752,7 +777,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
                     NSNumber *boxed = @(key), *prior = overflow[boxed];
                     if (prior) result = prior.intValue;
                     else {
-                        result = nvmtl_vk_surface_dirty(sid, plane);
+                        result = nvmtl_ws_commit_dirty(sid, plane, cost);
                         overflow[boxed] = @(result);
                     }
                 }
@@ -764,7 +789,9 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
+    const uint64_t pending = cost ? mach_absolute_time() : 0;
     @synchronized (nvmtl_ws_lock()) {
+        if (cost) cost->lock = mach_absolute_time() - pending;
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
         for (NSNumber *n in ids) {
             [nvmtl_ws_pending_holds addObject:n];
@@ -776,10 +803,36 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
                     ? nvmtl_ws_group_join_locked(cb, holds, sid, plane, backing, route, eligible) : nil;
                 if (member) nvmtl_frame_trace_mark(cb, sid, 0);
                 else nvmtl_frame_trace_mark(cb, sid, nvmtl_vk_surface_gpu_mark_trace(sid, YES));
-            } else nvmtl_ws_mark(n.unsignedIntValue, YES);
+            } else {
+                const uint64_t begin = cost ? mach_absolute_time() : 0;
+                nvmtl_ws_mark(n.unsignedIntValue, YES);
+                if (cost) cost->gpu += mach_absolute_time() - begin;
+            }
         }
     }
+    if (cost) cost->held = mach_absolute_time() - pending - cost->lock;
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
+    if (!nvmtl_compositor_wait_trace_enabled() || nvmtl_frame_trace_enabled()) {
+        if (nvmtl_ws_kernel_waits()) nvmtl_ws_mark_surfaces(cb, NULL);
+        return;
+    }
+    nvmtl_ws_mark_cost cost = {};
+    const uint64_t start = mach_absolute_time();
+    const BOOL supported = nvmtl_ws_kernel_waits();
+    cost.gate = mach_absolute_time() - start;
+    if (supported) nvmtl_ws_mark_surfaces(cb, &cost);
+    const uint64_t elapsed = mach_absolute_time() - start;
+    static _Thread_local unsigned sampled;
+    if (elapsed >= 250000 || cost.busy || (cost.calls && !(sampled++ & 511u))) {
+        os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+            "event=ws_surface_time pid=%{public}d cb=%{public}llx total=%{public}llu gate=%{public}llu query=%{public}llu retry=%{public}llu lock=%{public}llu held=%{public}llu gpu=%{public}llu calls=%{public}u busy=%{public}u single=%{public}u",
+            getpid(), (unsigned long long)nvmtl_global_trace_id(cb),
+            (unsigned long long)elapsed, (unsigned long long)cost.gate, (unsigned long long)cost.query,
+            (unsigned long long)cost.retry, (unsigned long long)cost.lock, (unsigned long long)cost.held,
+            (unsigned long long)cost.gpu, cost.calls, cost.busy, cost.single);
+    }
 }
 static BOOL nvmtl_ws_single_surface_on(void) {
     static dispatch_once_t once;

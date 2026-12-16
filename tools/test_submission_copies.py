@@ -249,6 +249,8 @@ static void nvmtl_gsub_census(void) {}
 static BOOL nvmtl_skip_empty_on(void) { return NO; }
 static BOOL nvmtl_native_shared_event(id event) { (void)event; return NO; }
 static void nvmtl_request_wait_notification(NVMTLSubmissionPart *part) { (void)part; }
+static int nvmtl_vk_surface_dirty_try(uint32_t s,uint32_t p){__builtin_trap();}
+#define os_log_with_type(category,level,...) __builtin_trap()
 static int nvmtl_compositor_wait_trace_enabled(void) { return 0; }
 static uint64_t nvmtl_global_trace_id(id object) { (void)object; return 0; }
 static BOOL nvmtl_frame_trace_enabled(void) { return NO; }

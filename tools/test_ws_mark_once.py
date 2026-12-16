@@ -15,8 +15,13 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 source_path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'plugin/NVMTLEventSync.m'
 source = source_path.read_text()
-start = source.index('    if (holds->early) {', source.index('static void nvmtl_ws_mark_pending('))
+surface_marker = 'static void nvmtl_ws_mark_surfaces(' if 'static void nvmtl_ws_mark_surfaces(' in source else 'static void nvmtl_ws_mark_pending('
+start = source.index('    if (holds->early) {', source.index(surface_marker))
 end = source.index('holds->dirtied = dirtied;', start) + len('holds->dirtied = dirtied;')
+extra = ''
+if 'nvmtl_ws_commit_dirty(sid, plane, cost)' in source[start:end]:
+    i = source.index('typedef struct {\n    uint64_t gate, query, retry, lock, held, gpu;')
+    extra = source[i:source.index('static BOOL nvmtl_ws_mark_single(', i)]
 loop = source[start:end] + '\n    }\n'
 
 fixture = r'''
@@ -35,6 +40,10 @@ static int nvmtl_vk_surface_dirty(uint32_t sid, uint32_t plane) { calls++; retur
 @interface CB : NSObject { @public NSMutableArray *_parts; } @end
 @implementation CB @end
 static void check(int ok, const char *name) { checks++; printf("%s %s\n", ok ? "ok  " : "FAIL", name); if (!ok) errors++; }
+''' + (r'''
+static uint64_t mach_absolute_time(void) { return 0; }
+static int nvmtl_vk_surface_dirty_try(uint32_t sid, uint32_t plane) { __builtin_trap(); }
+''' + extra + 'static nvmtl_ws_mark_cost *cost;' if extra else '') + r'''
 static void run(CB *cb, Holds *holds) {
 ''' + loop + r'''
 }
