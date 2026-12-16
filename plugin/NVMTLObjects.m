@@ -2690,6 +2690,15 @@ static BOOL nvmtl_p010_mapping_active_sweep(void) {
     });
     return enabled;
 }
+static BOOL nvmtl_p010_mapping_rotating_locked(size_t bytes, uint64_t now, uint64_t recent) {
+    if (bytes < (16ull << 20) || bytes > nvmtl_p010_mapping_import_cap() / 16) return NO;
+    NSUInteger active = 0;
+    for (NVMTLP010HostMapping *entry in g_p010_mapping_cache) {
+        if (bytes != entry->_size || now < entry->_lastUse || now - entry->_lastUse >= recent) continue;
+        if (++active == 12) return YES;
+    }
+    return NO;
+}
 static void nvmtl_p010_mapping_prune_locked(uint64_t now, NSMutableArray *retired) {
     if (!g_p010_mapping_cache) return;
     const uint64_t idleLimit = nvmtl_p010_mapping_idle_ns();
@@ -2706,6 +2715,11 @@ static void nvmtl_p010_mapping_prune_locked(uint64_t now, NSMutableArray *retire
     for (NSUInteger i = 0; i < g_p010_mapping_cache.count; ) {
         NVMTLP010HostMapping *m = g_p010_mapping_cache[i];
         if (now >= m->_lastUse && now - m->_lastUse >= maxAge) {
+            if (retired && now - m->_lastUse < 12 * idleLimit &&
+                nvmtl_p010_mapping_rotating_locked(m->_size, now, idleLimit / 2)) {
+                ++i;
+                continue;
+            }
             if (nvmtl_p010_mapping_stats_on())
                 atomic_fetch_add_explicit(&g_p010_mapping_idle_evictions, 1, memory_order_relaxed);
             if (retired) [retired addObject:m];

@@ -64,6 +64,60 @@ static void bind(NVMTLTexture *root, IOSurfaceRef s, BOOL expected, size_t size)
         assert(m && hit==expected && m->_surfaceID==IOSurfaceGetID(s));
     }
 }
+static void exerciseRing(void) {
+    const size_t bytes=24891392;
+    const uint64_t ttl=nvmtl_p010_mapping_idle_ns();
+    IOSurfaceRef slots[14]={0};
+    NVMTLTexture *owners[14]={nil};
+    for (unsigned i=0;i<14;++i) {
+        slots[i]=IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth:@3840,(id)kIOSurfaceHeight:@2160,
+            (id)kIOSurfaceBytesPerElement:@2,(id)kIOSurfaceBytesPerRow:@7680,
+            (id)kIOSurfaceAllocSize:@(bytes)});
+        assert(slots[i] && IOSurfaceGetAllocSize(slots[i])>=bytes);
+        owners[i]=[NVMTLTexture new];
+    }
+    assert(ttl==1000000000ull && !g_p010_host_import_bytes);
+    for (unsigned arm=0;arm<9;++arm) @autoreleasepool {
+        const uint64_t start=tick+20*ttl;
+        const size_t length=arm==4 ? 16384 : bytes;
+        tick=start;
+        bind(owners[0],slots[0],NO,length);
+        tick=start+4*ttl;
+        for (unsigned i=1;i<=12;++i) {
+            if (arm==1 && i==12) continue;
+            tick=start+4*ttl-1;
+            if (i==12 && arm==2) tick=start+4*ttl-ttl/2;
+            if (i==12 && arm==8) tick=start+4*ttl+1;
+            bind(owners[i],slots[i],NO,(i==12 && arm==3) ? length-4096 : length);
+        }
+        const BOOL protectedSlot=arm==0 || arm==5 || arm==6 || arm==7;
+        assert(sweepAt(start+4*ttl));
+        assert((owners[0]->_p010HostMapping!=nil)==protectedSlot);
+        if (arm==0) {
+            tick=start+6385405529ull;
+            bind(owners[0],slots[0],YES,length);
+            assert(!IOSurfaceIsInUse(slots[0]));
+        } else if (arm==5) {
+            tick=start+12*ttl-2;
+            for (unsigned i=1;i<=12;++i) bind(owners[i],slots[i],YES,bytes);
+            assert(sweepAt(tick+1) && owners[0]->_p010HostMapping);
+            assert(sweepAt(tick+2) && !owners[0]->_p010HostMapping);
+        } else if (arm==6) {
+            const uint64_t limit=nvmtl_p010_mapping_import_cap();
+            assert(nvmtl_p010_mapping_make_room_locked(limit-12*bytes,start+4*ttl));
+            assert(!owners[0]->_p010HostMapping && g_p010_host_import_bytes==12*bytes);
+        } else if (arm==7) {
+            tick=start+4*ttl;
+            bind(owners[0],slots[0],NO,bytes-4096);
+            assert(g_p010_mapping_cache.count==14);
+        }
+        assert(!sweepAt(tick+2*ttl));
+        assert(!g_p010_host_import_bytes && imports==frees);
+    }
+    for (unsigned i=0;i<14;++i) CFRelease(slots[i]);
+    puts("PASS mature P010 rotation, expiry, pressure, inactive, geometry and clock boundaries");
+}
 static void runChecks(BOOL active) {
     assert(!!nvmtl_p010_mapping_active_sweep()==!!active);
     const uint64_t ttl=nvmtl_p010_mapping_idle_ns();
@@ -158,6 +212,7 @@ static void runChecks(BOOL active) {
     assert(!sweepAt(tick+ttl));
     for(unsigned j=0;j<cap+3;j++)CFRelease(extra[j]);
     assert(!g_p010_host_import_bytes && imports==frees);
+    if (active) exerciseRing();
     CFRelease(a);CFRelease(b);
     printf("PASS active=%d cap=%lu imports=%u releases=%u\n",active,(unsigned long)cap,imports,frees);
 }
