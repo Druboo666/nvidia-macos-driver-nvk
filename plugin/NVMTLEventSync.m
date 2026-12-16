@@ -171,6 +171,8 @@ static BOOL nvmtl_ordered_wait_allowed;
 typedef struct {
     dispatch_queue_t order;
     dispatch_block_t batch;
+    dispatch_block_t releaseOrder;
+    BOOL paired;
 } nvmtl_inline_scope;
 static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
 static BOOL nvmtl_inline_allowed;
@@ -1187,6 +1189,8 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
     dispatch_queue_t target;
     BOOL custom;
     unsigned prior = 0, kind = 0;
+    const BOOL waiting = scheduled && nvmtl_waiting_submit == (__bridge const void *)self;
+    BOOL deliver = NO, queuedBehind = NO;
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
         if (!_queue->_callbackOrderQueue)
@@ -1198,10 +1202,17 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
         if (!target) target = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         if (nvmtl_inline_allowed)
             prior = __atomic_fetch_add(&_queue->_callbackBatches, 1u, __ATOMIC_RELAXED);
+        queuedBehind = _queue->_pendingCallbacks != nil;
+        deliver = waiting && !prior && !queuedBehind && nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch &&
+            (!custom || nvmtl_callback_can_enter(kind));
+        if (deliver && nvmtl_inline_callbacks->paired) {
+            deliver = custom && kind == NVMTL_CALLBACK_PRIVATE;
+            if (deliver) {
+                _queue->_pendingCallbacks = [NSMutableArray new];
+                deliver = _queue->_pendingCallbacks != nil;
+            }
+        }
     }
-    const BOOL waiting = scheduled && nvmtl_waiting_submit == (__bridge const void *)self;
-    const BOOL deliver = waiting && !prior && nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch &&
-        (!custom || nvmtl_callback_can_enter(kind));
     const BOOL join = waiting && !deliver && nvmtl_ordered_wait && !*nvmtl_ordered_wait;
     const uint64_t queued = waiting && nvmtl_compositor_wait_trace_enabled() ? mach_absolute_time() : 0;
     dispatch_group_enter(_callbackGroup);
@@ -1226,14 +1237,30 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
     if (deliver) {
         nvmtl_inline_callbacks->order = order;
         nvmtl_inline_callbacks->batch = batch;
+        if (nvmtl_inline_callbacks->paired) {
+            NVMTLCommandQueue *queue = _queue;
+            nvmtl_inline_callbacks->releaseOrder = ^{
+                @synchronized ([NVMTLCommandQueue class]) {
+                    for (dispatch_block_t deferred in queue->_pendingCallbacks) dispatch_async(order, deferred);
+                    queue->_pendingCallbacks = nil;
+                }
+            };
+        }
         return;
     }
     if (join) {
         dispatch_block_t ordered = dispatch_block_create(0, batch);
         if (ordered) {
             *nvmtl_ordered_wait = ordered;
-            dispatch_async(order, ordered);
-            return;
+            batch = ordered;
+        }
+    }
+    if (queuedBehind) {
+        @synchronized ([NVMTLCommandQueue class]) {
+            if (_queue->_pendingCallbacks) {
+                [_queue->_pendingCallbacks addObject:[batch copy]];
+                return;
+            }
         }
     }
     dispatch_async(order, batch);
@@ -1582,6 +1609,19 @@ static void nvmtl_ws_record_batch(NSUInteger depth) {
             os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVMTL ready batch accepted=%{public}llu depth=%{public}lu",
                              (unsigned long long)n, (unsigned long)depth);
     }
+}
+
+static BOOL nvmtl_ws_peer_scheduled_enabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ enabled = nvmtl_ws_select_submit_option(getenv("NVMTL_WS_PEER_SCHEDULED")); });
+    return enabled;
+}
+
+static void nvmtl_ws_record_peer_scheduled(void) {
+    static _Atomic uint64_t direct;
+    const uint64_t n = atomic_fetch_add_explicit(&direct, 1, memory_order_relaxed) + 1;
+    if (n == 1 || !(n & 255u)) nvlog("paired callback on order queue=%llu", (unsigned long long)n);
 }
 
 static BOOL nvmtl_ws_reserved_tail_enabled(void) {
@@ -1964,7 +2004,11 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     BOOL accepted = NO;
     if (direct) {
         nvmtl_inline_scope scope = {};
-        if (requested && nvmtl_inline_allowed && (!overlap || reservations == 1)) nvmtl_inline_callbacks = &scope;
+        if (requested && nvmtl_inline_allowed) {
+            scope.paired = overlap && !assisted && batch && reservations == 2 && pending == 3 &&
+                nvmtl_ws_peer_scheduled_enabled();
+            if (!overlap || reservations == 1 || scope.paired) nvmtl_inline_callbacks = &scope;
+        }
         @try { accepted = [self nvmtlSubmitAheadBefore:1]; }
         @finally {
             nvmtl_inline_callbacks = NULL;
@@ -1979,10 +2023,13 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
             };
             dispatch_block_t deliver = scope.batch;
             if (deliver) {
+                dispatch_block_t releaseOrder = scope.releaseOrder;
                 dispatch_sync(scope.order, ^{
+                    if (releaseOrder) releaseOrder();
                     reopen();
                     deliver();
                 });
+                if (releaseOrder) nvmtl_ws_record_peer_scheduled();
             } else reopen();
         }
     }

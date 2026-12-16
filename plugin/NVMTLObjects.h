@@ -147,6 +147,7 @@ extern id gNVMTLMainDevice;
   // to the queue had every resource in the set freed under work the queue had not finished.
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount; NSMutableArray *_resSets;
   unsigned _callbackBatches, _callbackTarget;
+  NSMutableArray *_pendingCallbacks;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;

@@ -29,6 +29,8 @@ enum { MTLCommandBufferStatusCommitted = 2, MTLStorageModeManaged = 1 };
 typedef struct {
     dispatch_queue_t order;
     dispatch_block_t batch;
+    dispatch_block_t releaseOrder;
+    BOOL paired;
 } nvmtl_inline_scope;
 static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
 static BOOL nvmtl_inline_allowed;
@@ -40,7 +42,10 @@ static BOOL nvmtl_ws_followup_enabled(void) { return YES; }
 static uint64_t nvmtl_ws_submit_time(void) { return fakeTime; }
 static void nvmtl_ws_record_followup(void) { ++followupCount; }
 static BOOL nvmtl_commit_ahead_on(void) { return commitAhead; }
-static BOOL batchAllowed, tailEnabled;
+static BOOL batchAllowed, tailEnabled, peerHandoff;
+static BOOL nvmtl_ws_peer_scheduled_enabled(void) {return peerHandoff;}
+static unsigned handoffOffered, handoffTaken;
+static void nvmtl_ws_record_peer_scheduled(void) {++handoffTaken;}
 static unsigned peerCalls, peerMarks, refusal;
 static BOOL nvmtl_ws_reserved_tail_enabled(void) {return tailEnabled;}
 static void nvmtl_ws_record_predecessor(NSUInteger n) {assert(n>=2 && n<=6);++peerMarks;}
@@ -145,14 +150,24 @@ NSMutableArray *_parts;
     assert(nvmtl_pending_buffers.lastObject==self);
     if(overlap){
         assert(nvmtl_pumping);
-        assert(!nvmtl_inline_callbacks || _queue->_reservations.count==1);
+        if (nvmtl_inline_callbacks && nvmtl_inline_callbacks->paired) {
+            assert(peerHandoff && nvmtl_waiting_submit && batchAllowed && nvmtl_ready_submit_allowed &&
+                   !peerCalls && _queue->_reservations.count==2 && nvmtl_pending_buffers.count==3);
+            ++handoffOffered;
+        } else assert(!nvmtl_inline_callbacks || _queue->_reservations.count==1);
         ++observedOverlap;
     }
     ++directCalls;
-    if (nvmtl_waiting_submit && nvmtl_inline_allowed && (!overlap || _queue->_reservations.count==1)) {
+    if (nvmtl_waiting_submit && nvmtl_inline_allowed && (!overlap || _queue->_reservations.count==1 || handoffOffered)) {
         assert(nvmtl_inline_callbacks && !nvmtl_inline_callbacks->batch);
         nvmtl_inline_callbacks->order=dispatch_queue_create("test.inline",DISPATCH_QUEUE_SERIAL);
+        __block BOOL entered=NO;
+        if (handoffOffered) nvmtl_inline_callbacks->releaseOrder=^{
+            assert(!nvmtl_inline_callbacks && nvmtl_idle_submitting && !entered);
+            entered=YES;
+        };
         nvmtl_inline_callbacks->batch=^{
+            assert(entered==!!handoffOffered);
             assert(!nvmtl_inline_callbacks && !nvmtl_idle_submitting && pumps+nvmtl_pump_generation==1);
             dispatch_semaphore_t unlocked=dispatch_semaphore_create(0);
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
@@ -193,12 +208,16 @@ int main(void) {
     foundVtd=1;
     assert(nvmtl_ws_select_submit_option("applevtd") && releasedVtd==1);
 
-    for(int pass=0;pass<2;pass++) for(int arm=0;arm<192;arm++)@autoreleasepool{
-        nvmtl_inline_allowed=(pass==1); inlineCount=0;
+    unsigned acceptedPeers=0;
+    for(int pass=0;pass<5;pass++) for(int arm=0;arm<192;arm++)@autoreleasepool{
+        if(pass>=3 && arm!=35) continue;
+        handoffOffered=handoffTaken=0;
+        peerHandoff=pass==2 || pass==4;
+        nvmtl_inline_allowed=(pass>0); inlineCount=0;
         nvmtl_ws_last_submit=0; followupCount=0;batchHits=0;
         peerMarks=peerCalls=refusal=0;
         tailEnabled=arm>=152;
-        batchAllowed=arm>=92;
+        batchAllowed=arm>=92 || pass>=3;
         capacity=batchAllowed ? 16 : 4;
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
         cb->_queue=[NVMTLQueue new];cb->_reservation=[NSObject new];
@@ -231,6 +250,16 @@ int main(void) {
             prior->claimed=YES;
             prev->_parts=[NSMutableArray arrayWithObject:prior];
             [nvmtl_pending_buffers addObject:prev];
+            if (pass>=3) {
+                NVMTLCommandBuffer *other=[NVMTLCommandBuffer new];
+                other->_committed=YES;
+                other->_queue=[NVMTLQueue new];
+                other->_nextSubmit=1;
+                NVMTLSubmissionPart *sent=[NVMTLSubmissionPart new];
+                sent->queueSubmitted=sent->claimed=YES;
+                other->_parts=[NSMutableArray arrayWithObject:sent];
+                [nvmtl_pending_buffers addObject:other];
+            }
             nvmtl_pumping=YES;
             atomic_store(&gsub_inflight,1);
             if (arm>=92){
@@ -502,7 +531,12 @@ int main(void) {
         if(observedOverlap!=(unsigned)(arm>=35 && expected))fprintf(stderr,"arm=%d overlap=%u expected=%u\n",arm,observedOverlap,(unsigned)expected);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(directCalls==(unsigned)expected);
-        assert(!nvmtl_inline_callbacks && inlineCount==(nvmtl_inline_allowed && arm<70 && (!observedOverlap || arm==36)?directCalls:0));
+        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4));
+        if(handoffOffered) {
+            assert(peerHandoff && observedOverlap && expected && !peerCalls && handoffOffered==1);
+            ++acceptedPeers;
+        }
+        assert(!nvmtl_inline_callbacks && inlineCount==((nvmtl_inline_allowed && arm<70 && (!observedOverlap || arm==36)) || handoffOffered?directCalls:0));
         assert(logged==(unsigned)(expected && !raiseError && (arm<70 || arm>=92)));
         assert(batchHits==(unsigned)batched);
         assert(followupCount==(unsigned)(arm==70 || arm==86));
@@ -512,6 +546,8 @@ int main(void) {
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
+    assert(acceptedPeers==1);
+    puts("PASS eligible paired callback handoff and fallback exclusions");
     puts("PASS 40 reserved-tail paths with and without inline callbacks, ownership, ordering, cap, alias, failure and recheck");
     puts("PASS idle, ready, managed, bounded batches and adjacent submissions, expiry, dependency refusals, lock handoff and error cleanup");
 }

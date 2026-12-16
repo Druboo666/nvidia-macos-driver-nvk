@@ -46,3 +46,20 @@ NVMTL_WS_READY_BATCH=BatchProbe ./BatchProbe "$IMAGE" 240 6 1 16667
 The test verifies the scheduled callbacks and the output of each submission.
 A shorter time to submit does not imply a shorter time to GPU completion.
 Measure both times and the combined CPU cost before judging desktop playback.
+
+## Callback delivery with an earlier reservation
+
+The optional `NVMTL_WS_PEER_SCHEDULED=applevtd` setting requires the idle,
+ready, batch and inline-scheduled options to match. It applies to a ready
+synchronous submission with three pending commands and exactly two
+reservations on its Metal queue. The preceding work must already be
+submitted. A tail submitted with assistance stays on the original path.
+
+When the callback order queue has no outstanding batches and the private
+target is safe to enter, the submitter can join the serial order queue.
+Any callback arriving before entry is held until the submitter reaches
+that queue. Pending callbacks run later in order. The scheduling handler
+still runs on its requested target, with submission reopened and all locks
+released. A busy order queue, main or unknown target, or reentrant target
+continues with asynchronous delivery. With the option absent the previous
+behavior is unchanged.

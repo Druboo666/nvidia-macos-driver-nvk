@@ -36,6 +36,8 @@ static BOOL nvmtl_ordered_wait_allowed = YES;
 typedef struct {
     dispatch_queue_t order;
     dispatch_block_t batch;
+    dispatch_block_t releaseOrder;
+    BOOL paired;
 } nvmtl_inline_scope;
 static _Thread_local nvmtl_inline_scope *nvmtl_inline_callbacks;
 static BOOL nvmtl_inline_allowed;
@@ -69,7 +71,7 @@ enum { MTLCommandBufferStatusNotEnqueued = 0, MTLCommandBufferStatusScheduled = 
        MTLCommandBufferStatusCompleted = 4 };
 typedef void (^MTLCommandBufferHandler)(id);
 
-@interface NVMTLCommandQueue : NSObject { @public id _completionQueue; dispatch_queue_t _callbackOrderQueue; unsigned _callbackBatches, _callbackTarget; } @end
+@interface NVMTLCommandQueue : NSObject { @public id _completionQueue; dispatch_queue_t _callbackOrderQueue; unsigned _callbackBatches, _callbackTarget; NSMutableArray *_pendingCallbacks; } @end
 ''' + gate + r'''
 @implementation NVMTLCommandQueue
 ''' + target + r'''
@@ -273,7 +275,7 @@ int main(void) { @autoreleasepool {
         assert(delivered++==1);
     }];
     dispatch_sync(child,^{
-        nvmtl_inline_scope inside={};
+        nvmtl_inline_scope inside={.paired=YES};
         nvmtl_waiting_submit=(__bridge const void *)reentrant;
         nvmtl_inline_callbacks=&inside;
         [reentrant nvmtlMarkScheduled];
@@ -284,6 +286,82 @@ int main(void) { @autoreleasepool {
     [reentrant waitUntilScheduled];
     dispatch_sync(client->_callbackOrderQueue,^{});
     assert(delivered==2 && !client->_callbackBatches);
+    for (unsigned i=0; i<256; ++i) @autoreleasepool {
+        __block unsigned turn=0;
+        NVMTLCommandBuffer *first=makeBuffer(client);
+        NVMTLCommandBuffer *later=makeBuffer(client);
+        NVMTLCommandBuffer *newest=makeBuffer(client);
+        [first addScheduledHandler:^(id cb){
+            assert(dispatch_get_specific(&key)==&key && !client->_pendingCallbacks && turn++==0);
+        }];
+        [later addCompletedHandler:^(id cb){
+            assert(dispatch_get_specific(&key)==&key && turn++==1);
+        }];
+        [newest addCompletedHandler:^(id cb){
+            assert(dispatch_get_specific(&key)==&key && turn++==2);
+        }];
+        nvmtl_inline_scope handoff={.paired=YES};
+        nvmtl_waiting_submit=(__bridge const void *)first;
+        nvmtl_inline_callbacks=&handoff;
+        [first nvmtlMarkScheduled];
+        nvmtl_inline_callbacks=NULL;
+        nvmtl_waiting_submit=NULL;
+        assert(handoff.order && handoff.batch && handoff.releaseOrder && !turn);
+        dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            [later nvmtlFinishCallbacks];
+            [newest nvmtlFinishCallbacks];
+        });
+        assert(!turn && client->_pendingCallbacks.count==2 && client->_callbackBatches==3);
+        dispatch_sync(handoff.order,^{
+            handoff.releaseOrder();
+            assert(!client->_pendingCallbacks && !turn);
+            handoff.batch();
+        });
+        [first waitUntilScheduled];
+        [later waitUntilCompleted];
+        [newest waitUntilCompleted];
+        dispatch_sync(handoff.order,^{});
+        assert(turn==3 && !client->_callbackBatches && !client->_pendingCallbacks);
+    }
+    for (unsigned i=0; i<1024; ++i) @autoreleasepool {
+        __block _Atomic unsigned count=0;
+        NVMTLCommandBuffer *first=makeBuffer(client);
+        NVMTLCommandBuffer *peer=makeBuffer(client);
+        [first addScheduledHandler:^(id cb) {
+            assert(dispatch_get_specific(&key)==&key && !client->_pendingCallbacks);
+            assert(atomic_fetch_add(&count,1)==0);
+        }];
+        [peer addCompletedHandler:^(id cb) {
+            assert(dispatch_get_specific(&key)==&key);
+            assert(atomic_fetch_add(&count,1)==1);
+        }];
+        nvmtl_inline_scope handoff={.paired=YES};
+        nvmtl_waiting_submit=(__bridge const void *)first;
+        nvmtl_inline_callbacks=&handoff;
+        [first nvmtlMarkScheduled];
+        nvmtl_inline_callbacks=NULL;
+        nvmtl_waiting_submit=NULL;
+        assert(handoff.order && handoff.batch && handoff.releaseOrder);
+        dispatch_semaphore_t ready=dispatch_semaphore_create(0);
+        dispatch_semaphore_t finished=dispatch_semaphore_create(0);
+        dispatch_async(observer,^{
+            dispatch_semaphore_signal(ready);
+            [peer nvmtlFinishCallbacks];
+            dispatch_semaphore_signal(finished);
+        });
+        if(i&1)waitFor(ready);
+        dispatch_sync(handoff.order,^{
+            handoff.releaseOrder();
+            handoff.batch();
+        });
+        waitFor(finished);
+        [first waitUntilScheduled];
+        [peer waitUntilCompleted];
+        dispatch_sync(handoff.order,^{});
+        assert(atomic_load(&count)==2 && !client->_callbackBatches && !client->_pendingCallbacks);
+    }
+    puts("PASS 1024 concurrent handoffs and 256 deferred sequences on private targets");
+
     [client setCompletionQueue:nil];
     assert(![client completionQueue] && client->_callbackTarget==NVMTL_CALLBACK_UNKNOWN);
     puts("PASS custom completion queue, target chain, busy and reentrant fallback");
@@ -300,5 +378,6 @@ with tempfile.TemporaryDirectory() as directory:
     test = pathlib.Path(directory) / "test.m"
     exe = pathlib.Path(directory) / "test"
     test.write_text(fixture + dispatch + finish_callbacks + add_handlers + waits + submit + commit + checks)
-    subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation", str(test), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=20)
+    for flags in (["-O0"], ["-O2"], ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], ["-O1", "-fsanitize=thread"]):
+        subprocess.run(["clang", "-fobjc-arc", "-Werror", *flags, "-framework", "Foundation", str(test), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True, timeout=30)
