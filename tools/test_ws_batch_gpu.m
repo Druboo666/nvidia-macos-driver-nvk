@@ -27,9 +27,10 @@ static uint64_t cpu(void) {
            u.ru_utime.tv_usec + u.ru_stime.tv_usec;
 }
 int main(int argc, char **argv) { @autoreleasepool {
-    if(argc!=6 || argv[1][0]!='/')return 2;
+    const BOOL paired=argc==7 && !strcmp(argv[6],"paired");
+    if((argc!=6 && !paired) || argv[1][0]!='/')return 2;
     unsigned n=(unsigned)atoi(argv[2]),count=(unsigned)atoi(argv[3]),managed=(unsigned)atoi(argv[4]),pace=(unsigned)atoi(argv[5]);
-    if(n<10 || n>4096 || count<2 || count>8 || managed>1 || pace>30000)return 2;
+    if((paired && count<4) || n<10 || n>4096 || count<2 || count>8 || managed>1 || pace>30000)return 2;
     assert(!pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0));
     assert(dlopen(argv[1],RTLD_LOCAL|RTLD_NOW));
     io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("NVAccel"));
@@ -53,6 +54,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLBuffer> dest=[d newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
     id<MTLBuffer> staging=[d newBufferWithLength:65536 options:MTLResourceStorageModeManaged];
     id<MTLBuffer> checks=[d newBufferWithLength:8*4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bridge=paired?[d newBufferWithLength:4096 options:MTLResourceStorageModePrivate]:nil;
+    assert(!paired || bridge);
     assert(a && b && src && dest && staging && checks && host && host.contents==cpuData);
     memset(src.contents,31,bytes);
     memset(staging.contents,94,staging.length);
@@ -70,17 +73,23 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<Submitted> list[8];
         __block atomic_uint mask=0;
         for(unsigned j=0;j<count;j++){
-            id<MTLCommandBuffer> cb=[(j&1?b:a) commandBuffer];
+            id<MTLCommandBuffer> cb=[(j&1 || (paired && j==2)?b:a) commandBuffer];
             id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
             assert(blit);
             if(j==0){
                 [blit copyFromBuffer:src sourceOffset:0 toBuffer:dest destinationOffset:0 size:bytes];
                 [blit copyFromBuffer:host sourceOffset:0 toBuffer:checks destinationOffset:0 size:4096];
+            }else if(paired && j==2){
+                [blit fillBuffer:checks range:NSMakeRange(4096*j,4096) value:(uint8_t)(v+66)];
             }else if(managed && j==3){
                 [blit copyFromBuffer:staging sourceOffset:0 toBuffer:checks destinationOffset:4096*j size:4096];
             }else{
                 [blit fillBuffer:checks range:NSMakeRange(4096*j,4096) value:(uint8_t)(v+j)];
             }
+            if(paired && j==2)
+                [blit fillBuffer:bridge range:NSMakeRange(0,4096) value:(uint8_t)(v+2)];
+            if(paired && j==3)
+                [blit copyFromBuffer:bridge sourceOffset:0 toBuffer:checks destinationOffset:8192 size:4096];
             [blit endEncoding];
             [cb addScheduledHandler:^(id<MTLCommandBuffer> x){(void)x;atomic_fetch_or(&mask,1u<<j);}];
             list[j]=(id<Submitted>)cb;
@@ -89,8 +98,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         uint64_t t=now(),user=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         for(unsigned j=0;j<count;j++){
             uint64_t begin=now();
-            assert([list[j] commitAndWaitUntilSubmitted]);
-            assert(atomic_load(&mask)&(1u<<j));
+            if(paired && j==2) [list[j] commit];
+            else {
+                assert([list[j] commitAndWaitUntilSubmitted]);
+                assert(atomic_load(&mask)&(1u<<j));
+                if(paired && j==3) assert(atomic_load(&mask)&(1u<<2));
+            }
             costs[j]=now()-begin;
         }
         const uint64_t sent=now(),caller=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-user;

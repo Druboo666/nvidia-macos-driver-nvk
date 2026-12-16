@@ -40,7 +40,10 @@ static BOOL nvmtl_ws_followup_enabled(void) { return YES; }
 static uint64_t nvmtl_ws_submit_time(void) { return fakeTime; }
 static void nvmtl_ws_record_followup(void) { ++followupCount; }
 static BOOL nvmtl_commit_ahead_on(void) { return commitAhead; }
-static BOOL batchAllowed;
+static BOOL batchAllowed, tailEnabled;
+static unsigned peerCalls, peerMarks, refusal;
+static BOOL nvmtl_ws_reserved_tail_enabled(void) {return tailEnabled;}
+static void nvmtl_ws_record_predecessor(NSUInteger n) {assert(n>=2 && n<=6);++peerMarks;}
 static unsigned batchHits, capacity;
 static BOOL nvmtl_ws_batch_enabled(void) { return batchAllowed; }
 static void nvmtl_ws_record_batch(NSUInteger n) { assert(n>=2 && n<=6);++batchHits; }
@@ -77,6 +80,10 @@ static int nvmtl_process_env_on(void) {return inherited;}
 ''' + selector + r'''
 static NSUInteger nvmtl_ep_enter(void) {return 1;}
 static void nvmtl_pump_buffers(void) {assert(state>=4);++pumps;}
+@class NVMTLCommandBuffer;
+@interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; }
+@end
+@implementation NVMTLQueueReservation @end
 @interface NVMTLQueue : NSObject { @public NSMutableArray *_reservations; }
 @end
 @implementation NVMTLQueue @end
@@ -116,6 +123,23 @@ NSMutableArray *_parts;
 - (void)nvmtlSealPartWithSignal:(id)e value:(NSUInteger)v restart:(BOOL)b {assert(_commitMarking);}
 - (BOOL)nvmtlSubmitAheadBefore:(NSUInteger)end {
     assert(end==1);
+    if (nvmtl_pending_buffers.lastObject != self) {
+        assert(tailEnabled && !peerCalls && !directCalls && !nvmtl_idle_submitting);
+        assert(!nvmtl_inline_callbacks && nvmtl_pumping && _committed && !_commitMarking);
+        assert(nvmtl_pending_buffers[nvmtl_pending_buffers.count-2]==self);
+        assert(_queue->_reservations[_queue->_reservations.count-2]==_reservation);
+        ++peerCalls;
+        NVMTLSubmissionPart *prior=_parts.firstObject;
+        assert(!prior->claimed && !prior->inflight && !prior->queueSubmitted);
+        if (refusal==1) return NO;
+        _nextSubmit=1;
+        prior->queueSubmitted=refusal!=2;
+        prior->inflight=refusal!=3;
+        prior->aheadFailed=refusal==4;
+        if (refusal==5) [_queue->_reservations insertObject:@3 atIndex:0];
+        return YES;
+    }
+    if (peerCalls) assert(peerCalls==1 && !refusal);
     assert(state==4 && nvmtl_idle_submitting && !_commitMarking && _committed);
     const BOOL overlap = nvmtl_pending_buffers.count > 1;
     assert(nvmtl_pending_buffers.lastObject==self);
@@ -169,9 +193,11 @@ int main(void) {
     foundVtd=1;
     assert(nvmtl_ws_select_submit_option("applevtd") && releasedVtd==1);
 
-    for(int pass=0;pass<2;pass++) for(int arm=0;arm<152;arm++)@autoreleasepool{
+    for(int pass=0;pass<2;pass++) for(int arm=0;arm<192;arm++)@autoreleasepool{
         nvmtl_inline_allowed=(pass==1); inlineCount=0;
         nvmtl_ws_last_submit=0; followupCount=0;batchHits=0;
+        peerMarks=peerCalls=refusal=0;
+        tailEnabled=arm>=152;
         batchAllowed=arm>=92;
         capacity=batchAllowed ? 16 : 4;
         NVMTLCommandBuffer *cb=[NVMTLCommandBuffer new];
@@ -295,6 +321,67 @@ int main(void) {
                     case 151:other->_b.alloc=SIZE_MAX;other->_b.poff=1;other->_b.moff=1;break;
                 }
             }
+            if (arm>=152) {
+                NVMTLQueueReservation *ra=[NVMTLQueueReservation new], *rb=[NVMTLQueueReservation new];
+                ra->buffer=prev; rb->buffer=cb;
+                prev->_reservation=ra;cb->_reservation=rb;
+                cb->_queue->_reservations=[NSMutableArray arrayWithObjects:ra,rb,nil];
+                prev->_nextSubmit=0;prior->queueSubmitted=prior->claimed=NO;
+                prior->copyInputs=p->copyInputs=nil;
+                prior->commands.cb=(void*)9;prior->encoders=1;
+                if (arm>=182) {
+                    for (int j=0;j<2;++j) {
+                        NVMTLCommandBuffer *older=[NVMTLCommandBuffer new];
+                        older->_committed=YES;older->_nextSubmit=1;
+                        older->_queue=j ? cb->_queue : [NVMTLQueue new];
+                        NVMTLQueueReservation *rc=[NVMTLQueueReservation new];rc->buffer=older;
+                        older->_reservation=rc;
+                        if (!j)older->_queue->_reservations=[NSMutableArray new];
+                        [older->_queue->_reservations insertObject:rc atIndex:0];
+                        NVMTLSubmissionPart *part=[NVMTLSubmissionPart new];
+                        part->queueSubmitted=part->claimed=YES;
+                        older->_parts=[NSMutableArray arrayWithObject:part];
+                        [nvmtl_pending_buffers insertObject:older atIndex:0];
+                    }
+                    atomic_store(&gsub_inflight,2);
+                }
+                switch(arm){
+                    case 153:prior->copyInputs=@[b];break;
+                    case 154:p->copyInputs=@[b];break;
+                    case 155:tailEnabled=NO;break;
+                    case 156:batchAllowed=NO;break;
+                    case 157:prior->claimed=YES;break;
+                    case 158:prior->inflight=YES;break;
+                    case 159:prior->queueSubmitted=YES;break;
+                    case 160:prior->waitEvent=@1;break;
+                    case 161:prior->signalEvent=@1;break;
+                    case 162:prior->signals=@[@1];break;
+                    case 163:prior->commands.cb=NULL;break;
+                    case 164:prior->encoders=0;break;
+                    case 165:prev->_executionDone=YES;break;
+                    case 166:prev->_cbError=@1;break;
+                    case 167:prev->_commitMarking=YES;break;
+                    case 168:prev->_scheduleAfterPublish=YES;break;
+                    case 169:prev->_partsRetiring=YES;break;
+                    case 170:ra->buffer=nil;break;
+                    case 171:rb->buffer=prev;break;
+                    case 172:prev->_queue=[NVMTLQueue new];break;
+                    case 173:capacity=2;break;
+                    case 174:atomic_store(&gsub_inflight,0);break;
+                    case 175:prior->copyInputs=@[b];b->_hostPtr=(void*)8;break;
+                    case 176:p->copyInputs=@[b];b->_swc=(void*)7;break;
+                    case 177:case 178:case 179:case 180:case 181:refusal=arm-176;break;
+                    case 183:[cb->_queue->_reservations exchangeObjectAtIndex:0 withObjectAtIndex:1];break;
+                    case 184:[cb->_queue->_reservations removeObjectAtIndex:0];break;
+                    case 185:((NVMTLCommandBuffer*)nvmtl_pending_buffers[1])->_nextSubmit=0;break;
+                    case 186:((NVMTLCommandBuffer*)nvmtl_pending_buffers[0])->_nextSubmit=2;break;
+                    case 187:prior->copyInputs=p->copyInputs=@[b];break;
+                    case 188:capacity=3;break;
+                    case 189:prev->_nextPart=1;break;
+                    case 190:prior->aheadFailed=YES;break;
+                    case 191:p->waitEvent=@1;break;
+                }
+            }
             if (arm>=70 && arm<92) {
                 nvmtl_ws_last_submit=fakeTime-2000000;
                 nvmtl_waiting_submit=NULL;
@@ -406,7 +493,10 @@ int main(void) {
         @catch(NSException *e){assert([e.name isEqual:@"test"]);threw=YES;}
         assert(threw==raiseError);
         const BOOL batched = arm==92 || arm==98 || arm==112 || arm==113 || arm==117 || arm==137 || arm==138 || arm==145;
-        const BOOL expected = (batched || arm==124 || arm==125 || arm==0 || arm==4 || arm==11 || arm==12 || arm==18 ||
+        const BOOL paired = (arm>=152 && arm<=154) || arm==182;
+        assert(peerCalls==(unsigned)(paired || (arm>=177 && arm<=181)));
+        assert(peerMarks==(unsigned)(paired || arm==181));
+        const BOOL expected = (paired || batched || arm==124 || arm==125 || arm==0 || arm==4 || arm==11 || arm==12 || arm==18 ||
                                 arm==23 || arm==24 || arm==25 || arm==33 || arm==35 || arm==36 ||
                                 arm==49 || arm==55 || arm==56 || (arm>=67 && arm<=70) || arm==86 || arm==87);
         if(observedOverlap!=(unsigned)(arm>=35 && expected))fprintf(stderr,"arm=%d overlap=%u expected=%u\n",arm,observedOverlap,(unsigned)expected);
@@ -417,11 +507,12 @@ int main(void) {
         assert(batchHits==(unsigned)batched);
         assert(followupCount==(unsigned)(arm==70 || arm==86));
         if (arm>=70 && arm<92) assert(!nvmtl_ws_last_submit);
-        const BOOL keepWorker = batched || arm==35 || arm==36 || arm==49 || arm==70 || arm==86;
+        const BOOL keepWorker = paired || batched || arm==35 || arm==36 || arm==49 || arm==70 || arm==86;
         assert(nvmtl_pump_generation==(uint64_t)keepWorker);
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
+    puts("PASS 40 reserved-tail paths with and without inline callbacks, ownership, ordering, cap, alias, failure and recheck");
     puts("PASS idle, ready, managed, bounded batches and adjacent submissions, expiry, dependency refusals, lock handoff and error cleanup");
 }
 '''

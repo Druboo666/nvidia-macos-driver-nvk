@@ -1523,6 +1523,22 @@ static void nvmtl_ws_record_batch(NSUInteger depth) {
     }
 }
 
+static BOOL nvmtl_ws_reserved_tail_enabled(void) {
+    static BOOL enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ enabled = nvmtl_ws_select_submit_option(getenv("NVMTL_WS_RESERVED_TAIL")); });
+    return enabled;
+}
+
+static void nvmtl_ws_record_predecessor(NSUInteger depth) {
+    static _Atomic uint64_t accepted;
+    const uint64_t n = atomic_fetch_add_explicit(&accepted, 1, memory_order_relaxed) + 1;
+    if (n == 1 || !(n & 127u)) nvlog("reserved predecessor submitted=%llu depth=%lu", (unsigned long long)n, (unsigned long)depth);
+    if (nvmtl_compositor_wait_trace_enabled())
+        os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT, "NVMTL reserved predecessor submitted=%{public}llu depth=%{public}lu",
+                         (unsigned long long)n, (unsigned long)depth);
+}
+
 static BOOL nvmtl_ws_known_buffer(const nvk_buffer *buffer) {
     if (!buffer->buf || !buffer->mem || !buffer->size || buffer->imported ||
         buffer->sparse || buffer->bind_lost || buffer->moff > SIZE_MAX - buffer->size) return NO;
@@ -1583,7 +1599,12 @@ static BOOL nvmtl_ws_managed_input(NVMTLSubmissionPart *first, NSUInteger count)
     return YES;
 }
 
-static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first, BOOL batch, BOOL *used) {
+static BOOL nvmtl_ws_owns_reservation(NVMTLCommandBuffer *cb) {
+    NVMTLQueueReservation *slot = cb->_reservation;
+    return [slot isKindOfClass:[NVMTLQueueReservation class]] && slot->buffer == cb;
+}
+
+static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first, BOOL batch, BOOL *used, BOOL *assisted) {
     const NSUInteger count = nvmtl_pending_buffers.count;
     if (!nvmtl_ready_submit_allowed || !nvmtl_pumping || nvmtl_idle_submitting || count < 2 || count > (batch ? 6u : 4u) ||
         !nvmtl_commit_ahead_on() ||
@@ -1595,14 +1616,22 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     if (!reservations.count || reservations.count > count || reservations.lastObject != current->_reservation) return NO;
     NSUInteger position = 0;
     BOOL earlierCopies = NO;
+    NVMTLCommandBuffer *predecessor = nil;
     for (NSUInteger i = 0; i + 1 < count; ++i) {
         NVMTLCommandBuffer *earlier = nvmtl_pending_buffers[i];
         if (!earlier->_committed || earlier->_commitMarking || earlier->_partsRetiring ||
-            earlier->_nextPart || earlier->_nextSubmit != 1 || earlier->_parts.count != 1 ||
+            earlier->_nextPart || earlier->_nextSubmit > 1 || earlier->_parts.count != 1 ||
             earlier->_scheduleAfterPublish) return NO;
         NVMTLSubmissionPart *part = earlier->_parts.firstObject;
-        if (![part isKindOfClass:[NVMTLSubmissionPart class]] || !part->queueSubmitted ||
-            part->aheadFailed || part->waitEvent || part->signalEvent || part->signals.count) return NO;
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]] || part->aheadFailed ||
+            part->waitEvent || part->signalEvent || part->signals.count) return NO;
+        if (!earlier->_nextSubmit) {
+            if (!batch || !assisted || i + 2 != count || earlier == current || earlier->_queue != current->_queue ||
+                earlier->_executionDone || earlier->_cbError || part->queueSubmitted || part->inflight || part->claimed ||
+                !part->commands.cb || !part->encoders || !nvmtl_ws_reserved_tail_enabled() ||
+                !nvmtl_ws_owns_reservation(earlier) || !nvmtl_ws_owns_reservation(current)) return NO;
+            predecessor = earlier;
+        } else if (!part->queueSubmitted) return NO;
         if (part->copyInputs.count) earlierCopies = YES;
         if (earlier->_queue == current->_queue) {
             if (position + 1 >= reservations.count || reservations[position] != earlier->_reservation) return NO;
@@ -1611,6 +1640,20 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     }
     if (position + 1 != reservations.count) return NO;
     nvmtl_prepare_submission_copies(first);
+    if (predecessor) {
+        const unsigned capacity = nvmtl_gsub_cap();
+        const unsigned active = atomic_load(&gsub_inflight);
+        if (capacity < 2 || count > capacity || !active || active >= capacity - 1 ||
+            reservations.count < 2 || nvmtl_inline_callbacks) return NO;
+        NVMTLSubmissionPart *prior = predecessor->_parts.firstObject;
+        nvmtl_prepare_submission_copies(prior);
+        if (prior->copyInputs.count && !nvmtl_ws_managed_input(prior, count - 1)) return NO;
+        if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count)) return NO;
+        if (![predecessor nvmtlSubmitAheadBefore:1] || predecessor->_nextSubmit != 1 ||
+            !prior->queueSubmitted || !prior->inflight || prior->aheadFailed) return NO;
+        *assisted = YES;
+        return nvmtl_ws_ready_locked(current, first, batch, used, NULL);
+    }
     if (count <= 4 && (!earlierCopies || !first->copyInputs.count)) return YES;
     if (!batch || count > nvmtl_gsub_cap() || !atomic_load(&gsub_inflight)) return NO;
     if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count)) return NO;
@@ -1791,7 +1834,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     NSUInteger inputBytes = 0, largeInputs = 0, reservations = 0, pieces = 0, pending = 0;
     unsigned flags = 0;
     const BOOL batch = requested && nvmtl_ready_submit_allowed && nvmtl_ws_batch_enabled();
-    BOOL usedBatch = NO;
+    BOOL usedBatch = NO, assisted = NO;
     BOOL direct = NO, overlap = NO, followup = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
@@ -1834,7 +1877,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
             }
             if (!(flags & unavailable)) {
                 if (first->signalEvent || first->signals.count) flags |= withSignal;
-                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first, batch, &usedBatch)) {
+                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first, batch, &usedBatch, &assisted)) {
                     flags = (flags & ~(busy | reserved)) | readyPeer;
                     overlap = YES;
                 }
@@ -1886,6 +1929,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
         nvmtl_ws_last_submit = nvmtl_ws_submit_time();
     if (accepted && followup) nvmtl_ws_record_followup();
     if (accepted && usedBatch) nvmtl_ws_record_batch(pending);
+    if (assisted) nvmtl_ws_record_predecessor(pending);
     if (measureIdle) {
         os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
             "event=ws_submit_route pid=%{public}d cb=%{public}llx flags=%{public}u pending=%{public}llu reservations=%{public}llu parts=%{public}llu",
