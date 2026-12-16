@@ -42,6 +42,7 @@
 #include "nvmtl_y422_convert.h"
 #include "nvmtl_icb_record.h"
 #include "nvmtl_copy_compat.h"
+#include "nvmtl_surfin_linear.h"
 #include "nvmtl_sampler_state.h"
 #include "nvmtl_p010_copy.h"
 #include "nvmtl_p010_linear.h"
@@ -10870,6 +10871,106 @@ static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *i
         if (per_rc) per_rc[idxs[j]] = rc;
     return rc ? -1 : 0;
 }
+static _Atomic int g_surfin_linear_busy;
+
+static int nvmtl_surfin_vtd_active(void)
+{
+    CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
+    if (!match) return 0;
+    io_service_t vtd = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!vtd) return 0;
+    IOObjectRelease(vtd);
+    return 1;
+}
+
+static void nvmtl_surfin_linear_acquire(nvk_buffer *tmp, const nvmtl_host_upload_item *item,
+                                       const nvk_buffer *host, size_t offset)
+{
+    const nvk_image *img = item->img;
+    if (!host->imported || img->bpp != 4 || img->linear || img->sysmem ||
+        !(img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || nvmtl_copy_aspect(img) != VK_IMAGE_ASPECT_COLOR_BIT)
+        return;
+    const size_t bytes = nvmtl_surfin_linear_span(host->size, offset, item->row_bytes, img->w, img->h);
+    if (!bytes) return;
+    static _Atomic int selected = -1;
+    int use = atomic_load_explicit(&selected, memory_order_relaxed);
+    if (use < 0) {
+        use = nvmtl_surfin_linear_selected(getenv("NVMTL_SURFIN_LINEAR_VRAM"), getprogname(), nvmtl_surfin_vtd_active);
+        atomic_store_explicit(&selected, use, memory_order_relaxed);
+    }
+    if (!use || !bpark_on()) return;
+    int idle = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_surfin_linear_busy, &idle, 1,
+                                                 memory_order_acquire, memory_order_relaxed)) return;
+    static uint64_t retry_after;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX);
+    if (now < retry_after) {
+        atomic_store_explicit(&g_surfin_linear_busy, 0, memory_order_release);
+        return;
+    }
+    if (nvmtl_vk_vram_wall0(bytes, NULL, NULL, NULL, NULL) ||
+        nvmtl_vk_buffer_create(bytes, 0, tmp) || tmp->sysmem) {
+        retry_after = now + UINT64_C(1000000000);
+        if (tmp->buf) nvmtl_vk_buffer_destroy(tmp);
+        memset(tmp, 0, sizeof *tmp);
+        atomic_store_explicit(&g_surfin_linear_busy, 0, memory_order_release);
+    }
+}
+
+static void nvmtl_surfin_linear_release(nvk_buffer *tmp)
+{
+    if (!tmp->buf) return;
+    nvmtl_vk_buffer_retire(tmp);
+    atomic_store_explicit(&g_surfin_linear_busy, 0, memory_order_release);
+}
+
+static VkBuffer nvmtl_surfin_linear_copy(nvk_cmdbuf *cmd, VkBuffer host, const nvk_buffer *tmp,
+                                         VkBufferImageCopy *region)
+{
+    if (!tmp->buf) return host;
+    VkBuffer linear = (VkBuffer)tmp->buf;
+    const VkBufferCopy copy = { region->bufferOffset, 0, tmp->size };
+    VkBufferMemoryBarrier barrier = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
+        VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, host, copy.srcOffset, copy.size };
+    pvkCmdPipelineBarrier(cmd->cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 1, &barrier, 0, NULL);
+    pvkCmdCopyBuffer(cmd->cb, host, linear, 1, &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.buffer = linear;
+    barrier.offset = 0;
+    pvkCmdPipelineBarrier(cmd->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 1, &barrier, 0, NULL);
+    region->bufferOffset = 0;
+    return linear;
+}
+
+static int nvmtl_surfin_submit_host(nvk_cmdbuf *cmd, nvk_buffer *tmp)
+{
+    const char *label = "surface upload batch (imported pages)";
+    if (!tmp->buf) return nvmtl_vk_submit_wait_at(cmd, label);
+    nvmtl_inflight inflight = {0};
+    int rc = nvmtl_vk_submit_begin_at(cmd, &inflight, label);
+    if (rc) {
+        if (!inflight.queue_submit_attempted) nvmtl_surfin_linear_release(tmp);
+        return rc;
+    }
+    rc = nvmtl_vk_submit_finish(&inflight);
+    if (!rc) {
+        static _Atomic uint64_t total;
+        const uint64_t n = atomic_fetch_add_explicit(&total, 1, memory_order_relaxed) + 1;
+        if (n == 1 || !(n & 255u)) {
+            nvlog("surface-in linear VRAM completed=%llu bytes=%zu", (unsigned long long)n, tmp->size);
+            if (nvmtl_compositor_wait_trace_enabled())
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                 "surface-in linear VRAM completed=%{public}llu bytes=%{public}llu",
+                                 (unsigned long long)n, (unsigned long long)tmp->size);
+        }
+        nvmtl_surfin_linear_release(tmp);
+    }
+    return rc;
+}
+
 static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *items,
                                  const unsigned *idxs, unsigned n, int *per_rc, unsigned *submitted_out)
 {
@@ -10897,8 +10998,13 @@ static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *ite
     }
     if (!nvalid) return 0;
     if (submitted_out) *submitted_out += nvalid;
+    const int ordered = nvmtl_surfin_ordered_on();
+    nvk_buffer linear = {0};
+    if (n == 1 && nvalid == 1 && ordered)
+        nvmtl_surfin_linear_acquire(&linear, &items[idxs[0]], hps[0], ats[0]);
     nvk_cmdbuf c;
     if (nvmtl_vk_cmd_begin(q, &c)) {
+        nvmtl_surfin_linear_release(&linear);
         for (unsigned m = 0; m < nvalid; m++) {
             const unsigned j = valid[m], k = idxs[j];
             nvmtl_host_pages_done(items[k].cache, hps[j]);
@@ -10907,7 +11013,6 @@ static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *ite
         return -1;
     }
     VkImageMemoryBarrier toDst[64], toRead[64];
-    const int ordered = nvmtl_surfin_ordered_on();
     for (unsigned m = 0; m < nvalid; m++) {
         const unsigned j = valid[m], k = idxs[j];
         nvk_image *img = items[k].img;
@@ -10933,11 +11038,12 @@ static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *ite
         const size_t bpp = img->bpp ? img->bpp : 4;
         VkBufferImageCopy bic = { (VkDeviceSize)ats[j], (uint32_t)(items[k].row_bytes / bpp), 0,
                                   { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-        pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hps[j]->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        VkBuffer source = nvmtl_surfin_linear_copy(&c, (VkBuffer)hps[j]->buf, &linear, &bic);
+        pvkCmdCopyBufferToImage(c.cb, source, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     }
     pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           0, 0, NULL, 0, NULL, nvalid, toRead);
-    const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload batch (imported pages)");
+    const int rc = nvmtl_surfin_submit_host(&c, &linear);
     for (unsigned m = 0; m < nvalid; m++) {
         const unsigned j = valid[m], k = idxs[j];
         nvmtl_host_pages_done(items[k].cache, hps[j]);
