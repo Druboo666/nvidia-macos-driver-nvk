@@ -273,9 +273,10 @@ int nvmtl_gpu_icb_on(void);
 @interface NVMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder> { @public NVMTLCommandBuffer *_cb; __weak NVMTLCommandBuffer *_owner; } @end
 uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
+@class NVMTLRenderTraceTextures;
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
-  uint32_t _framePart; __strong NVMTLTexture *_frameVertexTextures[NVMTL_NBUFAT], *_frameFragmentTextures[NVMTL_NBUFAT];
+  uint32_t _framePart; NVMTLRenderTraceTextures *_frameBindings;
   __strong NVMTLTexture *_frameResolves[NVMTL_NCOL];
   __strong NVMTLTexture *_frameDepth, *_frameDepthResolve;
   NVMTLTexture *_resolve; uint32_t _passSamples;
