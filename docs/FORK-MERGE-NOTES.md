@@ -1,5 +1,20 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.4.1 Revision 9, 2026-12-18
+
+Revision 9 builds on Revision 8 at `614f9e98` and retains HighDelay main
+`945ebefc`. See the [profile](../build/geekaudio-341-r9.json) and
+[measurements](GEEKAUDIO-R9.md). Preserve these behaviors across merges.
+
+* Select the eight [AppleVTD policies](VTD-AUTOMATIC.md) at WindowServer
+  launch. Honor existing assignments and avoid persistence across child processes.
+* Keep queue ownership, ordering, alias checks, writable NoCopy bounds and
+  the 128 MiB source limit. Keep the bounded NVK fence hint and event recheck.
+* Keep the display reserve and the per-head Tahoe retry deadline.
+  The release framebuffer has no display-specific timing override.
+* Retain both NVAccel builds, NMXAudio, codec ABI and the independent
+  Wine and Minecraft runtimes. Run the complete 37-case framebuffer suite.
+
 ## GeekAudio 3.4.1 Revision 8, 2026-12-16
 
 Revision 8 follows the [Revision 7 release](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v3.4.1-geekaudio.7-stable)

@@ -1,0 +1,71 @@
+{
+  "release": "v3.4.1-geekaudio.9-stable",
+  "base": "614f9e982c419c7faa6f9659c0d1a1893c784ad8",
+  "base_archive_sha256": "e9aa8af5e117d61e50ba0c0d38318f70191d6c15144c7dc42ea4086646285d34",
+  "base_manifest_sha256": "1d043a9323ec10fb2de06f577ada455a621377a1a1cb31386c1a2abae2ff687a",
+  "upstream_release": "c483aa8b1da76cfccf0a820aac95c3efb3847768",
+  "upstream_main": "945ebefcd1e80b82db438202e732953eb9eeeb49",
+  "build": {
+    "FB_DEFS": "-DNVRM_COPY_GPU_DEFAULT=1 -DNVRMFB_VBL_REQUESTS=3 -DNVRMFB_PREZERO_DISPLAY_RESERVE=2",
+    "NVACCEL_BUFFERED_RETRY_DEFAULT": "5",
+    "NVACCEL_SURFACE_WAKE_DEFAULT": "1"
+  },
+  "defaults": {
+    "NVMTL_P010_MAPPING_PROFILE": "dual-pool-ring",
+    "NVMTL_P010_ASYNC": "1",
+    "NVMTL_WS_SNAPSHOT": "1",
+    "NVMTL_WS_IDLE_SUBMIT": "WindowServer",
+    "NVMTL_WS_STREAM_INPUT": "WindowServer",
+    "NVMTL_WS_INLINE_SCHEDULED": "WindowServer",
+    "NVMTL_MAIN10_REUSE": "1",
+    "NVMTL_MAIN10_LOCAL": "1",
+    "NVMTL_MAIN10_POOL_CACHE": "1",
+    "NVMTL_WS_READY_SUBMIT": "WindowServer",
+    "NVMTL_P010_ACTIVE_SWEEP": "1",
+    "NVMTL_WS_SINGLE_SURFACE": "WindowServer",
+    "NVMTL_WS_FIRST_USE": "WindowServer",
+    "NVMTL_WS_COMPACT_RESOURCES": "WindowServer"
+  },
+  "runtime_source": "ec0e062931a377319c6e17a8fd33364ee7b36cd6",
+  "components": {
+    "NVRM": {
+      "uuid": "7EAAA817-252E-3281-91F1-6A54B42A6A79",
+      "sha256": "e1c6d9f79bfda66ce50ee24b34059bf383558b703727ad73474f9c23696701cf"
+    },
+    "NVRMFB": {
+      "uuid": "DDA90677-39DC-39D0-BD56-6218742A018F",
+      "sha256": "2cf6e84b2a3e60fb7b6a1ec0554421f5b6c7e162acda63d291cf446624905c90"
+    },
+    "NVMTLDriver": {
+      "uuid": "6C0BA058-4DA9-3024-B348-BB5E12576263",
+      "sha256": "2aaa2d7ccebde863b6c0810d68d2ce36ffee6ad36eb3667ac44b16cdec09c9f6"
+    },
+    "NVAccel26": {
+      "uuid": "B59193C7-ABE2-37FF-B39A-7DABE56843C2",
+      "sha256": "bdc86b72c1deb30e45f490caf47cdbe9cdf66030f8de95ade663568a48e75680"
+    },
+    "NVAccel15": {
+      "uuid": "54E1AEEE-DE57-3C2C-9D63-854CB511CE6E",
+      "sha256": "293977a73a3d63ed57282fba6ee80e680f5b27bdf635ab4adfc73f71636ef4b6"
+    },
+    "NVK": {
+      "uuid": "DA681FC4-2B79-36E1-B004-D6717E1037E9",
+      "sha256": "5734f5e73e2623a8430f5b7fb492e2bb1b1ab05f1ef2a9f0552f008d89e2d849"
+    }
+  },
+  "companions": {
+    "nvidia-arm-scripts-3.4.1.tar.gz": "cb70086d4eacba88c65d90c53a15dd46a1658a03ddae97a73e7be2c74a21e95f",
+    "wine-nvk-provider-3.4.1-nvk-dxvk-3.2.tar.gz": "2a69e0cfdc035a2fb21faab499cf6905444dc3008756b160e9c36d3406208f53"
+  },
+  "nvk_source": "1ec92920c91009ccfb370c7e6e3ceb444f0c4dce",
+  "conditional_windowserver": [
+    "NVMTL_P010_LINEAR_VRAM",
+    "NVMTL_SURFIN_LINEAR_VRAM",
+    "NVMTL_WS_AHEAD_THREAD",
+    "NVMTL_WS_FOLLOWUP_SUBMIT",
+    "NVMTL_WS_READY_BATCH",
+    "NVMTL_WS_PEER_SCHEDULED",
+    "NVMTL_WS_RESERVED_TAIL",
+    "NVRM_EVENT_FENCE_SLEEP"
+  ]
+}
