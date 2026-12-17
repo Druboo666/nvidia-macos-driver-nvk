@@ -19,9 +19,15 @@ static void OSAddAtomic64(SInt64 delta, SInt64 *v) { __atomic_add_fetch(v, delta
 static bool nvAccelFrameTraceEnabled() { return tracing; }
 static uint64_t mach_absolute_time() { return ticks; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns=t; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t=ns; }
 static void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *t) { *t = ticks + n*scale; }
 static bool pending[3], held, dirty=true, changed, neverReady;
 static unsigned gpuWaits, unlocks;
+static SInt64 gCntIopCopyTail[2];
+static SInt64 gCntIopCopyTailOk[2];
+static SInt64 gCntIopCopyTailBusy[2];
+static SInt64 gCntIopCopyTailExpired[2];
+static SInt64 gCntIopCopyTailCancelled[2];
 static SInt64 gCntIopCopyPeerCheck, gCntIopCopyPeer, gCntIopCopyPeerOk, gCntIopCopyPeerLateOk, gCntIopCopyPeerBusy, gCntIopCopyPeerExpired;
 static bool peerWaiting;
 static bool nvSurfOtherSleeping(unsigned id) { assert(id && id<3); return peerWaiting; }
@@ -426,4 +432,142 @@ int main() {
     extend(1);assert(arm(0));run(0);run(1);
     check();
     std::puts("PASS post-extension validation, policy transitions, independent heads, disappeared peer and busy framebuffer");
+    auto verifyTail=[&](){
+        check();
+        for(unsigned h=0;h<2;h++)
+            assert(gCntIopCopyTail[h]==gCntIopCopyTailOk[h]+gCntIopCopyTailBusy[h]+
+                                        gCntIopCopyTailExpired[h]+gCntIopCopyTailCancelled[h]);
+    };
+    struct Run { uint64_t when[14]; unsigned calls; bool ok; };
+    auto period=[&](int mode, unsigned h, unsigned holdUs, const uint32_t *lag) {
+        gIopCopyRetry=mode;
+        const uint64_t origin=ticks;
+        const auto prior=gCntIopCopyRecovered;
+        const auto peers=gCntIopCopyPeer;
+        lockedThrough=origin+uint64_t(holdUs)*1000;
+        assert(arm(h));
+        auto &slot=gIopCopyRetrySlots[h];
+        Run result={};
+        while(nvAccelCopyInFlight(p+h)){
+            unsigned i=result.calls++;
+            assert(i<(mode==5?14u:12u));
+            auto *c=slot.call;
+            const uint64_t stop=nvAccelCopyStopTime(&slot);
+            assert(slot.deadline==origin+4000000 && !slot.extended);
+            assert(stop==origin+(i>=12?6000000:4000000));
+            assert(c->queued && c->when<stop);
+            if(i>=12)assert(c->when==origin+(i==12?4600000:5600000));
+            ticks=c->when+(lag?lag[i]:0);
+            result.when[i]=ticks-origin;
+            const unsigned count=submits;
+            run(h);
+            if(ticks>=stop)assert(count==submits);
+        }
+        result.ok=prior<gCntIopCopyRecovered;
+        if(result.ok)assert(ticks>=lockedThrough && ticks-origin<(mode==5?6000000:4000000));
+        assert(peers==gCntIopCopyPeer);
+        lockedThrough=0;
+        verifyTail();
+        return result;
+    };
+    auto compare=[&](unsigned h,unsigned us,const uint32_t *lag) {
+        Run before=period(3,h,us,lag);
+        Run after=period(5,h,us,lag);
+        assert(after.calls>=before.calls);
+        for(unsigned i=0;i<before.calls;i++)assert(before.when[i]==after.when[i]);
+        if(before.ok)assert(after.ok && after.calls==before.calls);
+        if(after.calls!=before.calls)assert(!before.ok && before.calls==12 && before.when[11]<4000000);
+        return after;
+    };
+    unsigned recovered[2]={};
+    for(unsigned h=0;h<2;h++)for(unsigned us=0;us<=6000;us++) {
+        auto after=compare(h,us,nullptr);
+        assert(after.ok==(us<=5600));
+        if(after.ok)++recovered[h];
+    }
+    assert(recovered[0]==5601 && recovered[1]==5601);
+    std::puts("PASS 6001 lock durations per head; modes 3 and 5 agree through twelve attempts; 5601 recoveries per head");
+    uint32_t jitter[14]={};
+    for(unsigned lag=0;lag<=6000;++lag) {
+        for(auto &x:jitter)x=lag*1000;
+        compare(lag%2,6000,jitter);
+    }
+    uint32_t rng=0x792d9a16u;
+    for(unsigned i=0;i<16384;i++){
+        for(unsigned j=0;j<14;j++){
+            rng=rng*1664525u+1013904223u;
+            jitter[j]=rng%(j<12?((i&1)?48000u:410000u):2500000u);
+        }
+        compare(i&1,(rng>>7)%6001,jitter);
+    }
+    std::puts("PASS 6001 constant callback delays and 16384 jitter schedules preserve every earlier success");
+    auto tail=[&](unsigned h,unsigned count) {
+        gIopCopyRetry=5;
+        assert(arm(h));
+        lockMiss[h+1]=count;
+        for(unsigned k=0;k<count;k++)run(h);
+        assert(nvAccelCopyInFlight(p+h) && gIopCopyRetrySlots[h].tailDeadline);
+    };
+    for(unsigned h=0;h<2;h++)for(unsigned n=12;n<=13;n++)for(unsigned k=0;k<14;k++) {
+        tail(h,n);
+        const auto begin=submits;
+        const auto busy=gCntIopCopyTailBusy[h];
+        const auto expired=gCntIopCopyTailExpired[h];
+        const auto cancelled=gCntIopCopyTailCancelled[h];
+        if(k==0)++epochs[h+1];
+        if(k==1)pending[h+1]=true;
+        if(k==2)gIopCopyRetry=0;
+        if(k==3)gIopCopyRetry=3;
+        if(k==4)gIopCopyRetry=4;
+        if(k==5)tracing=true;
+        if(k==6)f[h].gpu=false;
+        if(k==7)accel.fb[h]=f+(1-h);
+        if(k==8)f[h].inactive=true;
+        if(k==9)p[h].inactive=true;
+        if(k==10)accel.inactive=true;
+        if(k==11)gIopAsync=0;
+        if(k==12)ticks=gIopCopyRetrySlots[h].tailDeadline;
+        if(k==13)reply=kIOReturnBusy;
+        run(h);
+        assert(submits==begin+(k==13));
+        assert(busy+(k==13)==gCntIopCopyTailBusy[h]);
+        assert(expired+(k==12)==gCntIopCopyTailExpired[h]);
+        assert(cancelled+(k<12)==gCntIopCopyTailCancelled[h]);
+        reply=kIOReturnSuccess;
+        pending[h+1]=tracing=f[h].inactive=p[h].inactive=accel.inactive=false;
+        gIopAsync=1;f[h].gpu=true;accel.fb[h]=f+h;
+        verifyTail();
+    }
+    std::puts("PASS both late slots reject obsolete writers, disabled policy, changed service and busy displays on both heads");
+    gIopCopyRetry=5;
+    assert(arm(0) && arm(1));
+    lockMiss[1]=12;lockMiss[2]=13;
+    for(int i=0;i<12;i++){run(0);run(1);}
+    assert(nvAccelCopyInFlight(p) && nvAccelCopyInFlight(p+1));
+    const auto calls0=gCntIopCopyTailOk[0],calls1=gCntIopCopyTailOk[1];
+    run(0);run(1);run(1);
+    assert(gCntIopCopyTailOk[0]==calls0+1 && gCntIopCopyTailOk[1]==calls1+1);
+    verifyTail();
+    assert(arm(0));
+    assert(!gIopCopyRetrySlots[0].tailDeadline);
+    run(0);verifyTail();
+    for(int mode:{3,5}) {
+        gIopCopyRetry=mode;
+        assert(arm(1));lockMiss[2]=12;
+        const auto admitted=gCntIopCopyTail[1];
+        for(int j=0;j<11;++j)run(1);
+        gIopCopyRetry=mode==5?3:5;
+        run(1);
+        assert(gCntIopCopyTail[1]==admitted);
+        verifyTail();
+    }
+    gIopCopyRetry=5;
+    auto &edge=gIopCopyRetrySlots[0];
+    const auto snapshot=edge;
+    edge.attempts=12;edge.deadline=UINT64_MAX-100000;
+    edge.tailDeadline=0;edge.tailAllowed=true;
+    uint64_t next=0;
+    assert(!nvAccelCopyRetryNext(&edge,&next));
+    edge=snapshot;
+    std::puts("PASS simultaneous heads, fresh slot state, pre-tail mode transitions and deadline overflow");
 }

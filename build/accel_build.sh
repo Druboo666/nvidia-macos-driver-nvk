@@ -44,8 +44,8 @@ CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$SRC" "${RMIN
   -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -O2 )
 case "${NVACCEL_BUFFERED_RETRY_DEFAULT:-}" in
     "") ;;
-    0|1|2|3) CFLAGS+=("-DNVACCEL_BUFFERED_RETRY_DEFAULT=$NVACCEL_BUFFERED_RETRY_DEFAULT") ;;
-    *) echo "NVACCEL_BUFFERED_RETRY_DEFAULT must be 0, 1, 2 or 3" >&2; exit 1 ;;
+    0|1|2|3|5) CFLAGS+=("-DNVACCEL_BUFFERED_RETRY_DEFAULT=$NVACCEL_BUFFERED_RETRY_DEFAULT") ;;
+    *) echo "NVACCEL_BUFFERED_RETRY_DEFAULT must be 0, 1, 2, 3 or 5" >&2; exit 1 ;;
 esac
 case "${NVACCEL_SURFACE_WAKE_DEFAULT:-}" in
     "") ;;

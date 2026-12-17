@@ -10,12 +10,14 @@ struct NVIopCopyRetry {
     struct thread_call *call;
     uint64_t deadline;
     uint64_t peerDeadline;
+    uint64_t tailDeadline;
     uint64_t epoch;
     unsigned attempts;
     unsigned plannedUs;
     bool waitForGpu;
     bool paced;
     bool extended;
+    bool tailAllowed;
 };
 
 static NVIopCopyRetry gIopCopyRetrySlots[kNvMaxFB];
@@ -38,7 +40,7 @@ static bool nvAccelCopyHeadBusy(unsigned head)
 static bool nvAccelCopyRetryEnabled()
 {
     const int mode = __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE);
-    return (mode == 1 || mode == 2 || mode == 3 || mode == 4) &&
+    return (mode == 1 || mode == 2 || mode == 3 || mode == 4 || mode == 5) &&
            __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE) && __atomic_load_n(&gNvIop, __ATOMIC_ACQUIRE) &&
            !nvAccelFrameTraceEnabled();
 }
@@ -82,10 +84,40 @@ static bool nvAccelPeerRetry(NVIopCopyRetry *slot, uint64_t *next)
     return true;
 }
 
+static uint64_t nvAccelCopyStopTime(const NVIopCopyRetry *slot)
+{
+    if (slot->tailDeadline) return slot->tailDeadline;
+    return slot->extended ? slot->peerDeadline : slot->deadline;
+}
+
+static bool nvAccelCopyTailNext(NVIopCopyRetry *slot, uint64_t *next)
+{
+    const unsigned step = slot->attempts;
+    if (!slot->tailAllowed || (step != 12 && step != 13) ||
+        __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE) != 5) return false;
+    const uint64_t now = mach_absolute_time();
+    if (now >= nvAccelCopyStopTime(slot) || (step == 13 && !slot->tailDeadline)) return false;
+    uint64_t offset = 0, extra = 0;
+    nanoseconds_to_absolutetime(step == 12 ? 600000 : 1600000, &offset);
+    nanoseconds_to_absolutetime(2000000, &extra);
+    if (!offset || offset >= extra || slot->deadline > ~uint64_t(0) - extra) return false;
+    const uint64_t target = slot->deadline + offset;
+    if (target <= now) return false;
+    if (step == 12) {
+        const unsigned head = static_cast<unsigned>(slot - gIopCopyRetrySlots);
+        if (head >= 2) return false;
+        slot->tailDeadline = slot->deadline + extra;
+        OSAddAtomic64(1, &gCntIopCopyTail[head]);
+    }
+    *next = target;
+    return true;
+}
+
 static bool nvAccelCopyRetryNext(NVIopCopyRetry *slot, uint64_t *next)
 {
     const unsigned step = slot->attempts;
-    if (!step || step >= 12) return false;
+    if (step >= 12) return nvAccelCopyTailNext(slot, next);
+    if (!step) return false;
     if (slot->peerDeadline && nvAccelPeerRetry(slot, next)) return true;
     if (slot->extended) return false;
     unsigned delayUs = 200;
@@ -126,7 +158,7 @@ static void nvAccelRunCopyRetry(void *context, void *)
     bool contended = false;
     IOReturn result = kIOReturnNotReady;
     const uint64_t start = mach_absolute_time();
-    const bool late = start >= (slot->extended ? slot->peerDeadline : slot->deadline);
+    const bool late = start >= nvAccelCopyStopTime(slot);
     if (nvAccelCopyRetryEnabled() && !late &&
         nvAccelCopyRetryReady(slot) && nvAccelCopyRetryEnabled() &&
         a == NVAccel::gAccel && !a->isInactive() && !fb->isInactive() && !pipe->isInactive() &&
@@ -134,7 +166,8 @@ static void nvAccelRunCopyRetry(void *context, void *)
         fb->getProperty(NVRM_COPY_PRESENT_PROPERTY) == kOSBooleanTrue &&
         fb->getProperty(NVRM_COPY_PRESENT_VRAM_PROPERTY) == kOSBooleanTrue &&
         (!slot->extended || __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE) == 4) &&
-        (!slot->paced || mach_absolute_time() < (slot->extended ? slot->peerDeadline : slot->deadline))) {
+        (!slot->tailDeadline || __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE) == 5) &&
+        (!slot->paced || mach_absolute_time() < nvAccelCopyStopTime(slot))) {
         result = nvAccelPresentVramCopy(a, fb, s, nullptr, contended, resource, slot->epoch);
         if (contended) {
             if (++slot->attempts == 6) OSAddAtomic64(1, &gCntIopCopyDeep);
@@ -151,6 +184,7 @@ static void nvAccelRunCopyRetry(void *context, void *)
         OSAddAtomic64(1, &gCntIopOk);
         OSAddAtomic64(1, &gCntIopOkHead[head]);
         if (slot->attempts >= 6) OSAddAtomic64(1, &gCntIopCopyDeepOk);
+        if (slot->tailDeadline) OSAddAtomic64(1, &gCntIopCopyTailOk[head]);
         OSAddAtomic64(1, &gCntIopCopyRecovered);
         if (slot->extended) {
             OSAddAtomic64(1, &gCntIopCopyPeerOk);
@@ -159,15 +193,20 @@ static void nvAccelRunCopyRetry(void *context, void *)
     } else if (result == kIOReturnBusy) {
         OSAddAtomic64(1, &gCntIopCopyFbBusy);
         if (slot->extended) OSAddAtomic64(1, &gCntIopCopyPeerBusy);
+        if (slot->tailDeadline) OSAddAtomic64(1, &gCntIopCopyTailBusy[head]);
     } else {
         OSAddAtomic64(1, &gCntIopCopySkip);
-        if (contended || mach_absolute_time() >= (slot->extended ? slot->peerDeadline : slot->deadline)) {
+        if (contended || mach_absolute_time() >= nvAccelCopyStopTime(slot)) {
+            if (slot->tailDeadline) OSAddAtomic64(1, &gCntIopCopyTailExpired[head]);
             if (slot->extended) OSAddAtomic64(1, &gCntIopCopyPeerExpired);
             if (late) OSAddAtomic64(1, slot->attempts ? &gCntIopCopyRearmLate : &gCntIopCopyFirstLate);
-            else if (contended && slot->attempts == 12) OSAddAtomic64(1, &gCntIopCopyLimit);
+            else if (contended && slot->attempts == (slot->tailDeadline ? 14u : 12u)) OSAddAtomic64(1, &gCntIopCopyLimit);
             else OSAddAtomic64(1, &gCntIopCopyDeadline);
             OSAddAtomic64(1, &gCntIopCopyExpired);
-        } else OSAddAtomic64(1, &gCntIopCopyRejected);
+        } else {
+            if (slot->tailDeadline) OSAddAtomic64(1, &gCntIopCopyTailCancelled[head]);
+            OSAddAtomic64(1, &gCntIopCopyRejected);
+        }
     }
     slot->accel = nullptr;
     slot->fb = nullptr;
@@ -220,7 +259,9 @@ static bool nvAccelDeferCopy(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, uns
     slot->plannedUs = 0;
     slot->waitForGpu = pending;
     const int mode = __atomic_load_n(&gIopCopyRetry, __ATOMIC_ACQUIRE);
-    slot->paced = !waitForGpu && (mode == 3 || mode == 4);
+    slot->paced = !waitForGpu && (mode == 3 || mode == 4 || mode == 5);
+    slot->tailAllowed = slot->paced && mode == 5 && head < 2;
+    slot->tailDeadline = 0;
     slot->extended = false;
     slot->peerDeadline = 0;
     if (slot->paced && mode == 4) clock_interval_to_deadline(12000, kMicrosecondScale, &slot->peerDeadline);

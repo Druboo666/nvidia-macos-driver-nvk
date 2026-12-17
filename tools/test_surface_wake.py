@@ -13,6 +13,7 @@ def verify_copy_sysctls(source):
     end=source.index('#endif',begin)
     region=source[begin:end]
     expected={f'nvaccel_iop_copy_peer{k}' for k in ('','_ok','_late_ok','_busy','_expired','_check')}
+    expected.update(f'nvaccel_iop_copy_tail{k}_h{h}' for k in ('','_ok','_busy','_expired','_cancelled') for h in (0,1))
     assert expected.issubset(names)
     for name in set(names)-{'nvaccel_iop_copy_skip','nvaccel_iop_copy_us','nvaccel_iop_copy_unwritten'}:
         call=f'sysctl_register_oid(&sysctl__debug_{name});'
@@ -27,6 +28,16 @@ for suffix in ('','_ok','_late_ok','_busy','_expired','_check'):
             continue
         raise AssertionError(entry)
 print('PASS copy retry OID registration with twelve missing and duplicate controls')
+for suffix in ('','_ok','_busy','_expired','_cancelled'):
+    for h in (0,1):
+        entry=f'sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail{suffix}_h{h});'
+        for replacement in ('',entry+entry):
+            try:
+                verify_copy_sysctls(s.replace(entry,replacement))
+            except AssertionError:
+                continue
+            raise AssertionError(entry)
+print('PASS ten tail counter registrations and twenty negative controls')
 declarations=s[s.index('static int gSurfGpuOn ='):s.index('static IOLock *gSurfTransitionLock;')]
 pieces=['static bool nvSurfOtherSleeping(','static void nvSurfPendOverflowReapLocked()', 'static void nvSurfPendOverflowAddLocked(', 'static bool nvSurfPendOverflowRemoveLocked(', 'static bool nvSurfMarkIf(', 'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{','static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS\n{']
 operations='\n'.join(method(s,k) for k in pieces)

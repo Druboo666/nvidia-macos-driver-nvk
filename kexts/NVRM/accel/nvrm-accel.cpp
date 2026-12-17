@@ -1968,16 +1968,31 @@ NVACCEL_CNT(nvaccel_iop_l10r,         gCntIopL10r,        "frames narrowed from 
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
 static SInt64 gCntIopCopySkip;
 #if defined(NM_TAHOE) && !defined(NMX_ACCEL) && defined(NVACCEL_BUFFERED_RETRY_DEFAULT)
-static_assert(NVACCEL_BUFFERED_RETRY_DEFAULT >= 0 && NVACCEL_BUFFERED_RETRY_DEFAULT <= 3);
+static_assert((NVACCEL_BUFFERED_RETRY_DEFAULT >= 0 && NVACCEL_BUFFERED_RETRY_DEFAULT <= 3) || NVACCEL_BUFFERED_RETRY_DEFAULT == 5);
 static int gIopCopyRetry = NVACCEL_BUFFERED_RETRY_DEFAULT;
 #else
 static int gIopCopyRetry;
 #endif
 static SInt64 gCntIopCopyGpuDeferred, gCntIopCopyFbBusy;
+static SInt64 gCntIopCopyTail[2];
+static SInt64 gCntIopCopyTailOk[2];
+static SInt64 gCntIopCopyTailBusy[2];
+static SInt64 gCntIopCopyTailExpired[2];
+static SInt64 gCntIopCopyTailCancelled[2];
 static SInt64 gCntIopCopyPeerCheck, gCntIopCopyPeer, gCntIopCopyPeerOk, gCntIopCopyPeerLateOk, gCntIopCopyPeerBusy, gCntIopCopyPeerExpired;
 static SInt64 gCntIopCopyFirstLate, gCntIopCopyRearmLate, gCntIopCopyLimit, gCntIopCopyDeep, gCntIopCopyDeepOk, gCntIopCopyDeadline, gCntIopCopyRearms;
 static SInt64 gCntIopCopyDeferred, gCntIopCopyRecovered, gCntIopCopyExpired, gCntIopCopyRejected, gCntIopCopyOverlap;
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "0 = synchronous, 1 = retry contended VRAM copies, 2 = also defer pending GPU waits, 3 = pace late lock retries within the original deadline, 4 = space the last three attempts across a concurrent GPU wait");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_retry, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyRetry, 0, "0 = synchronous, 1 = retry contended VRAM copies, 2 = also defer pending GPU waits, 3 = pace late lock retries within the original deadline, 4 = space the last three attempts across a concurrent GPU wait, 5 = at most two extra callbacks after twelve misses on heads 0 and 1 within six milliseconds");
+NVACCEL_CNT(nvaccel_iop_copy_tail_h0, gCntIopCopyTail[0], "Contended display copies admitted after twelve lock misses on head 0");
+NVACCEL_CNT(nvaccel_iop_copy_tail_h1, gCntIopCopyTail[1], "Contended display copies admitted after twelve lock misses on head 1");
+NVACCEL_CNT(nvaccel_iop_copy_tail_ok_h0, gCntIopCopyTailOk[0], "Copies accepted from an additional callback on head 0");
+NVACCEL_CNT(nvaccel_iop_copy_tail_ok_h1, gCntIopCopyTailOk[1], "Copies accepted from an additional callback on head 1");
+NVACCEL_CNT(nvaccel_iop_copy_tail_busy_h0, gCntIopCopyTailBusy[0], "Additional callbacks refused as framebuffer busy on head 0");
+NVACCEL_CNT(nvaccel_iop_copy_tail_busy_h1, gCntIopCopyTailBusy[1], "Additional callbacks refused as framebuffer busy on head 1");
+NVACCEL_CNT(nvaccel_iop_copy_tail_expired_h0, gCntIopCopyTailExpired[0], "Additional callbacks exhausting their budget on head 0");
+NVACCEL_CNT(nvaccel_iop_copy_tail_expired_h1, gCntIopCopyTailExpired[1], "Additional callbacks exhausting their budget on head 1");
+NVACCEL_CNT(nvaccel_iop_copy_tail_cancelled_h0, gCntIopCopyTailCancelled[0], "Additional callbacks invalidated before copy on head 0");
+NVACCEL_CNT(nvaccel_iop_copy_tail_cancelled_h1, gCntIopCopyTailCancelled[1], "Additional callbacks invalidated before copy on head 1");
 NVACCEL_CNT(nvaccel_iop_copy_peer_check, gCntIopCopyPeerCheck, "copies reaching the concurrent GPU waiter check");
 NVACCEL_CNT(nvaccel_iop_copy_peer, gCntIopCopyPeer, "contended copies extended while another surface has a GPU waiter");
 NVACCEL_CNT(nvaccel_iop_copy_peer_ok, gCntIopCopyPeerOk, "extended copies accepted by the framebuffer");
@@ -2956,6 +2971,16 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deep_ok);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_deadline);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_rearms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_h1);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_ok_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_ok_h1);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_busy_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_busy_h1);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_expired_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_expired_h1);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_cancelled_h0);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_tail_cancelled_h1);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_check);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_peer_ok);
