@@ -123,6 +123,13 @@ static inline bool nvrmT2751UTrimRaster(const Detail &d)
 }
 
 template <class Detail>
+static inline bool nvrmT2751UReferenceTiming(const Detail &d)
+{
+    return nvrmT2751UTrimRaster(d) && d.minPixelClock == d.maxPixelClock &&
+           (d.minPixelClock == d.pixelClock || d.minPixelClock == kT2751UClock60);
+}
+
+template <class Detail>
 static inline bool nvrmT2751UMeasuredVbl(Detail &d)
 {
     if (!nvrmT2751UTrimRaster(d) || d.minPixelClock != d.pixelClock ||

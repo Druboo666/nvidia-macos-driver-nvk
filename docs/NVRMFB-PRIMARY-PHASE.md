@@ -28,3 +28,11 @@ The calibrated T2751U clock can appear as a measured minimum and maximum of 5332
 Use `debug.nvrmfb_vbl_phase_reference_source_h0` as a current value. Values are 0 for inactive, 1 for a nonmatching sink or inactive trim, 2 for an incompatible display state, 3 for an incompatible active raster and 4 for an incompatible boot or detailed timing. The eligible sources are 5 for boot timing, 6 for normalized timing and 7 for the calibrated record.
 
 Use `debug.nvrmfb_vbl_phase_reference_ready_h0` as a counter delta. It counts isolated checks with an available period. The comparisons require a usable previous delivery in addition to that period. A ready clock alone does not prove that two deliveries were compared or that a delivery was held.
+
+## Boot timing adopted without a modeset
+
+When the detailed timing list arrives after boot, the active raster can be assigned a detailed mode ID without a mode change. The normal same-mode path then succeeds without calling the switch that fills the current timing cache. The display can already report a calibrated clock while the phase comparison has no timing record.
+
+Only the opted-in primary with the active trimmed T2751U mode can seed an empty current record during this transition. This requires the exact current raster, matching timing limits, an unscaled boot entry, and the normal current-mode checks. The secondary, already populated records and unrelated modes are unchanged. There is no extra lookup on the frame path.
+
+Run `python3 -B tools/test_vbl_boot_alias.py` for both the calibrated and normalized clock representations. The test replays the production boot alias selection, timing lookup and reference decision, including a negative control that omits the cache assignment. It verifies that the mode list and the requested KMS timing remain unchanged.

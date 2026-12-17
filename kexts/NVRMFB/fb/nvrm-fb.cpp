@@ -3846,9 +3846,7 @@ uint64_t NVRMNVDAFramebuffer::vblReferencePeriodAbs(int *source) const
     if (source) *source = 4;
     if (fCurId == kModeId) {
         if (fBootW && !nvrmT2751UTiming(fBootMode.timings, true, true)) return 0;
-    } else if (!nvrmT2751UTrimRaster(fCurDT) ||
-               fCurDT.minPixelClock != fCurDT.maxPixelClock ||
-               (fCurDT.minPixelClock != fCurDT.pixelClock && fCurDT.minPixelClock != kT2751UClock60)) return 0;
+    } else if (!nvrmT2751UReferenceTiming(fCurDT)) return 0;
     if (source) *source = fCurId == kModeId ? 5 : (fCurDT.minPixelClock == fCurDT.pixelClock ? 6 : 7);
     uint64_t ticks = 0;
     const uint64_t pixels = (uint64_t)fMode.timings.hTotal * fMode.timings.vTotal;
@@ -5824,6 +5822,12 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
             if (!dtIsBootRaster(d)) continue;
             FBLOG("setDetailedTimings: boot raster %ux%u@%u is dt 0x%x -- that is the current mode now (no modeset)",
                   fBootW, fBootH, (fBootMode.timings.refreshRate + 500) / 1000, d.detailedTimingModeID);
+#if defined(NVRMFB_VBL_REQUESTS) && defined(NVRMFB_VBL_PRIMARY_GUARD) && NVRMFB_VBL_PRIMARY_GUARD && defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60 && defined(NVRMFB_T2751U_VBL_CALIBRATION) && NVRMFB_T2751U_VBL_CALIBRATION
+            if (fCurId == kModeId && !fCurDT.pixelClock && !fHead && !fIndex && fT2751UAttempted &&
+                fT2751UActive && fT2751UTrimmed && !fVrrOn && !fSurActive && !fHdrActive &&
+                nvrmT2751UReferenceTiming(d) && dtIsCurrent(d))
+                fCurDT = d;
+#endif
             fCurId = (IODisplayModeID)d.detailedTimingModeID; fBootInDT = true;
             break;
         }
