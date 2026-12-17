@@ -40,6 +40,7 @@
 #define NVRM_SS_KERNEL_ABI 1
 #include "../nvrm_surfshare_abi.h"
 #include "../nvrm_utilization_abi.h"
+#include "nvaccel_vram_temperature.h"
 class NVMemoryMap;
 static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
                                            unsigned long long len, unsigned long long align);
@@ -330,6 +331,9 @@ public:
     int                 fTempC      = 0;
     UInt32              fTempFails  = 0;
     bool                fTempLogged = false;
+    bool                fGA102Memory = false;
+    UInt8               fMemoryC = 0;
+    UInt8               fPublishedMemoryC = 0;
     // RM queries can sleep waiting for firmware. Keep them off the graphics work loop;
     // the temperature timer only copies the most recent result into the registry.
     IOWorkLoop         *fUtilLoop = nullptr;
@@ -950,6 +954,10 @@ public:
     // helper process are involved: that is the whole point of doing it here.
     void startTemperature() {
         if (fTempTimer || !fPCI) return;
+#ifndef NMX_ACCEL
+        const UInt32 pciID = fPCI->configRead32(0);
+        fGA102Memory = nvGA102MemorySupported(pciID & 0xffffu, pciID >> 16);
+#endif
         IOWorkLoop *wl = getWorkLoop();
         if (!wl) { ALOG("temperature: no work loop -- no temperature will be published"); return; }
         fTempTimer = IOTimerEventSource::timerEventSource(this, &NVAccel::tempTimerFired);
@@ -970,6 +978,27 @@ public:
         }
         if (fTempMap) { fTempMap->release(); fTempMap = nullptr; }
         fTempRegs = nullptr;
+        if (fGA102Memory) {
+            fMemoryC = 0;
+            publishMemoryTemperature();
+        }
+    }
+
+    void publishMemoryTemperature() {
+        if (fPublishedMemoryC == fMemoryC) return;
+        if (!fMemoryC) {
+            removeProperty("NVRMVRAMTemperatureC");
+            removeProperty("NVRMVRAMTemperatureSource");
+        } else {
+            if (!fPublishedMemoryC && !setProperty("NVRMVRAMTemperatureSource", "ga102-bar0-e2a8")) return;
+            if (!setProperty("NVRMVRAMTemperatureC", (unsigned long long)fMemoryC, 32)) {
+                removeProperty("NVRMVRAMTemperatureC");
+                removeProperty("NVRMVRAMTemperatureSource");
+                fPublishedMemoryC = 0;
+                return;
+            }
+        }
+        fPublishedMemoryC = fMemoryC;
     }
 
     static void tempTimerFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -984,6 +1013,7 @@ public:
     }
 
     void sampleTemperature() {
+        fMemoryC = 0;
         if (!fTempRegs) {
             fTempMap = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, 0);
             if (!fTempMap) { ALOG("temperature: BAR0 map FAILED -- giving up"); return; }
@@ -1003,6 +1033,11 @@ public:
         fTempFails = 0;
         if (!fTempLogged) { fTempLogged = true; ALOG("temperature: first reading raw=0x%08x -> %u C", raw, val); }
         fTempC = (int)val;
+        if (fGA102Memory && fTempMap && fPCI) {
+            fMemoryC = static_cast<UInt8>(nvReadMemoryTemperature(fGA102Memory,
+                !isInactive() && !fPCI->isInactive(), fTempMap->getLength(),
+                [this](unsigned off) { return fTempRegs[off / sizeof(UInt32)]; }));
+        }
     }
 
     void startUtilization() {
@@ -1091,6 +1126,7 @@ public:
     // Read-copy-modify-write: the family keeps 70-odd keys in this dictionary and replaces it
     // wholesale every 0.25-2 s, so the copy is taken from whatever is in it at this moment.
     void publishStatistics() {
+        if (fGA102Memory) publishMemoryTemperature();
         OSObject *property = copyProperty("PerformanceStatistics");
         OSDictionary *cur = OSDynamicCast(OSDictionary, property);
         OSDictionary *d = cur ? OSDynamicCast(OSDictionary, cur->copyCollection()) : nullptr;
@@ -1101,6 +1137,12 @@ public:
             if (n) { d->setObject("Temperature(C)", n); n->release(); }
         }
 #ifndef NMX_ACCEL
+        if (fGA102Memory) {
+            const char *key = "GPU Memory Temperature(C)";
+            OSNumber *value = fMemoryC ? OSNumber::withNumber((unsigned long long)fMemoryC, 32) : nullptr;
+            if (!value || !d->setObject(key, value)) d->removeObject(key);
+            if (value) value->release();
+        }
         NVRMUtilization sample = {};
         bool valid = false;
         if (fUtilLock) {
