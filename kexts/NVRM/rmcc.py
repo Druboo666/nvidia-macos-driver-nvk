@@ -14,6 +14,7 @@ toks[toks.index("arch/nvalloc/unix/src/osapi.c")] = src
 for i, t in enumerate(toks):
     if t == "-o": toks[i + 1] = out
     if t in ("-MF", "-MT"): toks[i + 1] = out + ".d"
+toks.append("-ffile-prefix-map=" + os.path.dirname(src) + "=driver")
 r = subprocess.run(toks, cwd=rm, capture_output=True, text=True)
 sys.stderr.write(r.stderr[-6000:])
 sys.exit(r.returncode)
