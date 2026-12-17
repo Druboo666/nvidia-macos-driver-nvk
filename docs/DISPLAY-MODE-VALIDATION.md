@@ -24,3 +24,9 @@ bash build/fb_build.sh kexts "$OUT"
 ```
 
 A successful build and isolated AuxKC link do not validate physical mode changes. Test high refresh, DSC, HDR, scaled and rotated modes, hotplug and wake on compatible hardware with a working recovery path before deployment.
+
+## Checking both display changes together
+
+Run `python3 -B tools/verify_nvrmfb_display.py --ogkm "$OGKM"` with a pristine NVIDIA 620.70.06 checkout. The command requires all 37 scripts. It supplies the external tree for the DVI and vblank restoration fixtures and enables sanitizer coverage for the display pool. The original ten display mode checks must be enabled in the main test runner. Any missing script, exclusion, skipped test or failure fails this run.
+
+The same set exercises EDID override application, the optional T2751U timing and clock report, requested vblank delivery and display block replenishment. Neither a personal EDID nor a boot argument is needed for the offline fixtures. General builds retain the default clock and callback policy.
