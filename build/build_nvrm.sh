@@ -79,6 +79,8 @@ OBJS+=("$OUT/nvrm_pageoff.o")
 # The notebook TGP control also needs RM-internal GPU headers and matching definitions.
 OGKM="$OGKM" python3 -B "$HERE/../kexts/NVRM/rmcc.py" "$SRC/nvrm_pmgr.c" "$OUT/nvrm_pmgr.o" 2>"$OUT/pmgr.err" || { echo "STOP: nvrm_pmgr.c did not compile"; tail "$OUT/pmgr.err"; exit 1; }
 OBJS+=("$OUT/nvrm_pmgr.o")
+OGKM="$OGKM" python3 -B "$HERE/../kexts/NVRM/rmcc.py" "$SRC/nvrm_telemetry.c" "$OUT/nvrm_telemetry.o" 2>"$OUT/telemetry.err" || { tail "$OUT/telemetry.err"; exit 1; }
+OBJS+=("$OUT/nvrm_telemetry.o")
 # The console continuation uses RM's matched KernelBus layout.
 OGKM="$OGKM" python3 -B "$HERE/../kexts/NVRM/rmcc.py" "$SRC/nvrm_bar1state.c" "$OUT/nvrm_bar1state.o" 2>"$OUT/bar1state.err" || { echo "STOP: nvrm_bar1state.c did not compile"; tail "$OUT/bar1state.err"; exit 1; }
 OBJS+=("$OUT/nvrm_bar1state.o")

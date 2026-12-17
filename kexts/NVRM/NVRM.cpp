@@ -9,6 +9,7 @@
 #include "nv-xnu.h"
 #include "nvrm_power.h"
 #include "nvrm_utilization.h"
+#include "nvrm_telemetry.h"
 #include "nvrm_bar_limits.h"
 #include "nvrm_aspm.h"
 #include "nvrm_rebar_facts.h"
@@ -237,6 +238,10 @@ private:
     IOLock      *fEdpBacklightLock = nullptr;
     IOLock      *fUtilizationLock = nullptr;
     void        *fUtilizationState = nullptr;
+    void        *fTelemetryState = nullptr;
+    uint64_t     fTelemetryRetryAfter = 0;
+    unsigned     fTelemetrySlowRun = 0;
+    bool         fTelemetryDisabled = false;
     volatile SInt32 fUtilizationStopping = 0;
     uint64_t     fUtilizationRetryAfter = 0;
     unsigned     fUtilizationSlowRun = 0;
@@ -2261,7 +2266,7 @@ void NVRM::stop(IOService *provider)
     if (fUtilizationLock) {
         IOLockLock(fUtilizationLock);
         OSCompareAndSwap(0, 1, &fUtilizationStopping);
-        const bool haveState = fUtilizationState != nullptr;
+        const bool haveState = fUtilizationState != nullptr || fTelemetryState != nullptr;
         IOLockUnlock(fUtilizationLock);
         if (haveState) {
             // Match the query lock order: PM admission, then the state lock.
@@ -2269,7 +2274,10 @@ void NVRM::stop(IOService *provider)
             // contract; it must not send an RM free to a GPU still in standby.
             NvXnuPmUse pmUse;
             IOLockLock(fUtilizationLock);
-            if (pmUse.allowed()) nvrm_free_utilization(&fUtilizationState);
+            if (pmUse.allowed()) {
+                nvrm_free_telemetry(&fTelemetryState);
+                nvrm_free_utilization(&fUtilizationState);
+            }
             IOLockUnlock(fUtilizationLock);
         }
     }
@@ -3103,6 +3111,35 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
             setProperty("nvrm-console-copier", "finished");
         }
         return kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo(NVRM_TELEMETRY_FN)) {
+        auto *sample = static_cast<NVRMTelemetry *>(p1);
+        if (!sample || sample->version != NVRM_TELEMETRY_ABI_VERSION) return kIOReturnBadArgument;
+        sample->validMask = 0;
+        if (!fUtilizationLock || isInactive()) return kIOReturnNotReady;
+        int counted = 0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        IOLockLock(fUtilizationLock);
+        const uint64_t start = mach_absolute_time();
+        const bool ready = !fTelemetryDisabled && !OSAddAtomic(0, &fUtilizationStopping) &&
+            !isInactive() && fAdapter && fPassDone >= 2 && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning &&
+            start >= fUtilizationRetryAfter && start >= fTelemetryRetryAfter;
+        bool ok = false;
+        if (ready) {
+            ok = nvrm_query_telemetry(&fNv, fPmCycles, &fTelemetryState, sample) == NV_OK;
+            uint64_t elapsedNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsedNs);
+            fTelemetrySlowRun = elapsedNs > kUtilSlowNs ? fTelemetrySlowRun + 1 : 0;
+            if (elapsedNs >= kUtilStopNs || fTelemetrySlowRun >= kUtilSlowLimit)
+                fTelemetryDisabled = true;
+            else if (!ok || fTelemetrySlowRun)
+                clock_interval_to_deadline(kUtilRetrySeconds, kSecondScale, &fTelemetryRetryAfter);
+            else
+                fTelemetryRetryAfter = 0;
+        }
+        IOLockUnlock(fUtilizationLock);
+        nv_xnu_pm_exit(counted);
+        return ok ? kIOReturnSuccess : (ready ? kIOReturnIOError : kIOReturnNotReady);
     }
     if (fn && fn->isEqualTo(NVRM_UTILIZATION_FN)) {
         NVRMUtilization *sample = (NVRMUtilization *)p1;
