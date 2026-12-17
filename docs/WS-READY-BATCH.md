@@ -23,6 +23,17 @@ backings fall back to the existing worker. Each predecessor is limited to
 four inspected copy inputs. Submission runs outside the class lock.
 The original code still controls scheduled delivery, readback and completion.
 
+One further three-command case applies to two reservations on the
+waiting queue. Both predecessors have already submitted. Exactly one
+predecessor requires a driver-owned managed shadow. The tail has one
+shared input between 1 and 2 MiB that needs a full host refresh, with
+a single committed use. Its input span, destination and the earlier
+shadow must be disjoint. The existing allocation checks run in both
+directions. Storage with texture views, untracked mappings, a second
+copying predecessor or uncertain ownership remains on the worker path.
+Use the GPU fixture with arguments `"$PLUGIN" 512 3 0 0 distinct` to check
+the two input generations and the callbacks on both queues.
+
 The debug log emits `NVMTL ready batch accepted=` on first acceptance and
 every 512 acceptances when compositor wait tracing is enabled. The depth
 includes the current command. Missing messages alone cannot determine

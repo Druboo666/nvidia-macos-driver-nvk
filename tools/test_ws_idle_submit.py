@@ -26,7 +26,7 @@ static unsigned logged;
 static void acceptLog(const char *format, ...) { if (strstr(format, "event=ws_idle_submit ")) ++logged; }
 static uint64_t nvmtl_global_trace_id(id cb) { return (uint64_t)(uintptr_t)(__bridge const void *)cb; }
 #define os_log_with_type(channel,level,...) acceptLog(__VA_ARGS__)
-enum { MTLCommandBufferStatusCommitted = 2, MTLStorageModeManaged = 1 };
+enum { MTLCommandBufferStatusCommitted = 2, MTLStorageModeManaged = 1, MTLStorageModeShared = 0 };
 typedef struct {
     dispatch_queue_t order;
     dispatch_block_t batch;
@@ -103,10 +103,13 @@ typedef struct {
     void *buf,*mem,*map,*pool;
     size_t size,alloc,poff,moff;
     int imported,placed,sparse,bind_lost;
+    void *lost_mem;
 } nvk_buffer;
 @interface NVMTLBuffer : NSObject {
 @public void *_swc,*_hostPtr,*_heap,*_subHeap; NSUInteger _hostLen,_storage;
 nvk_buffer _shadow,_b;
+int _gpuRefs;
+BOOL _aliased,_texSeen;
 }
 @end
 @implementation NVMTLBuffer @end
@@ -219,7 +222,7 @@ int main(void) {
     assert(nvmtl_ws_select_submit_option("applevtd") && releasedVtd==1);
 
     unsigned acceptedPeers=0;
-    for(int pass=0;pass<13;pass++) for(int arm=0;arm<204;arm++)@autoreleasepool{
+    for(int pass=0;pass<13;pass++) for(int arm=0;arm<244;arm++)@autoreleasepool{
         if(pass>=3) {
             const int selected = pass==8 ? 94 : (pass==7 || pass>=11) ? 92 : 35;
             if(arm!=selected) continue;
@@ -378,7 +381,7 @@ int main(void) {
                     prev->_nextSubmit = 1;
                     prior->queueSubmitted = prior->claimed = YES;
                     prior->copyInputs = p->copyInputs = @[b];
-                    int depth = arm == 193 || arm == 194 || arm == 196 ? 5 : arm == 195 ? 6 : 4;
+                    int depth = arm >= 204 ? 3 : arm == 193 || arm == 194 || arm == 196 ? 5 : arm == 195 ? 6 : 4;
                     int peers = arm == 194 ? 2 : arm == 196 ? 1 : 0;
                     for (int i = 2; i < depth; ++i) {
                         NVMTLCommandBuffer *entry = [NVMTLCommandBuffer new];
@@ -403,6 +406,60 @@ int main(void) {
                     if (arm == 201) p->waitEvent = @1;
                     if (arm == 202) p->signalEvent = @1;
                     if (arm == 203) late = YES;
+                    if (arm >= 204) {
+                        NVMTLCommandBuffer *sibling = nvmtl_pending_buffers[0];
+                        NVMTLSubmissionPart *sib = sibling->_parts.firstObject;
+                        NVMTLBuffer *other=[NVMTLBuffer new];
+                        other->_b.buf=(void *)2;
+                        other->_b.mem=(void *)24;
+                        other->_b.map=(void *)0x500000;
+                        other->_b.size=other->_hostLen=1179648;
+                        other->_hostPtr=(void *)0x200000;
+                        other->_gpuRefs=1;
+                        p->copyInputs=@[other];
+                        switch (arm) {
+                            case 204:break;
+                            case 205:[nvmtl_pending_buffers exchangeObjectAtIndex:0 withObjectAtIndex:1];break;
+                            case 206:sib->copyInputs=@[b];prior->copyInputs=nil;break;
+                            case 207:other->_hostPtr=(void *)0x5000;break;
+                            case 208:other->_hostPtr=(void *)0x4fff;break;
+                            case 209:other->_b.map=(void *)0x4f00;break;
+                            case 210:other->_hostPtr=(void *)0x500001;break;
+                            case 211:other->_hostPtr=NULL;break;
+                            case 212:other->_b.map=NULL;break;
+                            case 213:other->_shadow.mem=(void *)11;break;
+                            case 214:other->_storage=MTLStorageModeManaged;break;
+                            case 215:other->_b.buf=b->_b.buf;break;
+                            case 216:other->_b.mem=b->_shadow.mem;break;
+                            case 217:other->_hostLen--;break;
+                            case 218:other->_hostLen=other->_b.size=(1u<<20)-1;break;
+                            case 219:other->_hostLen=other->_b.size=(2u<<20)+1;break;
+                            case 220:other->_hostPtr=(void *)(UINTPTR_MAX-1);break;
+                            case 221:other->_b.map=(void *)(UINTPTR_MAX-8);break;
+                            case 222:other->_gpuRefs=2;break;
+                            case 223:other->_gpuRefs=0;break;
+                            case 224:other->_texSeen=YES;break;
+                            case 225:other->_aliased=YES;break;
+                            case 226:other->_swc=(void *)1;break;
+                            case 227:other->_heap=(void *)1;break;
+                            case 228:other->_subHeap=(void *)2;break;
+                            case 229:other->_b.sparse=1;break;
+                            case 230:other->_b.bind_lost=1;break;
+                            case 231:other->_b.imported=1;break;
+                            case 232:b->_shadow.imported=1;break;
+                            case 233:b->_shadow.lost_mem=(void *)1;break;
+                            case 234:b->_hostPtr=(void *)1;break;
+                            case 235:b->_texSeen=YES;break;
+                            case 236:b->_aliased=YES;break;
+                            case 237:sib->copyInputs=@[b];break;
+                            case 238:rb->buffer=nil;break;
+                            case 239:ra->buffer=cb;break;
+                            case 240:batchAllowed=NO;break;
+                            case 241:sib->waitEvent=@1;break;
+                            case 242:prior->queueSubmitted=NO;break;
+                            case 243:prev->_partsRetiring=YES;break;
+                        }
+                    }
                 } else if (arm>=182) {
                     for (int j=0;j<2;++j) {
                         NVMTLCommandBuffer *older=[NVMTLCommandBuffer new];
@@ -566,7 +623,8 @@ int main(void) {
         @try{[cb nvmtlSubmitWithEvents];}
         @catch(NSException *e){assert([e.name isEqual:@"test"]);threw=YES;}
         assert(threw==raiseError);
-        const BOOL batched = arm==92 || arm==98 || arm==112 || arm==113 || arm==117 || arm==137 || arm==138 || arm==145;
+        const BOOL distinct = arm>=204 && arm<=207;
+        const BOOL batched = distinct || arm==92 || arm==98 || arm==112 || arm==113 || arm==117 || arm==137 || arm==138 || arm==145;
         const BOOL paired = (arm>=152 && arm<=154) || arm==182;
         assert(peerCalls==(unsigned)(paired || (arm>=177 && arm<=181)));
         assert(peerMarks==(unsigned)(paired || arm==181));
@@ -577,7 +635,7 @@ int main(void) {
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(immediate == (unsigned)(arm >= 192 && arm <= 194));
         assert(directCalls==(unsigned)expected);
-        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4 || pass==6 || pass==7));
+        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4 || pass==6 || pass==7 || (distinct && pass==2)));
         if(handoffOffered) {
             assert(peerHandoff && observedOverlap && expected && !peerCalls && handoffOffered==1);
             ++acceptedPeers;
@@ -592,7 +650,8 @@ int main(void) {
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
-    assert(acceptedPeers==3);
+    assert(acceptedPeers==7);
+    puts("PASS 120 distinct third-command checks, overlapping host spans, allocation ownership, lifetimes, dependencies and reservations");
     puts("PASS 36 contended schedule checks, queue membership, signal, policy and depth exclusions");
     puts("PASS fourth command with no copies or checked disjoint input, alias, policy and deeper exclusions");
     puts("PASS eligible paired callback handoff and fallback exclusions");

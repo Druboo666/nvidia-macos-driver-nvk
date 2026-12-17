@@ -1683,14 +1683,19 @@ static BOOL nvmtl_ws_managed_disjoint(NVMTLBuffer *incoming, NVMTLBuffer *other)
     return YES;
 }
 
-static BOOL nvmtl_ws_managed_input(NVMTLSubmissionPart *first, NSUInteger count) {
-    if (first->copyInputs.count != 1) return NO;
-    NVMTLBuffer *incoming = first->copyInputs.firstObject;
+static BOOL nvmtl_ws_managed_backing(NVMTLBuffer *incoming) {
     if (!incoming || incoming->_storage != MTLStorageModeManaged || incoming->_hostPtr ||
         incoming->_swc || incoming->_heap || incoming->_subHeap || !incoming->_shadow.map ||
         incoming->_b.map || !nvmtl_ws_known_buffer(&incoming->_b) ||
         !nvmtl_ws_known_buffer(&incoming->_shadow) ||
         !nvmtl_ws_separate_buffers(&incoming->_b, &incoming->_shadow)) return NO;
+    return YES;
+}
+
+static BOOL nvmtl_ws_managed_input(NVMTLSubmissionPart *first, NSUInteger count) {
+    if (first->copyInputs.count != 1) return NO;
+    NVMTLBuffer *incoming = first->copyInputs.firstObject;
+    if (!nvmtl_ws_managed_backing(incoming)) return NO;
     for (NSUInteger i = 0; i + 1 < count; ++i) {
         NVMTLCommandBuffer *earlier = nvmtl_pending_buffers[i];
         NVMTLSubmissionPart *p = earlier->_parts.firstObject;
@@ -1704,6 +1709,35 @@ static BOOL nvmtl_ws_managed_input(NVMTLSubmissionPart *first, NSUInteger count)
 static BOOL nvmtl_ws_owns_reservation(NVMTLCommandBuffer *cb) {
     NVMTLQueueReservation *slot = cb->_reservation;
     return [slot isKindOfClass:[NVMTLQueueReservation class]] && slot->buffer == cb;
+}
+
+static BOOL nvmtl_ws_distinct_third(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first) {
+    if (first->copyInputs.count != 1 || !nvmtl_ws_owns_reservation(current) ||
+        nvmtl_pending_buffers.count != 3 || current->_queue->_reservations.count != 2) return NO;
+    NVMTLBuffer *host = first->copyInputs.firstObject;
+    if (!host || host->_storage != MTLStorageModeShared || host->_swc || host->_heap || host->_subHeap ||
+        host->_shadow.map || host->_shadow.buf || host->_shadow.mem || host->_shadow.size ||
+        __atomic_load_n(&host->_texSeen, __ATOMIC_ACQUIRE) || host->_aliased || host->_b.lost_mem || !nvmtl_ws_known_buffer(&host->_b) ||
+        __atomic_load_n(&host->_gpuRefs, __ATOMIC_ACQUIRE) != 1) return NO;
+    const size_t n = host->_hostLen;
+    const uintptr_t a = (uintptr_t)host->_hostPtr, b = (uintptr_t)host->_b.map;
+    if (n < (1u << 20) || n > (2u << 20) || n != host->_b.size || !a || !b ||
+        a > UINTPTR_MAX - n || b > UINTPTR_MAX - n || (a < b + n && b < a + n)) return NO;
+    BOOL checked = NO;
+    for (NSUInteger i = 0; i < 2; ++i) {
+        NVMTLCommandBuffer *prev = nvmtl_pending_buffers[i];
+        if (!prev->_queue || prev->_nextSubmit != 1 || prev->_executionDone || prev->_cbError ||
+            (prev->_queue == current->_queue && !nvmtl_ws_owns_reservation(prev))) return NO;
+        NVMTLSubmissionPart *part = prev->_parts.firstObject;
+        if (!part->copyInputs.count) continue;
+        if (checked || part->copyInputs.count != 1) return NO;
+        NVMTLBuffer *prior = part->copyInputs.firstObject;
+        if (!nvmtl_ws_managed_backing(prior) || __atomic_load_n(&prior->_texSeen, __ATOMIC_ACQUIRE) ||
+            prior->_aliased || prior->_b.lost_mem || prior->_shadow.lost_mem ||
+            !nvmtl_ws_managed_disjoint(prior, host)) return NO;
+        checked = YES;
+    }
+    return checked;
 }
 
 static BOOL nvmtl_ws_reserved_wait_locked(NVMTLCommandBuffer *current, NSUInteger count, NSUInteger reserved) {
@@ -1773,7 +1807,8 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
     }
     if (count <= 4 && (!earlierCopies || !first->copyInputs.count)) return YES;
     if (!batch || count > nvmtl_gsub_cap() || !atomic_load(&gsub_inflight)) return NO;
-    if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count)) return NO;
+    if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count) &&
+        (!assisted || !nvmtl_ws_distinct_third(current, first))) return NO;
     *used = YES;
     return YES;
 }
