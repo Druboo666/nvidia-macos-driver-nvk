@@ -15,7 +15,11 @@ from test_support import method
 embedded = (ROOT / 'plugin/NVMTLEmbedded.m').read_text()
 backend = (ROOT / 'plugin/nvmtl_vk.c').read_text()
 bind = method(embedded, 'void nvmtl_bind_embedded(')
-bind = bind[:bind.index('    extern int nvmtl_vk_emb_same')] + '    slow_path++;\n}\n'
+assert '_bindingMetadataEmpty' in bind and '_bindingFixedCount' in bind
+assert 'nvmtl_resolve_embedded(cb, set, fn, bufAt, offAt);' in bind
+start = embedded.index(bind) + len(bind)
+resolve = method(embedded[start:], 'static __attribute__((noinline)) void nvmtl_resolve_embedded(')
+bind = resolve[:resolve.index('    extern int nvmtl_vk_emb_same')] + '    slow_path++;\n}\n' + bind
 dictionary = method(embedded, 'void nvmtl_bind_embedded_enc(')
 restore = '\n'.join(method(backend, name) for name in (
     'static int nvmtl_sampler_restore_on(', 'int nvmtl_vk_bind_parked_sampler(',
