@@ -904,11 +904,17 @@ static unsigned nvmtl_conf_forget_inherited(void)
       unsetenv("NVMTL_CONF_SET"); }
     return forgot;
 }
-static void nvmtl_conf_read_file(unsigned forgot)
+#include <errno.h>
+#include "nvmtl_vtd_defaults.h"
+static int nvmtl_conf_read_file(unsigned forgot)
 {
     char recbuf[2048]; size_t recn = 0; recbuf[0] = 0;
     FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
-    if (!f) { if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot); return; }
+    if (!f) {
+        const int missing = errno == ENOENT;
+        if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot);
+        return missing;
+    }
     char line[512];
     unsigned took = 0;
     // The last line for a key wins: the installer keeps the user's own block ("my settings, kept on update") at the end
@@ -939,6 +945,7 @@ static void nvmtl_conf_read_file(unsigned forgot)
             took++;
             if (nFromFile < 64 && strlen(key) < sizeof fromFile[0]) strcpy(fromFile[nFromFile++], key); }
     }
+    const int complete = !ferror(f);
     fclose(f);
     // NVMTL_CONF_SET records the values this file set, as they stand after every line, so a child process forgets
     // exactly these (an override recorded at its first value would no longer match and be kept as if user-set)
@@ -949,6 +956,23 @@ static void nvmtl_conf_read_file(unsigned forgot)
     }
     if (recn) setenv("NVMTL_CONF_SET", recbuf, 1);
     if (took || forgot) nvlog("conf: %u knob(s) read from /Library/GPUBundles/nvmtl/nvrm610.conf, %u inherited conf knob(s) forgotten first (the environment still wins)", took, forgot);
+    return complete;
+}
+
+static int nvmtl_vtd_service_at_launch(void)
+{
+    CFMutableDictionaryRef match = IOServiceMatching("AppleVTD");
+    if (!match) return -1;
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS || !it) {
+        if (it) IOObjectRelease(it);
+        return -1;
+    }
+    io_service_t service = IOIteratorNext(it);
+    const int status = service ? 1 : IOIteratorIsValid(it) ? 0 : -1;
+    if (service) IOObjectRelease(service);
+    IOObjectRelease(it);
+    return status;
 }
 // Which profile keys the user set: in this process's kept environment before the conf file was read (bit i = knob i),
 // or in the user's block of the conf file.
@@ -1000,7 +1024,14 @@ static void nvmtl_conf_settle(void)
     const nvmtl_app_profile *p = nvmtl_app_profile_for(me, bid, getenv("NVMTL_APP_PROFILE"));
     nvmtl_profile_ctx ctx = { p, 0 };
     for (unsigned i = 0; p && i < p->nknobs && i < 64; i++) if (getenv(p->knobs[i].key)) ctx.envBits |= 1ull << i;
-    nvmtl_conf_read_file(forgot);
+    const int readable = nvmtl_conf_read_file(forgot);
+    if (me && !strcmp(me, "WindowServer")) {
+        const int service = nvmtl_vtd_service_at_launch();
+        const nvmtl_vtd_defaults policy = nvmtl_vtd_automatic(me, readable, service);
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                         "NVMTL_VTD_AUTO_V1 service=%{public}d readable=%{public}d configured=%{public}u supplied=%{public}u",
+                         service, readable, policy.configured, policy.supplied);
+    }
     nvmtl_os_version_override(me, bid);
     if (p && !nvmtl_app_profile_for(me, bid, getenv("NVMTL_APP_PROFILE"))) {
         nvlog("profile: %s: off (NVMTL_APP_PROFILE=0)", me);
