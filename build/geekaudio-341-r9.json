@@ -26,11 +26,11 @@
     "NVMTL_WS_FIRST_USE": "WindowServer",
     "NVMTL_WS_COMPACT_RESOURCES": "WindowServer"
   },
-  "runtime_source": "ec0e062931a377319c6e17a8fd33364ee7b36cd6",
+  "runtime_source": "7b228a9154c0c6048ce3955b14abb3dbec28e8f7",
   "components": {
     "NVRM": {
-      "uuid": "7EAAA817-252E-3281-91F1-6A54B42A6A79",
-      "sha256": "e1c6d9f79bfda66ce50ee24b34059bf383558b703727ad73474f9c23696701cf"
+      "uuid": "41531A75-37B2-378F-AEF0-5493A2B424EF",
+      "sha256": "b3499d97ebe481fc7bb1bd86fb211165cff3011db637d9a61adfe0513d7d9189"
     },
     "NVRMFB": {
       "uuid": "DDA90677-39DC-39D0-BD56-6218742A018F",
@@ -67,5 +67,17 @@
     "NVMTL_WS_PEER_SCHEDULED",
     "NVMTL_WS_RESERVED_TAIL",
     "NVRM_EVENT_FENCE_SLEEP"
-  ]
+  ],
+  "rebuild": {
+    "previous_source": "dfc62360101bf678de1fe360f7e4891247e936b0",
+    "previous_archive_sha256": "5db0e458c78d4dc022d7bbf82ef6147dc3f6602df2c1b721a21f0eb247beea8a",
+    "pci_properties": [
+      "nvrm-bar1-mb",
+      "nvrm-bar1-firmware-mb",
+      "nvrm-rebar",
+      "nvrm-rebar-max-mb",
+      "nvrm-bar1-addr",
+      "nvrm-above-4g"
+    ]
+  }
 }

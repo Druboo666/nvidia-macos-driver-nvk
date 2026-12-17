@@ -6,6 +6,9 @@ Revision 9 builds on Revision 8 at `614f9e98` and retains HighDelay main
 `945ebefc`. See the [profile](../build/geekaudio-341-r9.json) and
 [measurements](GEEKAUDIO-R9.md). Preserve these behaviors across merges.
 
+* Keep the final BAR1 CPU physical base and the system-wide observation of
+  PCI routing above 4 GiB independent of ReBAR capability. Omit stale readings
+  on inconclusive observations and preserve BAR placement and power paths.
 * Select the eight [AppleVTD policies](VTD-AUTOMATIC.md) at WindowServer
   launch. Honor existing assignments and avoid persistence across child processes.
 * Keep queue ownership, ordering, alias checks, writable NoCopy bounds and

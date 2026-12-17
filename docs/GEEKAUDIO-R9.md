@@ -2,6 +2,19 @@
 
 [发布配置 / Build profile](../build/geekaudio-341-r9.json) · [修订 8 / Revision 8](GEEKAUDIO-R8.md) · [English](#english)
 
+## BAR1 地址与 Above 4G
+
+本次修订 9 更新补齐两项 PCI 读数。已安装早期修订 9 的用户需要重新下载完整包并更新驱动，重启后再读新字段。当前完整包以发布页的 SHA-256 为准。NVRM 的 UUID 为 `41531A75-37B2-378F-AEF0-5493A2B424EF`。
+
+| 所选 GPU 的 IOPCIDevice 属性 | 单位与含义 |
+| --- | --- |
+| `nvrm-bar1-addr` | BAR1 最终生效的 CPU 物理基址，64 位无符号字节地址。窗口无效时省略。 |
+| `nvrm-above-4g` | `yes` 表示至少一个有效 PCI 窗口的物理基址达到 4 GiB。`no` 表示完成扫描且只看到低地址。证据不足时省略。 |
+
+驱动先检查当前 GPU，再按需检查系统里其他活动 PCI 设备。使用未经过 IOMMU 转换的物理地址。结果描述驱动启动时能观察到的路由，无法据此判断 BIOS 菜单选项或显卡是否独占高地址。原有的接管前窗口、当前大小、ReBAR 状态与硬件上限独立记录。无 ReBAR 能力或读取失败也能提供有效的地址和路由证据。
+
+仅增加遥测。BAR 分配、窗口缩放、DMA、休眠唤醒与显示策略保持不变。下文播放记录来自同版初次构建。此次新 NVRM 在两条分支通过优化和地址与未定义行为检查构建的 77 项 BAR1 与 16 项地址及路由检查，分别通过独立的辅助内核集合链接验证。
+
 ## AppleVTD 自动优化
 
 WindowServer 启动时，Metal 插件读取 AppleVTD 服务和驱动配置。检测到服务时，为缺失的七个 Metal 选项和一个 NVK 栅栏选项提供条件值 `applevtd`。服务缺失、查询失败或配置文件无法读取时不自动补充。保留显式设置，包括关闭、原有用户覆盖和进程限定。检测不会改写配置、固件或启动项。可在 NVControl 2.1.5 中统一选择自动或关闭。启动记录表示配置选择，具体提交仍须满足输入范围、依赖与队列条件。[策略表与测试](VTD-AUTOMATIC.md)
@@ -30,6 +43,16 @@ RTX 3080 10 GiB，Intel macOS 26.7.4，AppleVTD 已启用。主屏 3840 × 2160 
 下载完整包 `nvidia-macos-driver-3.4.1-nvk.tar.gz`。保留可启动的旧驱动和恢复入口，按[安装指南](COMBINED-INSTALL.md)核对前置条件。校验后解压，运行 `pkgroot/Install.command`，保存工作并整机重启，然后运行 `pkgroot/Verify.command`。若无法进入桌面，按[恢复步骤](COMBINED-INSTALL.md#recovery-removal)移除。可选 NMXAudio 首次安装默认关闭，保留安装器管理的既有选择。
 
 ## English
+
+This Revision 9 refresh adds two readings on the selected GPU's PCI provider.
+`nvrm-bar1-addr` is the final 64-bit CPU physical base in bytes when available.
+`nvrm-above-4g` reports whether the driver observed a physical PCI aperture
+at or above 4 GiB on the system. A complete low-only scan reports `no`.
+Inconclusive readings are omitted. This observation is independent of the
+firmware menu and of the ReBAR capability. Earlier Revision 9 users can
+download the updated archive, install it and reboot for these readings.
+Only the NVRM payload and package metadata changed. Playback results below
+come from the first Revision 9 build.
 
 At WindowServer startup the Metal plugin checks AppleVTD and supplies conditional defaults for seven Metal settings and one NVK fence setting. Existing overrides take precedence. A missing service, failed query or unreadable configuration suppresses automatic additions. The selection does not change boot entries or firmware. [Policy and tests](VTD-AUTOMATIC.md)
 
