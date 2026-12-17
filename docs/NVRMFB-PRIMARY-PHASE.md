@@ -20,3 +20,11 @@ Read the deltas of the following counters over the same time span as the existin
 - `debug.nvrmfb_vbl_phase_reference_extra_h0` counts late callbacks identified only by that comparison. This is a subset of the phase late count. In observe mode the callback is still delivered.
 
 Run `python3 -B tools/test_vbl_reference.py` for the clock eligibility checks and `python3 -B tools/test_vblank_requests.py` for sparse intervals and lifecycle checks. The simulated edge histories around recorded callback intervals are synthetic. A hit in this test does not prove the same sequence happened on the display.
+
+## Confirming the active clock
+
+The calibrated T2751U clock can appear as a measured minimum and maximum of 533280000 Hz paired with a 533278000 Hz pixel clock. The phase reference accepts this pair and the equivalent normalized pair where both limits equal the requested clock. A different pair, an asymmetric range or a mismatched raster cannot select the calibrated period. This change only reads the timing and leaves the KMS request and clock record intact.
+
+Use `debug.nvrmfb_vbl_phase_reference_source_h0` as a current value. Values are 0 for inactive, 1 for a nonmatching sink or inactive trim, 2 for an incompatible display state, 3 for an incompatible active raster and 4 for an incompatible boot or detailed timing. The eligible sources are 5 for boot timing, 6 for normalized timing and 7 for the calibrated record.
+
+Use `debug.nvrmfb_vbl_phase_reference_ready_h0` as a counter delta. It counts isolated checks with an available period. The comparisons require a usable previous delivery in addition to that period. A ready clock alone does not prove that two deliveries were compared or that a delivery was held.

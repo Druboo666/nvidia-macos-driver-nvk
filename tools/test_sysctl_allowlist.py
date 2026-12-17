@@ -104,7 +104,13 @@ for head in (0, 1):
         arm(name + " is a read-only counter", flags == ["CTLFLAG_RD | CTLFLAG_LOCKED"] and
             contents.count("SYSCTL_QUAD(_debug, OID_AUTO, " + name + ",") == 1 and
             contents.count("sysctl_register_oid(&sysctl__debug_" + name + ");") == 1)
-for field, storage in (("checks", "referenceChecks"), ("extra", "referenceExtra")):
+source_key = "nvrmfb_vbl_phase_reference_source_h0"
+source_flags = [m.group(2).split(",") for m in DECL.finditer(contents) if m.group(1) == source_key]
+arm("primary reference source is a read-only value", len(source_flags) == 1 and
+    source_flags[0][0].strip() == "CTLFLAG_RD | CTLFLAG_LOCKED" and source_flags[0][1].strip() == "&gVblReferenceSource" and
+    contents.count("SYSCTL_INT(_debug, OID_AUTO, " + source_key + ",") == 1 and
+    contents.count("sysctl_register_oid(&sysctl__debug_" + source_key + ");") == 1)
+for field, storage in (("ready", "referenceReady"), ("checks", "referenceChecks"), ("extra", "referenceExtra")):
     name = "nvrmfb_vbl_phase_reference_" + field + "_h0"
     decls = [m.group(2).split(",") for m in DECL.finditer(contents) if m.group(1) == name]
     arm(name + " is a read-only primary counter", len(decls) == 1 and

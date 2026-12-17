@@ -350,6 +350,7 @@ static void sparseDelivery()
         const bool compare = !head && calibrated && policy != V::Off && z.cycles < 16384;
         const bool late = compare && z.phase > int64_t(observed / 32) && z.phase < int64_t(observed / 2);
         const bool held = late && policy == V::Guard;
+        assert(gVblRequests[head].referenceReady - before.referenceReady == int(!head && calibrated && policy != V::Off));
         assert(gVblRequests[head].referenceChecks - before.referenceChecks == int(compare));
         assert(gVblRequests[head].referenceExtra - before.referenceExtra == int(late));
         assert(gVblRequests[head].phaseLate - before.phaseLate == int(late));
@@ -513,6 +514,7 @@ static void phaseGuard()
 
 int main()
 {
+    assert(gVblReferenceSource == 0);
     startup();
     deferred();
     phaseGuard();
