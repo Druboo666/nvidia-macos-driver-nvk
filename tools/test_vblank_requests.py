@@ -21,7 +21,7 @@ assert 'const bool hwLive = me->fHwVblLast' in src
 assert 'me->scheduleCall(me->fHwVblCall, 0, traceActive, traceTick, traceCount);' in src
 assert 'fVblTimer, me->fVblNext' in src
 assert src.count('sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_mask);')==1
-assert 'static int gVblPhaseMask = 0;' in src
+assert 'static int gVblPhaseMask = NvrmVblPhase::startupMask(NVRMFB_VBL_REQUESTS);' in src
 assert 'fVblPhase.edge(phase,' in src and 'fVblPhase.delivery(phase,' in src
 assert 'me->fOwnsHead && !me->fVrrOn' in src
 assert '__atomic_store_n(&me->fVblPhasePeriod, stablePeriod,' in src
@@ -34,7 +34,15 @@ with TemporaryDirectory() as t:
     (temp/'vbl_registration.inc').write_text(src[first:last])
     (temp/'vbl_schedule.inc').write_text(src[schedule:finish])
     exe=temp/'requests'
-    subprocess.run(['clang++','-std=c++17','-O2','-Wall','-Wextra','-Werror',
-                    '-fsanitize=address,undefined','-fno-sanitize-recover=all',
-                    '-I',t,str(root/'tools/test_vblank_requests.cpp'),'-o',str(exe)],check=True)
-    subprocess.run([str(exe)],check=True,timeout=20)
+    build=['clang++','-std=c++17','-O2','-Wall','-Wextra','-Werror',
+           '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+           '-I',t,str(root/'tools/test_vblank_requests.cpp'),'-o',str(exe)]
+    for flag in (None, 0, 1):
+        args=[] if flag is None else [f'-DNVRMFB_VBL_PRIMARY_GUARD={flag}']
+        subprocess.run([*build,*args],check=True)
+        subprocess.run([str(exe)],check=True,timeout=20)
+    for value in (-1,2,3,4):
+        result=subprocess.run([*build,f'-DNVRMFB_VBL_PRIMARY_GUARD={value}'],
+                              capture_output=True,text=True,timeout=30)
+        assert result.returncode and 'NVRMFB_VBL_PRIMARY_GUARD must be 0 or 1' in result.stderr
+    print('PASS default, disabled, primary and four invalid startup modes')

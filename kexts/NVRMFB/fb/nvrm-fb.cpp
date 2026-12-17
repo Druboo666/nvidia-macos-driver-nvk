@@ -3831,7 +3831,7 @@ uint64_t NVRMNVDAFramebuffer::vblPeriodAbs()
 #if defined(NVRMFB_VBL_REQUESTS)
 static int gVblRequestMask = NVRMFB_VBL_REQUESTS;
 static int gVblQueueMask = 0;
-static int gVblPhaseMask = 0;
+static int gVblPhaseMask = NvrmVblPhase::startupMask(NVRMFB_VBL_REQUESTS);
 struct NvrmVblStats {
     SInt64 enables, disables, forwarded, masked, skipped, unarmed;
     SInt64 phaseChecks, phaseLate, phaseDeferred;

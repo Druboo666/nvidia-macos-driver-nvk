@@ -4,6 +4,17 @@
 struct NvrmVblPhase {
     enum Mode : unsigned { Off, Observe, Guard };
     enum Verdict : unsigned { Pass, Timely, WouldDefer, Defer };
+    static constexpr int startupMask(int requests) {
+#if defined(NVRMFB_VBL_PRIMARY_GUARD)
+        static_assert(NVRMFB_VBL_PRIMARY_GUARD == 0 || NVRMFB_VBL_PRIMARY_GUARD == 1,
+                      "NVRMFB_VBL_PRIMARY_GUARD must be 0 or 1");
+        return NVRMFB_VBL_PRIMARY_GUARD && (requests == 1 || requests == 3) ? 1 : 0;
+#else
+        (void)requests;
+        return 0;
+#endif
+    }
+
     static Mode mode(int mask, unsigned head) {
         if (mask < 0 || mask > 15 || head > 1) return Off;
         const unsigned flags = (static_cast<unsigned>(mask) >> head) & 5u;

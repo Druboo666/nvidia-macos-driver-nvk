@@ -247,6 +247,62 @@ static void deferred()
     gVblQueueMask=0;
     printf("PASS %u queue and request combinations, deferred re-arm, pending merge, tracing, timer, teardown\n",cases);
 }
+static void startup()
+{
+    using V = NvrmVblPhase;
+#if defined(NVRMFB_VBL_PRIMARY_GUARD) && NVRMFB_VBL_PRIMARY_GUARD
+    constexpr int expected = 1;
+#else
+    constexpr int expected = 0;
+#endif
+    static_assert(V::startupMask(3) == expected && V::startupMask(1) == expected);
+    static_assert(!V::startupMask(0) && !V::startupMask(2) && !V::startupMask(-1) && !V::startupMask(5));
+    assert(gVblPhaseMask == expected);
+    assert(V::mode(gVblPhaseMask, 1) == V::Off);
+    assert(V::mode(gVblPhaseMask, 0) == (expected ? V::Guard : V::Off));
+    unsigned cases = 0;
+    for (unsigned h : {0u, 1u}) for (uint64_t lag : {490593ull, 685479ull, 3939667ull, 4222438ull, 4518713ull})
+    for (bool worker : {false, true}) for (bool disable : {false, true}) {
+        NVRMNVDAFramebuffer fb;
+        OSObject target;
+        Listener v = {&fb, &target, nullptr, 0, 0};
+        const uint64_t period = h ? 13333333 : 16666666;
+        fb.fVblPhasePeriod = period;
+        fb.fHead = h;
+        gVblPhaseMask = expected;
+        const auto before = gVblRequests[h];
+        fb.install(callback, &target, &v, &v.handle);
+        assert(!fb.setInterruptState(v.handle, kDisabledInterruptState));
+        for (unsigned i = 0; i < 12; ++i) {
+            clockValue = (1200 + i) * period + (i % 5) * 1349;
+            fb.scheduleCall(&fb.hw, 0);
+            fb.fire();
+        }
+        assert(!v.calls && !fb.hw.pending);
+        assert(!fb.setInterruptState(v.handle, kEnabledInterruptState));
+        const uint64_t due = 1212 * period;
+        clockValue = due + (worker ? 0 : lag);
+        fb.scheduleCall(&fb.hw, 0);
+        clockValue = due + lag;
+        if (disable) gVblPhaseMask = 0;
+        fb.fire();
+        const bool deferred = expected && !h && !disable && lag > period / 32;
+        assert(v.calls == unsigned(!deferred));
+        assert(gVblRequests[h].phaseChecks - before.phaseChecks == int(expected && !h && !disable));
+        assert(gVblRequests[h].phaseLate - before.phaseLate == int(deferred));
+        assert(gVblRequests[h].phaseDeferred - before.phaseDeferred == int(deferred));
+        clockValue = due + period;
+        fb.scheduleCall(&fb.hw, 0);
+        fb.fire();
+        assert(v.calls == 1u + unsigned(!deferred));
+        assert(gVblRequests[h].forwarded - before.forwarded == v.calls);
+        assert(!fb.hw.pending && fb.refs == 1 && target.refs == 1 && !locked);
+        ++cases;
+    }
+    gVblPhaseMask = 0;
+    printf("PASS %u primary/secondary callback replays at boot policy %d\n", cases, expected);
+}
+
 static void phaseGuard()
 {
     using V = NvrmVblPhase;
@@ -354,6 +410,7 @@ static void phaseGuard()
 
 int main()
 {
+    startup();
     deferred();
     phaseGuard();
     OSObject target;

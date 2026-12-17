@@ -22,7 +22,7 @@ DISPLAY_CONTROL_REVIEW = {
     "nvaccel_iop_copy_retry": "Privileged bounded retry selector. Unknown values disable deferral.",
     "nvaccel_surface_wake_scope": "Privileged wake grouping. Only 1 selects keyed waits. Both wait sets can be woken.",
     "nvrmfb_vbl_queue_mask": "Privileged deferral filter for requested VBL heads only. Disabled at boot, invalid masks preserve normal delivery.",
-    "nvrmfb_vbl_phase_mask": "Privileged per-head phase policy. Off at boot. Invalid or conflicting selections fail open to normal callback delivery.",
+    "nvrmfb_vbl_phase_mask": "Privileged per-head phase policy. Only a primary guard build can arm head zero at startup. Invalid or conflicting selections fail open to normal callback delivery.",
     "nvrmfb_vbl_request_mask": "Privileged callback mask for the first two heads. Values outside 0 through 3 do not mask callbacks.",
 }
 WRITABLE = set(DISPLAY_CONTROL_REVIEW) | {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
@@ -90,7 +90,10 @@ for control in DISPLAY_CONTROL_REVIEW:
     arm(control + " cannot become user writable", bool(problems(
         'SYSCTL_INT(_debug, OID_AUTO, ' + control + ', CTLFLAG_RW | CTLFLAG_ANYBODY, &value, 0, "");')))
 arm("hardware VBL filtering starts disabled", contents.count("static int gVblQueueMask = 0;") == 1)
-arm("hardware VBL phase check starts disabled", contents.count("static int gVblPhaseMask = 0;") == 1)
+header = (ROOT / "kexts/NVRMFB/fb/nvrmfb_vbl_phase.h").read_text()
+arm("hardware VBL phase check has a disabled fallback", "#else\n        (void)requests;\n        return 0;\n#endif" in header and
+    "return NVRMFB_VBL_PRIMARY_GUARD && (requests == 1 || requests == 3) ? 1 : 0;" in header)
+arm("hardware VBL phase check uses the approved startup policy", contents.count("static int gVblPhaseMask = NvrmVblPhase::startupMask(NVRMFB_VBL_REQUESTS);") == 1)
 arm("nvrmfb_vbl_phase_mask is tied to the approved storage", any(
     m.group(1) == "nvrmfb_vbl_phase_mask" and m.group(2).partition(",")[2].partition(",")[0].strip() == "&gVblPhaseMask"
     for m in DECL.finditer(contents)))
