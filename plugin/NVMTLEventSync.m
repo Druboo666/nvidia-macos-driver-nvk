@@ -1711,10 +1711,7 @@ static BOOL nvmtl_ws_owns_reservation(NVMTLCommandBuffer *cb) {
     return [slot isKindOfClass:[NVMTLQueueReservation class]] && slot->buffer == cb;
 }
 
-static BOOL nvmtl_ws_distinct_third(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first) {
-    if (first->copyInputs.count != 1 || !nvmtl_ws_owns_reservation(current) ||
-        nvmtl_pending_buffers.count != 3 || current->_queue->_reservations.count != 2) return NO;
-    NVMTLBuffer *host = first->copyInputs.firstObject;
+static BOOL nvmtl_ws_host_copy(NVMTLBuffer *host) {
     if (!host || host->_storage != MTLStorageModeShared || host->_swc || host->_heap || host->_subHeap ||
         host->_shadow.map || host->_shadow.buf || host->_shadow.mem || host->_shadow.size ||
         __atomic_load_n(&host->_texSeen, __ATOMIC_ACQUIRE) || host->_aliased || host->_b.lost_mem || !nvmtl_ws_known_buffer(&host->_b) ||
@@ -1723,6 +1720,14 @@ static BOOL nvmtl_ws_distinct_third(NVMTLCommandBuffer *current, NVMTLSubmission
     const uintptr_t a = (uintptr_t)host->_hostPtr, b = (uintptr_t)host->_b.map;
     if (n < (1u << 20) || n > (2u << 20) || n != host->_b.size || !a || !b ||
         a > UINTPTR_MAX - n || b > UINTPTR_MAX - n || (a < b + n && b < a + n)) return NO;
+    return YES;
+}
+
+static BOOL nvmtl_ws_distinct_third(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first) {
+    if (first->copyInputs.count != 1 || !nvmtl_ws_owns_reservation(current) ||
+        nvmtl_pending_buffers.count != 3 || current->_queue->_reservations.count != 2) return NO;
+    NVMTLBuffer *host = first->copyInputs.firstObject;
+    if (!nvmtl_ws_host_copy(host)) return NO;
     BOOL checked = NO;
     for (NSUInteger i = 0; i < 2; ++i) {
         NVMTLCommandBuffer *prev = nvmtl_pending_buffers[i];
@@ -1740,6 +1745,62 @@ static BOOL nvmtl_ws_distinct_third(NVMTLCommandBuffer *current, NVMTLSubmission
     return checked;
 }
 
+enum {
+    NVMTL_MIX_NONE, NVMTL_MIX_READY, NVMTL_MIX_ORDER, NVMTL_MIX_COUNT,
+    NVMTL_MIX_HOST, NVMTL_MIX_MANAGED, NVMTL_MIX_CURRENT_ALIAS, NVMTL_MIX_PRIOR,
+    NVMTL_MIX_PRIOR_ALIAS, NVMTL_MIX_HOST_LIVE, NVMTL_MIX_MANAGED_LIVE
+};
+
+static BOOL nvmtl_ws_plain_managed(NVMTLBuffer *b) {
+    return nvmtl_ws_managed_backing(b) && !__atomic_load_n(&b->_texSeen, __ATOMIC_ACQUIRE) &&
+        !b->_aliased && !b->_b.lost_mem && !b->_shadow.lost_mem;
+}
+
+static unsigned nvmtl_ws_mixed_result(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first,
+                                        NSUInteger count, NSUInteger reservations) {
+    if ((count != 3 && count != 4) || reservations != 2) return NVMTL_MIX_NONE;
+    if (!nvmtl_ws_owns_reservation(current)) return NVMTL_MIX_ORDER;
+    if (first->copyInputs.count < 2 || first->copyInputs.count > 4) return NVMTL_MIX_COUNT;
+    __unsafe_unretained NVMTLBuffer *host = nil;
+    __unsafe_unretained NVMTLBuffer *managed[3] = { nil, nil, nil };
+    unsigned used = 0;
+    for (NVMTLBuffer *b in first->copyInputs) {
+        if (b->_hostPtr) {
+            if (host) return NVMTL_MIX_COUNT;
+            if (__atomic_load_n(&b->_gpuRefs, __ATOMIC_ACQUIRE) != 1) return NVMTL_MIX_HOST_LIVE;
+            if (!nvmtl_ws_host_copy(b)) return NVMTL_MIX_HOST;
+            host = b;
+        } else {
+            if (used >= 3) return NVMTL_MIX_COUNT;
+            if (!nvmtl_ws_plain_managed(b)) return NVMTL_MIX_MANAGED;
+            if (__atomic_load_n(&b->_gpuRefs, __ATOMIC_ACQUIRE) != 1) return NVMTL_MIX_MANAGED_LIVE;
+            managed[used++] = b;
+        }
+    }
+    if (!host || !used) return NVMTL_MIX_COUNT;
+    for (unsigned i = 0; i < used; ++i) {
+        if (!nvmtl_ws_managed_disjoint(managed[i], host)) return NVMTL_MIX_CURRENT_ALIAS;
+        for (unsigned j = 0; j < i; ++j)
+            if (!nvmtl_ws_managed_disjoint(managed[i], managed[j])) return NVMTL_MIX_CURRENT_ALIAS;
+    }
+    NSUInteger copies = 0;
+    for (NSUInteger i = 0; i + 1 < count; ++i) {
+        NVMTLCommandBuffer *prev = nvmtl_pending_buffers[i];
+        if (!prev->_queue || prev->_nextSubmit != 1 || prev->_executionDone || prev->_cbError ||
+            (prev->_queue == current->_queue && !nvmtl_ws_owns_reservation(prev))) return NVMTL_MIX_ORDER;
+        NVMTLSubmissionPart *p = prev->_parts.firstObject;
+        if (p->copyInputs.count > 4 - copies) return NVMTL_MIX_COUNT;
+        copies += p->copyInputs.count;
+        for (NVMTLBuffer *prior in p->copyInputs) {
+            if (!nvmtl_ws_plain_managed(prior)) return NVMTL_MIX_PRIOR;
+            if (!nvmtl_ws_managed_disjoint(prior, host)) return NVMTL_MIX_PRIOR_ALIAS;
+            for (unsigned j = 0; j < used; ++j)
+                if (!nvmtl_ws_managed_disjoint(managed[j], prior)) return NVMTL_MIX_PRIOR_ALIAS;
+        }
+    }
+    return copies ? NVMTL_MIX_READY : NVMTL_MIX_COUNT;
+}
+
 static BOOL nvmtl_ws_reserved_wait_locked(NVMTLCommandBuffer *current, NSUInteger count, NSUInteger reserved) {
     if (!((count == 4 && reserved == 2) || (count == 5 && (reserved == 2 || reserved == 4)))) return NO;
     if (!current->_queue || !current->_reservation || nvmtl_pending_buffers.lastObject != current) return NO;
@@ -1755,7 +1816,7 @@ static BOOL nvmtl_ws_reserved_wait_locked(NVMTLCommandBuffer *current, NSUIntege
     return position == reserved;
 }
 
-static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first, BOOL batch, BOOL *used, BOOL *assisted) {
+static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPart *first, BOOL batch, BOOL *used, BOOL *assisted, unsigned *mixed) {
     const NSUInteger count = nvmtl_pending_buffers.count;
     if (!nvmtl_ready_submit_allowed || !nvmtl_pumping || nvmtl_idle_submitting || count < 2 || count > (batch ? 6u : 4u) ||
         !nvmtl_commit_ahead_on() ||
@@ -1803,12 +1864,16 @@ static BOOL nvmtl_ws_ready_locked(NVMTLCommandBuffer *current, NVMTLSubmissionPa
         if (![predecessor nvmtlSubmitAheadBefore:1] || predecessor->_nextSubmit != 1 ||
             !prior->queueSubmitted || !prior->inflight || prior->aheadFailed) return NO;
         *assisted = YES;
-        return nvmtl_ws_ready_locked(current, first, batch, used, NULL);
+        return nvmtl_ws_ready_locked(current, first, batch, used, NULL, NULL);
     }
     if (count <= 4 && (!earlierCopies || !first->copyInputs.count)) return YES;
     if (!batch || count > nvmtl_gsub_cap() || !atomic_load(&gsub_inflight)) return NO;
-    if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count) &&
-        (!assisted || !nvmtl_ws_distinct_third(current, first))) return NO;
+    if (first->copyInputs.count > 1) {
+        if (!assisted || !mixed) return NO;
+        *mixed = nvmtl_ws_mixed_result(current, first, count, reservations.count);
+        if (*mixed != NVMTL_MIX_READY) return NO;
+    } else if (first->copyInputs.count && !nvmtl_ws_managed_input(first, count) &&
+               (!assisted || !nvmtl_ws_distinct_third(current, first))) return NO;
     *used = YES;
     return YES;
 }
@@ -1987,6 +2052,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
     unsigned flags = 0;
     const BOOL batch = requested && nvmtl_ready_submit_allowed && nvmtl_ws_batch_enabled();
     BOOL usedBatch = NO, assisted = NO, fourthReady = NO;
+    unsigned mixed = NVMTL_MIX_NONE;
     BOOL direct = NO, overlap = NO, followup = NO, expedite = NO;
     BOOL notified = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -2030,7 +2096,7 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
             }
             if (!(flags & unavailable)) {
                 if (first->signalEvent || first->signals.count) flags |= withSignal;
-                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first, batch, &usedBatch, &assisted)) {
+                if ((flags & busy) && !(flags & ~(busy | reserved)) && nvmtl_ws_ready_locked(self, first, batch, &usedBatch, &assisted, &mixed)) {
                     flags = (flags & ~(busy | reserved)) | readyPeer;
                     overlap = YES;
                     fourthReady = pending == 4 && reservations == 2 && batch && !assisted &&
@@ -2096,6 +2162,15 @@ static BOOL nvmtl_ws_take_followup(BOOL requested) {
         nvmtl_ws_last_submit = nvmtl_ws_submit_time();
     if (accepted && followup) nvmtl_ws_record_followup();
     if (accepted && usedBatch) nvmtl_ws_record_batch(pending);
+    if (mixed && measureIdle)
+        os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+            "event=ws_mixed_inputs pid=%{public}d cb=%{public}llx pending=%{public}llu decision=%{public}u accepted=%{public}d",
+            getpid(), nvmtl_global_trace_id(self), (unsigned long long)pending, mixed, (int)accepted);
+    if (mixed == NVMTL_MIX_READY && accepted && !nvmtl_ws_is_windowserver() && nvmtl_process_env_on()) {
+        static atomic_uint mixedSubmitted;
+        const unsigned n = atomic_fetch_add_explicit(&mixedSubmitted, 1, memory_order_relaxed) + 1;
+        if (n == 1 || !(n & 127u)) nvlog("distinct batch completed admission=%u depth=%lu", n, (unsigned long)pending);
+    }
     if (assisted) nvmtl_ws_record_predecessor(pending);
     if (notified && !nvmtl_ws_is_windowserver() && nvmtl_process_env_on()) {
         static atomic_uint submitted;

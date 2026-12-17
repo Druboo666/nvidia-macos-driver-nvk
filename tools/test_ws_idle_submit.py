@@ -222,7 +222,7 @@ int main(void) {
     assert(nvmtl_ws_select_submit_option("applevtd") && releasedVtd==1);
 
     unsigned acceptedPeers=0;
-    for(int pass=0;pass<13;pass++) for(int arm=0;arm<244;arm++)@autoreleasepool{
+    for(int pass=0;pass<13;pass++) for(int arm=0;arm<292;arm++)@autoreleasepool{
         if(pass>=3) {
             const int selected = pass==8 ? 94 : (pass==7 || pass>=11) ? 92 : 35;
             if(arm!=selected) continue;
@@ -381,7 +381,7 @@ int main(void) {
                     prev->_nextSubmit = 1;
                     prior->queueSubmitted = prior->claimed = YES;
                     prior->copyInputs = p->copyInputs = @[b];
-                    int depth = arm >= 204 ? 3 : arm == 193 || arm == 194 || arm == 196 ? 5 : arm == 195 ? 6 : 4;
+                    int depth = arm == 246 || arm == 247 ? 4 : arm >= 204 ? 3 : arm == 193 || arm == 194 || arm == 196 ? 5 : arm == 195 ? 6 : 4;
                     int peers = arm == 194 ? 2 : arm == 196 ? 1 : 0;
                     for (int i = 2; i < depth; ++i) {
                         NVMTLCommandBuffer *entry = [NVMTLCommandBuffer new];
@@ -417,6 +417,72 @@ int main(void) {
                         other->_hostPtr=(void *)0x200000;
                         other->_gpuRefs=1;
                         p->copyInputs=@[other];
+                        if (arm >= 244) {
+                            NVMTLBuffer *(^managed)(uintptr_t) = ^NVMTLBuffer *(uintptr_t slot) {
+                                NVMTLBuffer *x=[NVMTLBuffer new];
+                                x->_gpuRefs=1;
+                                x->_storage=MTLStorageModeManaged;
+                                x->_b.buf=(void *)(1000+slot*2);
+                                x->_shadow.buf=(void *)(1001+slot*2);
+                                x->_b.mem=(void *)(2000+slot*2);
+                                x->_shadow.mem=(void *)(2001+slot*2);
+                                x->_shadow.map=(void *)(0x1000000+slot*0x10000);
+                                x->_b.size=x->_shadow.size=4096;
+                                return x;
+                            };
+                            NVMTLBuffer *x=managed(0), *y=managed(1), *z=managed(2);
+                            p->copyInputs=@[x,other];
+                            switch (arm) {
+                                case 244:break;
+                                case 245:p->copyInputs=@[other,x];break;
+                                case 246:p->copyInputs=@[x,y,z,other];break;
+                                case 247:sib->copyInputs=@[managed(3),managed(4),managed(5)];break;
+                                case 248:p->copyInputs=@[y,x,other];break;
+                                case 249:[nvmtl_pending_buffers exchangeObjectAtIndex:0 withObjectAtIndex:1];break;
+                                case 250:other->_hostPtr=(void *)0x5000;break;
+                                case 251:x->_shadow.map=(void *)(0x200000+1179648);break;
+                                case 252:x->_shadow.map=(void *)(0x200000+1179647);break;
+                                case 253:x->_shadow.map=(void *)0x4fff;break;
+                                case 254:x->_shadow.buf=b->_b.buf;break;
+                                case 255:x->_b.mem=b->_shadow.mem;break;
+                                case 256:x->_b.buf=other->_b.buf;break;
+                                case 257:x->_b.mem=other->_b.mem;break;
+                                case 258:x->_b.mem=x->_shadow.mem;break;
+                                case 259:x->_b.lost_mem=(void *)1;break;
+                                case 260:x->_b.bind_lost=1;break;
+                                case 261:x->_shadow.map=(void *)(UINTPTR_MAX-8);break;
+                                case 262:x->_shadow.map=other->_b.map;break;
+                                case 263:x->_shadow.map=NULL;break;
+                                case 264:x->_shadow.imported=1;break;
+                                case 265:x->_b.sparse=1;break;
+                                case 266:x->_gpuRefs=2;break;
+                                case 267:x->_gpuRefs=0;break;
+                                case 268:x->_texSeen=YES;break;
+                                case 269:x->_aliased=YES;break;
+                                case 270:x->_heap=(void *)1;break;
+                                case 271:x->_swc=(void *)1;break;
+                                case 272:x->_subHeap=(void *)1;break;
+                                case 273:other->_gpuRefs=2;break;
+                                case 274:other->_b.imported=1;break;
+                                case 275:other->_hostPtr=b->_shadow.map;break;
+                                case 276:prior->copyInputs=@[x];break;
+                                case 277:prior->copyInputs=@[other];break;
+                                case 278:p->copyInputs=@[other,other];break;
+                                case 279:p->copyInputs=@[x,y];break;
+                                case 280:p->copyInputs=@[x,y,z,other,managed(3)];break;
+                                case 281:p->copyInputs=@[x,y,other];y->_b.buf=x->_shadow.buf;break;
+                                case 282:p->copyInputs=@[x,y,other];y->_shadow.map=x->_shadow.map;break;
+                                case 283:sib->copyInputs=@[managed(3),managed(4),managed(5),managed(6)];break;
+                                case 284:sib->copyInputs=@[y];y->_shadow.map=x->_shadow.map;break;
+                                case 285:rb->buffer=prev;break;
+                                case 286:ra->buffer=nil;break;
+                                case 287:batchAllowed=NO;break;
+                                case 288:prior->signalEvent=@1;break;
+                                case 289:p->signals=@[@1];break;
+                                case 290:sib->queueSubmitted=NO;break;
+                                case 291:prev->_commitMarking=YES;break;
+                            }
+                        }
                         switch (arm) {
                             case 204:break;
                             case 205:[nvmtl_pending_buffers exchangeObjectAtIndex:0 withObjectAtIndex:1];break;
@@ -624,7 +690,8 @@ int main(void) {
         @catch(NSException *e){assert([e.name isEqual:@"test"]);threw=YES;}
         assert(threw==raiseError);
         const BOOL distinct = arm>=204 && arm<=207;
-        const BOOL batched = distinct || arm==92 || arm==98 || arm==112 || arm==113 || arm==117 || arm==137 || arm==138 || arm==145;
+        const BOOL mixed = arm>=244 && arm<=251;
+        const BOOL batched = mixed || distinct || arm==92 || arm==98 || arm==112 || arm==113 || arm==117 || arm==137 || arm==138 || arm==145;
         const BOOL paired = (arm>=152 && arm<=154) || arm==182;
         assert(peerCalls==(unsigned)(paired || (arm>=177 && arm<=181)));
         assert(peerMarks==(unsigned)(paired || arm==181));
@@ -635,7 +702,7 @@ int main(void) {
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
         assert(immediate == (unsigned)(arm >= 192 && arm <= 194));
         assert(directCalls==(unsigned)expected);
-        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4 || pass==6 || pass==7 || (distinct && pass==2)));
+        assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4 || pass==6 || pass==7 || ((mixed || distinct) && pass==2)));
         if(handoffOffered) {
             assert(peerHandoff && observedOverlap && expected && !peerCalls && handoffOffered==1);
             ++acceptedPeers;
@@ -650,7 +717,8 @@ int main(void) {
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
-    assert(acceptedPeers==7);
+    assert(acceptedPeers==15);
+    puts("PASS 144 mixed input cases, disjoint current and earlier reservations, three and four pending, bounded fan-in");
     puts("PASS 120 distinct third-command checks, overlapping host spans, allocation ownership, lifetimes, dependencies and reservations");
     puts("PASS 36 contended schedule checks, queue membership, signal, policy and depth exclusions");
     puts("PASS fourth command with no copies or checked disjoint input, alias, policy and deeper exclusions");

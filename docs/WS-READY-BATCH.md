@@ -34,6 +34,27 @@ copying predecessor or uncertain ownership remains on the worker path.
 Use the GPU fixture with arguments `"$PLUGIN" 512 3 0 0 distinct` to check
 the two input generations and the callbacks on both queues.
 
+A mixed input batch can include one shared host source and one to
+three driver-owned managed buffers. This path applies at depths three
+and four with two reservations on the caller queue. All current inputs
+require a single committed use. Up to four earlier copy inputs are
+permitted across the submitted predecessors. Each must be a checked
+managed buffer. The caller checks for overlap between every current input
+and all earlier inputs, and between current inputs. Any uncertain backing
+or view keeps the worker path. The original host refresh, GPU queue,
+signals and completion processing are unchanged.
+
+The optional compositor trace emits `event=ws_mixed_inputs` with depth,
+decision and submission status. Decision 1 means the checks passed. Use
+`accepted=1` to establish that the caller submitted successfully. Other
+values indicate that the worker retained the request. Match the command
+identifier to the binding record before counting a video hit.
+
+Use `"$PLUGIN" 512 3 0 16667 mixed` and repeat at depth four to test
+separate inputs. Replace `mixed` with `alias` to exercise a shared shadow.
+The second command uses an ordinary commit. Every batch checks scheduling,
+completion and the output bytes of both sources.
+
 The debug log emits `NVMTL ready batch accepted=` on first acceptance and
 every 512 acceptances when compositor wait tracing is enabled. The depth
 includes the current command. Missing messages alone cannot determine
