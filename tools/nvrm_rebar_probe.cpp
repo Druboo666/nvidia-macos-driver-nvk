@@ -12,7 +12,7 @@ using UInt32 = unsigned int;
 using UInt64 = unsigned long long;
 constexpr unsigned NV_GPU_BAR_INDEX_REGS = 0, NV_GPU_BAR_INDEX_FB = 1, NV_GPU_BAR_INDEX_IMEM = 2;
 constexpr unsigned NV_GPU_NUM_BARS = 3, kIOReturnSuccess = 0;
-[[maybe_unused]] constexpr unsigned kIOMemoryMapperNone = 0;
+[[maybe_unused]] constexpr unsigned kIOMemoryMapperNone = 4;
 
 struct PE_Video { UInt64 v_baseAddr; };
 struct Platform {
@@ -21,11 +21,17 @@ struct Platform {
 static Platform *getPlatform() { static Platform p; return &p; }
 struct IODeviceMemory {
     UInt64 addr, length;
+    UInt64 translated = 0;
     UInt64 getLength() const { return length; }
-    UInt64 getPhysicalAddress() const { return addr; }
-    UInt64 getPhysicalSegment(unsigned, void *, unsigned) const { return addr; }
+    UInt64 getPhysicalAddress() const { return translated ? translated : addr; }
+    UInt64 getPhysicalSegment(unsigned, void *, unsigned flags) const { assert(flags == kIOMemoryMapperNone); return addr; }
 };
-struct PCI {
+struct OSObject {};
+#define OSDynamicCast(type, value) static_cast<type *>(value)
+struct PCI : OSObject {
+    bool inactive = false;
+    bool nullMemory = false;
+    bool isInactive() const { return inactive; }
     std::map<unsigned, unsigned> config;
     std::vector<unsigned> reads;
     std::map<std::string, UInt64> numbers;
@@ -47,13 +53,44 @@ struct PCI {
         return 0;
     }
     unsigned getDeviceMemoryCount() { return static_cast<unsigned>(memory.size()); }
-    IODeviceMemory *getDeviceMemoryWithIndex(unsigned i) { return &memory.at(i); }
+    IODeviceMemory *getDeviceMemoryWithIndex(unsigned i) { return nullMemory ? nullptr : &memory.at(i); }
     void setProperty(const char *key, UInt64 value, unsigned bits) {
         assert(bits == 64);
         numbers[key] = value;
     }
     void setProperty(const char *key, const char *value) { strings[key] = value; }
     void removeProperty(const char *key) { numbers.erase(key); strings.erase(key); }
+};
+using IOPCIDevice = PCI;
+struct OSDictionary {
+    int refs = 0;
+    void release() { assert(refs == 1); --refs; }
+};
+struct OSIterator : OSDictionary {
+    std::vector<PCI *> items;
+    unsigned cursor = 0;
+    bool valid = true;
+    bool isValid() const { return valid; }
+    OSObject *getNextObject() { return cursor < items.size() ? items[cursor++] : nullptr; }
+};
+static OSDictionary match;
+static OSIterator devices;
+static unsigned queries, failure;
+struct IOService {
+    static OSDictionary *serviceMatching(const char *name) {
+        assert(!strcmp(name, "IOPCIDevice"));
+        ++queries;
+        if (failure == 1) return nullptr;
+        ++match.refs;
+        return &match;
+    }
+    static OSIterator *getMatchingServices(OSDictionary *m) {
+        assert(m == &match && m->refs == 1);
+        if (failure == 2) return nullptr;
+        ++devices.refs;
+        devices.cursor = 0;
+        return &devices;
+    }
 };
 struct nv_state_t {
     struct { UInt8 offset; UInt64 cpu_address, size; } bars[NV_GPU_NUM_BARS];
@@ -107,12 +144,16 @@ int main() {
         gpu.publishBarFacts();
         assert(observations == pci.reads);
         assert(pci.numbers.at("nvrm-bar1-mb") == actual);
+        assert(pci.strings.at("nvrm-above-4g") == "yes");
+        assert(pci.numbers.count("nvrm-bar1-addr") == !!actual);
+        if (actual) assert(pci.numbers.at("nvrm-bar1-addr") == 0x7c00000000ULL);
+        assert(!queries);
         if (state) {
-            assert(pci.numbers.size() == 3 && pci.strings.size() == 1);
+            assert(pci.numbers.size() == 3u + !!actual && pci.strings.size() == 2);
             assert(pci.numbers.at("nvrm-bar1-firmware-mb") == original);
             assert(pci.numbers.at("nvrm-rebar-max-mb") == largest);
             assert(pci.strings.at("nvrm-rebar") == state);
-        } else assert(pci.numbers.size() == 1 && pci.strings.empty());
+        } else assert(pci.numbers.size() == 1u + !!actual && pci.strings.size() == 1);
         ++cases;
     };
     check({{0x100,0xbb010001},{0xbb0,0x10015},{0xbb4,0x7fc00},{0xbb8,0x621}},8192,64,16384,"off");
@@ -158,5 +199,58 @@ int main() {
         const UInt64 maximum=1ULL << k;
         check(entry(k,maximum),64,maximum,maximum,k>8?"on":"off");
     }
+    PCI other;
+    gpu.fRebar = {};
+    gpu.fNv = {};
+    const UInt64 edge = 1ULL << 32;
+    unsigned routes = 0;
+    auto route = [&](UInt64 base, UInt64 bytes, const char *expected, bool address, bool scan) {
+        gpu.fNv.bars[1] = {0x14,base,bytes};
+        pci.numbers["nvrm-bar1-addr"] = 99;
+        pci.strings["nvrm-above-4g"] = "old";
+        const unsigned previous = queries;
+        gpu.publishBarFacts();
+        assert(queries == previous + scan && !devices.refs && !match.refs);
+        if (expected) assert(pci.strings.at("nvrm-above-4g") == expected);
+        else assert(!pci.strings.count("nvrm-above-4g"));
+        assert(pci.numbers.count("nvrm-bar1-addr") == address);
+        if (address) assert(pci.numbers.at("nvrm-bar1-addr") == base);
+        assert(!pci.strings.count("nvrm-rebar"));
+        assert(other.numbers.empty() && other.strings.empty());
+        ++routes;
+    };
+    route(edge,0x1000,"yes",true,false);
+    route(edge - 0x1000,0x1000,"no",true,true);
+    route(0,0,nullptr,false,true);
+    route(~0ULL,4096,nullptr,false,true);
+    route(~0ULL - 31,64,nullptr,false,true);
+    route(edge,0,nullptr,false,true);
+    gpu.fNv.bars[2] = {0x1c,edge,0x4000};
+    route(0,0,"yes",false,false);
+    gpu.fNv.bars[2] = {};
+    devices.items = {&other};
+    other.memory = {{0x80000000,0x4000,edge}};
+    route(0x90000000,0x10000000,"no",true,true);
+    other.memory = {{edge,0x4000,0x80000000}};
+    route(0x90000000,0x10000000,"yes",true,true);
+    other.inactive = true;
+    route(0x90000000,0x10000000,"no",true,true);
+    other.inactive = false;
+    other.nullMemory = true;
+    route(0x90000000,0x10000000,nullptr,true,true);
+    other.nullMemory = false;
+    other.memory = {{0,4096}};
+    route(0x90000000,0x10000000,nullptr,true,true);
+    other.memory.push_back({edge,4096});
+    route(0x90000000,0x10000000,"yes",true,true);
+    other.memory.clear();
+    devices.valid = false;
+    route(0x90000000,0x10000000,nullptr,true,true);
+    devices.valid = true;
+    failure = 1;
+    route(0x90000000,0x10000000,nullptr,true,true);
+    failure = 2;
+    route(0x90000000,0x10000000,nullptr,true,true);
+    std::printf("PASS %u address and Above 4G observations, translated addresses and cleanup\n",routes);
     std::printf("PASS %u BAR1 observations, property presence, values and 64-bit widths\n",cases);
 }

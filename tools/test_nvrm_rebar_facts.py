@@ -15,6 +15,9 @@ def method(signature):
 place = method("bool NVRM::placeLargeBar1()")
 publish = method("void NVRM::publishBarFacts()")
 read = method("void NVRM::readBARs()")
+route = source[source.index("static bool nvrmBarRangeValid("):source.index("void NVRM::publishBarFacts()")]
+assert "getPhysicalAddress(" not in route and "kIOMemoryMapperNone" in route
+assert "configRead" not in route and "configWrite" not in route
 assert source.count("    publishBarFacts();") == 1
 assert "    fBar1Placed = bar1Placed;\n    readBARs();\n    publishBarFacts();" in source
 assert "fRebar = nvrmRebarEntry(" in place[:place.index("const UInt64 fwBar1Size")]
@@ -30,7 +33,7 @@ with tempfile.TemporaryDirectory() as work:
     d = Path(work)
     body = "bool NVRM::placeLargeBar1() {\n" + probe + "    observedControl = rbCtlOld;\n" + selection
     body += "    requested = bar1Size;\n    return true;\n}\n"
-    (d / "bar_production.inc").write_text(body + read + "\n" + publish + "\n")
+    (d / "bar_production.inc").write_text(body + read + "\n" + route + publish + "\n")
     for flags in (["-O2"], ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]):
         subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *flags,
                         "-I", str(driver), "-I", str(d), str(root / "tools/nvrm_rebar_probe.cpp"),

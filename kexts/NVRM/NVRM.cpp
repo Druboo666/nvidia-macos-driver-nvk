@@ -1982,10 +1982,61 @@ void NVRM::publishGpuProfile()
         staticBar1 ? "static-bar1" : "by-handle");
 }
 
+static bool nvrmBarRangeValid(UInt64 base, UInt64 length)
+{
+    return base && length && base != ~0ULL && length - 1 <= ~base;
+}
+
+static const char *nvrmAbove4GObservation(const nv_state_t &gpu)
+{
+    const UInt64 boundary = 1ULL << 32;
+    bool observed = false;
+    for (unsigned i = 0; i < NV_GPU_NUM_BARS; ++i) {
+        const auto &bar = gpu.bars[i];
+        if (!nvrmBarRangeValid(bar.cpu_address, bar.size)) continue;
+        if (bar.cpu_address >= boundary) return "yes";
+        observed = true;
+    }
+
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    if (!match) return nullptr;
+    OSIterator *devices = IOService::getMatchingServices(match);
+    match->release();
+    if (!devices) return nullptr;
+
+    bool complete = true, high = false;
+    while (!high) {
+        OSObject *entry = devices->getNextObject();
+        if (!entry) break;
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, entry);
+        if (!pci || pci->isInactive()) continue;
+        const unsigned count = pci->getDeviceMemoryCount();
+        for (unsigned i = 0; i < count && !high; ++i) {
+            IODeviceMemory *mem = pci->getDeviceMemoryWithIndex(i);
+            const UInt64 base = mem ? mem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
+            if (!mem || !nvrmBarRangeValid(base, mem->getLength())) {
+                complete = false;
+                continue;
+            }
+            observed = true;
+            high = base >= boundary;
+        }
+    }
+    complete = complete && devices->isValid();
+    devices->release();
+    if (high) return "yes";
+    return complete && observed ? "no" : nullptr;
+}
+
 void NVRM::publishBarFacts()
 {
     const UInt64 finalBytes = fNv.bars[NV_GPU_BAR_INDEX_FB].size;
     fPCI->setProperty("nvrm-bar1-mb", finalBytes >> 20, 64);
+    const UInt64 base = fNv.bars[NV_GPU_BAR_INDEX_FB].cpu_address;
+    if (nvrmBarRangeValid(base, finalBytes)) fPCI->setProperty("nvrm-bar1-addr", base, 64);
+    else fPCI->removeProperty("nvrm-bar1-addr");
+    if (const char *route = nvrmAbove4GObservation(fNv)) fPCI->setProperty("nvrm-above-4g", route);
+    else fPCI->removeProperty("nvrm-above-4g");
     if (fRebar.status == NvrmRebarFacts::Unreadable) {
         fPCI->removeProperty("nvrm-bar1-firmware-mb");
         fPCI->removeProperty("nvrm-rebar-max-mb");
