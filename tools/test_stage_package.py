@@ -275,6 +275,37 @@ class StagePackage(unittest.TestCase):
             self.assert_manifest(self.output / relative.parent)
         self.assert_manifest(self.output)
 
+    def test_sensor_helper_is_signed_versioned_and_in_the_manifest(self):
+        helper = self.put(self.build / "nvmtl-smi", b"--sensors sensors_version 1 fan_slot_%u_raw_rpm")
+        self.args.nvmtl_smi = helper
+        self.stage()
+        binary = self.output / STAGE.RUNTIME / "bin/nvmtl-smi"
+        self.assertEqual(binary.read_bytes(), helper.read_bytes())
+        self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+        self.assertIn(("codesign", "--verify", "--strict", str(helper)), self.calls)
+        self.assertIn(b"Required Notice:", (self.output / "licenses/nvmtl-smi-NOTICE.txt").read_bytes())
+        self.assertEqual((self.output / "licenses/NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt").read_bytes(),
+                         (ROOT / "LICENSE").read_bytes())
+        self.assert_manifest(self.output)
+
+    def test_sensor_helper_rejects_legacy_bad_signature_and_wrong_os(self):
+        marker = b"--sensors sensors_version 1 fan_slot_%u_raw_rpm"
+        for data in (b"legacy helper", b"BAD-SIGNATURE" + marker, b"MINOS26" + marker):
+            self.args.nvmtl_smi = self.put(self.build / "nvmtl-smi", data)
+            with self.assertRaises(ValueError):
+                self.stage()
+            self.assertFalse(self.output.exists())
+
+    def test_sensor_helper_refuses_redirected_bin(self):
+        self.args.nvmtl_smi = self.put(self.build / "nvmtl-smi", b"--sensors sensors_version 1 fan_slot_%u_raw_rpm")
+        runtime = self.base / STAGE.RUNTIME
+        (runtime / "unrelated").mkdir()
+        (runtime / "bin").symlink_to("unrelated")
+        self.seal_base()
+        with self.assertRaisesRegex(ValueError, "invalid helper directory"):
+            self.stage()
+        self.assertFalse(self.output.exists())
+
     def test_matched_nvk_loader_and_boost_replace_runtime_inputs(self):
         old_loader = self.put(self.base / STAGE.RUNTIME / "libvulkan.1.4.362.dylib", b"old loader")
         loader_link = self.base / STAGE.VULKAN_LOADER

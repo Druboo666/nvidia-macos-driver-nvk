@@ -595,12 +595,19 @@ def stage(args):
     nvk = getattr(args, "nvk", None)
     vulkan_loader = getattr(args, "vulkan_loader", None)
     boost = getattr(args, "boost", None)
-    for path in (nvk, vulkan_loader, boost):
+    smi = getattr(args, "nvmtl_smi", None)
+    for path in (nvk, vulkan_loader, boost, smi):
         if path is not None:
             regular(path)
             run("lipo", path, "-verify_arch", "x86_64")
     if nvk is not None:
         run("codesign", "--verify", "--strict", nvk)
+    if smi is not None:
+        run("codesign", "--verify", "--strict", smi)
+        run(base / "nullmoth-runtime-check", "15.5", smi)
+        payload = smi.read_bytes()
+        require(all(key in payload for key in (b"--sensors", b"sensors_version 1", b"fan_slot_%u_raw_rpm")),
+                "nvmtl-smi lacks the per-accelerator sensor protocol")
     air_runtime = getattr(args, "air_runtime", None)
     inherited_video = not video and (base / VIDEO_RECORDS / "NVENC-BUILD.json").exists()
     if inherited_video:
@@ -694,6 +701,23 @@ def stage(args):
             replace_file(vulkan_loader, loader)
             run("codesign", "--force", "--sign", "-", "--timestamp=none", loader)
             run("codesign", "--verify", "--strict", loader)
+        if smi is not None:
+            binary = work / RUNTIME / "bin/nvmtl-smi"
+            licenses = work / "licenses"
+            for directory in (binary.parent, licenses):
+                require(not directory.is_symlink() and directory.resolve() == directory,
+                        "invalid helper directory: " + str(directory))
+                directory.mkdir(exist_ok=True)
+                directory.chmod(0o755)
+            replace_file(smi, binary)
+            binary.chmod(0o755)
+            require(digest(binary) == digest(smi), "nvmtl-smi changed during staging")
+            for name in ("nvmtl-smi-NOTICE.txt", "Mesa-license.rst", "NVIDIA-open-gpu-kernel-modules-COPYING.txt",
+                         "NullMoth-LICENSE-PolyForm-Noncommercial-1.0.0.txt"):
+                license_file = REPO / "LICENSE" if name.startswith("NullMoth-") else REPO / "licenses" / name
+                regular(license_file)
+                replace_file(license_file, licenses / name)
+                (licenses / name).chmod(0o644)
         if boost is not None:
             destination = work / BOOST
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -740,6 +764,7 @@ def stage(args):
           + (", Wine native NVK provider and DXVK" if wine else "")
           + (", NVK renderer" if nvk else "")
           + (", Vulkan loader" if vulkan_loader else "")
+          + (", nvmtl-smi sensors" if smi else "")
           + (", optional GPU boost daemon" if boost else ""))
     if video or inherited_video:
         print("Included: pinned additional NVIDIA video codecs; existing explicit codec settings preserved.")
@@ -766,6 +791,7 @@ def main():
     parser.add_argument("--video-runtime", type=Path, help="signed codec runtime built by build/build_nvenc.py")
     parser.add_argument("--nvk", type=Path, help="optional matched libvulkan_nouveau.dylib built by build/build_nvk.sh")
     parser.add_argument("--vulkan-loader", type=Path, help="optional x86_64 libvulkan.1.dylib built by build/build_vulkan_loader.sh")
+    parser.add_argument("--nvmtl-smi", type=Path, help="signed Intel nvmtl-smi with sensor protocol v1")
     parser.add_argument("--boost", type=Path, help="optional nvmtl-boost built by tools/nvmtl-boost/build.sh")
     try:
         stage(parser.parse_args())

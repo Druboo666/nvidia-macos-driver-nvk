@@ -79,5 +79,16 @@
       "nvrm-bar1-addr",
       "nvrm-above-4g"
     ]
+  },
+  "sensors": {
+    "source": "66e4dde4d334f0cb6208a63456e891cb0962d66a",
+    "previous_source": "452597466778a43af158458e6731fbe1dd2a934e",
+    "previous_archive_sha256": "25972825d51514741a8ae643d1d974369c07ee02c3cecd9a054b8d07bd768c1d",
+    "helper": "Library/GPUBundles/nvmtl/bin/nvmtl-smi",
+    "sha256": "21ce4d9560034eb42a49d082f9ac0918157f19e6cc51bcd319a1475c67571cfa",
+    "protocol": 1,
+    "mesa": "fec8830e9c94b1d67f3d8469467d5529fb2978cd",
+    "ogkm": "e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9",
+    "rusd_bytes": 3184
   }
 }

@@ -2,9 +2,17 @@
 
 [发布配置 / Build profile](../build/geekaudio-341-r9.json) · [修订 8 / Revision 8](GEEKAUDIO-R8.md) · [English](#english)
 
+## 传感器工具
+
+完整包在 `/Library/GPUBundles/nvmtl/bin/nvmtl-smi` 安装只读工具。可直接运行 `/Library/GPUBundles/nvmtl/bin/nvmtl-smi 0` 获取第一张卡的常规读数。需要指定设备时，用 `--sensors` 加当前启动会话的 NVAccel 十进制注册表 ID。详细字段和采样约定见[传感器协议](NVMTL-SMI-SENSORS.md)。
+
+工具一次返回所选 GPU 的时钟、温度、分路风扇、瞬时与平均功率、P-State、利用率和显存信息。读数取决于设备和固件。首次读到 0 RPM 无法区分未接风扇和停转，显存温度无有效来源时省略。显存活动字节数和驱动页分配器用量分开显示。新工具随运行库安装、备份与卸载，无需另装 SMC 插件。
+
+本次重打包沿用已发布的 BAR1 版本内核组件和 Metal 插件。只需要菜单栏读数且已安装上一份含 BAR1 的 r9 时，更新带有该工具的 [NVControl v2.1.5](https://github.com/GeekAudio/NVControl/releases/tag/v2.1.5) 即可。
+
 ## BAR1 地址与 Above 4G
 
-本次修订 9 更新补齐两项 PCI 读数。已安装早期修订 9 的用户需要重新下载完整包并更新驱动，重启后再读新字段。当前完整包以发布页的 SHA-256 为准。NVRM 的 UUID 为 `41531A75-37B2-378F-AEF0-5493A2B424EF`。
+修订 9 已补齐两项 PCI 读数。已安装早期修订 9 的用户需要重新下载完整包并更新驱动，重启后再读新字段。当前完整包以发布页的 SHA-256 为准。NVRM 的 UUID 为 `41531A75-37B2-378F-AEF0-5493A2B424EF`。
 
 | 所选 GPU 的 IOPCIDevice 属性 | 单位与含义 |
 | --- | --- |
@@ -44,14 +52,21 @@ RTX 3080 10 GiB，Intel macOS 26.7.4，AppleVTD 已启用。主屏 3840 × 2160 
 
 ## English
 
-This Revision 9 refresh adds two readings on the selected GPU's PCI provider.
+The refreshed archive installs the read-only [sensor helper](NVMTL-SMI-SENSORS.md) at
+`/Library/GPUBundles/nvmtl/bin/nvmtl-smi`. Index mode remains available. The
+`--sensors` mode checks the selected accelerator and PCI parent, reports
+per-slot fan data, power, clocks and memory, and omits unavailable sensors.
+No additional SMC extension is needed. This package retains the kernel and
+Metal binaries from the previous BAR1 refresh.
+
+Revision 9 includes two readings on the selected GPU's PCI provider.
 `nvrm-bar1-addr` is the final 64-bit CPU physical base in bytes when available.
 `nvrm-above-4g` reports whether the driver observed a physical PCI aperture
 at or above 4 GiB on the system. A complete low-only scan reports `no`.
 Inconclusive readings are omitted. This observation is independent of the
 firmware menu and of the ReBAR capability. Earlier Revision 9 users can
 download the updated archive, install it and reboot for these readings.
-Only the NVRM payload and package metadata changed. Playback results below
+Playback results below
 come from the first Revision 9 build.
 
 At WindowServer startup the Metal plugin checks AppleVTD and supplies conditional defaults for seven Metal settings and one NVK fence setting. Existing overrides take precedence. A missing service, failed query or unreadable configuration suppresses automatic additions. The selection does not change boot entries or firmware. [Policy and tests](VTD-AUTOMATIC.md)
