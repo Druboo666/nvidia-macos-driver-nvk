@@ -15,6 +15,24 @@
 #include "rusd_format.h"
 #include "tgp_format.h"
 #include "sensor_registry.h"
+#include <stddef.h>
+
+_Static_assert(sizeof(NV00DE_SHARED_DATA) == 3184 &&
+               offsetof(NV00DE_SHARED_DATA, temperatures) == 2312 &&
+               offsetof(NV00DE_SHARED_DATA, avgPowerUsage) == 2472 &&
+               offsetof(NV00DE_SHARED_DATA, fanCoolerStatus) == 2584,
+               "RUSD layout mismatch. Set OGKM to open-gpu-kernel-modules 620.70.06.");
+
+static void release_sample(struct NvRmApi *rm, NvHandle device, NvHandle subdevice, NvHandle rusd,
+                           struct NvRmApiMapping *map)
+{
+    nvRmApiUnmapMemory(rm, device, rusd, 0, map);
+    nvRmApiFree(rm, rusd);
+    nvRmApiFree(rm, subdevice);
+    nvRmApiFree(rm, device);
+    nvRmApiFree(rm, rm->hClient);
+    NVRM_CLOSE(rm->fd);
+}
 
 int main(int argc, char **argv)
 {
@@ -51,20 +69,23 @@ int main(int argc, char **argv)
     NvU32 st = nvRmApiAlloc(&rm, hSub, &hRusd, RM_USER_SHARED_DATA, &rp);
     if (st != NV_OK) { fprintf(stderr, "nvmtl-smi: the resource manager refused the shared-data block (0x%x)\n", st); return 3; }
     struct NvRmApiMapping map; memset(&map, 0, sizeof map);
-    st = nvRmApiMapMemory(&rm, hDevice, hRusd, 0, sizeof(NV00DE_SHARED_DATA), false, 0, &map);
+    st = nvRmApiMapMemory(&rm, hDevice, hRusd, 0, sizeof(NV00DE_SHARED_DATA), true, NVOS33_FLAGS_ACCESS_READ_ONLY, &map);
     if (st != NV_OK || !map.address) { fprintf(stderr, "nvmtl-smi: cannot map the shared-data block (0x%x)\n", st); return 3; }
     usleep(1500 * 1000);   /* polling starts at allocation; give it a pass */
     if (sensors) {
         struct sensor_device current;
         if (!sensor_lookup(accelerator, &current) || current.pci != device.pci || current.gpu != device.gpu) {
+            release_sample(&rm, hDevice, hSub, hRusd, &map);
             fprintf(stderr, "nvmtl-smi: the selected device changed during sampling\n");
             return 3;
         }
         sensor_report(&current, map.address, stdout);
+        release_sample(&rm, hDevice, hSub, hRusd, &map);
         return ferror(stdout) ? 3 : 0;
     }
     NV00DE_SHARED_DATA snap;
     memcpy(&snap, map.address, sizeof snap);
+    release_sample(&rm, hDevice, hSub, hRusd, &map);
     rusd_format(&snap, stdout);
     /* the notebook power budget manager (boot-arg nvrmtgp=1) publishes its state as sysctls */
     struct tgp_view tv; memset(&tv, 0, sizeof tv);

@@ -57,6 +57,17 @@ int main(void)
     block.clkPublicDomainInfos.lastModifiedTimestamp = 5;
     block.clkPublicDomainInfos.info[0].actualClkKHz = 1125125;
     block.clkPublicDomainInfos.info[1].actualClkKHz = 9301000;
+    block.perfDevUtil.lastModifiedTimestamp = 6;
+    block.perfDevUtil.info.gpuPercentBusy = 88;
+    block.perfDevUtil.info.memoryPercentBusy = 101;
+    block.perfDevUtil.info.engUtil[RUSD_ENG_UTILIZATION_VID_ENG_NVDEC].clkPercentBusy = 31;
+    block.perfCurrentPstate.lastModifiedTimestamp = 6;
+    block.perfCurrentPstate.currentPstate = 1;
+    block.powerLimitGpu.lastModifiedTimestamp = 6;
+    block.powerLimitGpu.info.requestedmW = 345000;
+    block.powerLimitGpu.info.enforcedmW = 310000;
+    block.clkThrottleInfo.lastModifiedTimestamp = 6;
+    block.clkThrottleInfo.reasonMask = 16;
     block.fanCoolerStatus.lastModifiedTimestamp = 6;
     for (unsigned i = 0; i < 16; ++i) block.fanCoolerStatus.info.rpmCurr[i] = UINT32_MAX;
     block.fanCoolerStatus.info.rpmCurr[0] = 0;
@@ -71,6 +82,9 @@ int main(void)
     assert(strstr(text, "clock_mhz_graphics 1125.125\nclock_mhz_memory 9301.000\n"));
     assert(!strstr(text, "clock_mhz_sm"));
     assert(strstr(text, "fan_sample 6\nfan_slot_0_raw_rpm 0\nfan_slot_2_raw_rpm 875\nfan_slot_15_raw_rpm 1430\n"));
+    assert(strstr(text, "power_limit_w requested 345.0 enforced 310.0\npstate P1\n"));
+    assert(strstr(text, "util_gpu_pct 88\nutil_nvenc_pct 0\nutil_nvdec_pct 31\nthrottle_reasons 0x10\n"));
+    assert(!strstr(text, "util_memory_pct"));
     block.fanCoolerStatus.lastModifiedTimestamp = RUSD_TIMESTAMP_WRITE_IN_PROGRESS;
     block.clkPublicDomainInfos.lastModifiedTimestamp = RUSD_SEQ_START + 1;
     block.instPowerUsage.info.instGpuPower = UINT32_MAX;

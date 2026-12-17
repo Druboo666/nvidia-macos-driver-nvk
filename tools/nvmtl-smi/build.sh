@@ -4,7 +4,10 @@
 set -euo pipefail
 T=${1:?patched Mesa tree}; OUT=${2:?output file}
 N=$T/src/nouveau/vulkan/nvkmd/nvrm; O=$N/open-gpu-kernel-modules; H=$(cd "$(dirname "$0")" && pwd)
+R=${OGKM:-$O}
+INC="$R/src/common/sdk/nvidia/inc"
+test -f "$INC/class/cl00de.h" || { echo "Set OGKM to open-gpu-kernel-modules 620.70.06." >&2; exit 1; }
 xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O1 -Wall -w -o "$OUT" "$H/nvmtl_smi.c" "$N/nvRmApi.c" "$N/nvrm_xnu.c" \
-  -I"$H" -I"$N" -I"$O/src/nvidia/arch/nvalloc/common/inc" -I"$O/src/nvidia/arch/nvalloc/unix/include" -I"$O/src/common/sdk/nvidia/inc" \
+  -I"$H" -I"$INC" -I"$N" -I"$O/src/nvidia/arch/nvalloc/common/inc" -I"$O/src/nvidia/arch/nvalloc/unix/include" -I"$O/src/common/sdk/nvidia/inc" \
   -I"$O/src/nvidia/inc/kernel" -framework IOKit -framework CoreFoundation
 echo "built $OUT"

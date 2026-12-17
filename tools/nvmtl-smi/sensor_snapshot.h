@@ -100,6 +100,26 @@ static inline void sensor_report(const struct sensor_device *device, const NV00D
     RUSD_AVG_POWER_USAGE average;
     if (SENSOR_SAMPLE(d->avgPowerUsage, average) && average.info.averageGpuPower != UINT32_MAX)
         fprintf(out, "average_power_w %.3f\n", average.info.averageGpuPower / 1000.0);
+    RUSD_POWER_LIMITS limit;
+    if (SENSOR_SAMPLE(d->powerLimitGpu, limit) && limit.info.requestedmW && limit.info.enforcedmW &&
+        limit.info.requestedmW != UINT32_MAX && limit.info.enforcedmW != UINT32_MAX)
+        fprintf(out, "power_limit_w requested %.1f enforced %.1f\n",
+                limit.info.requestedmW / 1000.0, limit.info.enforcedmW / 1000.0);
+    RUSD_PERF_CURRENT_PSTATE state;
+    if (SENSOR_SAMPLE(d->perfCurrentPstate, state) && state.currentPstate <= 15)
+        fprintf(out, "pstate P%u\n", state.currentPstate);
+    RUSD_PERF_DEVICE_UTILIZATION busy;
+    if (SENSOR_SAMPLE(d->perfDevUtil, busy)) {
+        static const char *const engines[] = {"gpu", "memory", "nvenc", "nvdec"};
+        const unsigned values[] = {busy.info.gpuPercentBusy, busy.info.memoryPercentBusy,
+            busy.info.engUtil[RUSD_ENG_UTILIZATION_VID_ENG_NVENC].clkPercentBusy,
+            busy.info.engUtil[RUSD_ENG_UTILIZATION_VID_ENG_NVDEC].clkPercentBusy};
+        for (unsigned i = 0; i < sizeof values / sizeof *values; ++i)
+            if (values[i] <= 100) fprintf(out, "util_%s_pct %u\n", engines[i], values[i]);
+    }
+    RUSD_CLK_THROTTLE_INFO throttle;
+    if (SENSOR_SAMPLE(d->clkThrottleInfo, throttle) && throttle.reasonMask != UINT32_MAX)
+        fprintf(out, "throttle_reasons 0x%x\n", throttle.reasonMask);
     RUSD_CLK_PUBLIC_DOMAIN_INFOS clocks;
     if (SENSOR_SAMPLE(d->clkPublicDomainInfos, clocks)) {
         static const char *const domains[] = {"graphics", "memory", "video", "sm"};
