@@ -13,8 +13,18 @@ graphics context and a valid event connection. The first pass reads the
 event counter. Each pass through the existing loop reaps completions under
 the normal lock and checks for errors, stalls and timeouts. The next wait
 uses that earlier counter only for the same connection, slot, generation
-and target. The returned counter can be reused only within this wait. An
-event wake always returns to the semaphore check. A single sleep is bounded
+and target. A thread that completed a timed wait can also carry the counter to
+the immediately following sequence on the same connection, slot and
+generation. Both waits must start within 32 milliseconds of each other.
+A different thread, a gap in sequence numbers, a rollover, or any change
+in identity uses the ordinary counter query.
+
+The earlier counter predates the new fence check. An intervening event
+makes the kernel return its current count immediately. A coincident count
+can only request a bounded wait. Every wake goes back through semaphore,
+timeout, and error checks. Completion is established by the existing wait
+loop. The first successful call with an adjacent hint logs
+`NVK adjacent binary fence event count reused`. A single sleep is bounded
 by one millisecond and the remaining whole microseconds of the caller's
 deadline. The event method runs outside the submission mutex.
 

@@ -103,7 +103,25 @@ static int64_t nvrm_xnu_wait_event(int fd, uint32_t seen, uint32_t us) {
         if (mode == 10) signals = UINT32_MAX;
         return signals;
     }
-    assert(seen == signals && us <= 1000);
+    assert(us <= 1000);
+    if (mode == 13 && !sleeps) {
+        assert(seen == 42 && signals != seen && !checks);
+        ++sleeps;
+        return signals;
+    }
+    if (mode == 14) {
+        assert(seen == 42 && !checks && !sleeps);
+        ++sleeps;
+        ticks += 50000;
+        return signals;
+    }
+    if (mode == 15) {
+        assert(!checks && !sleeps);
+        ++sleeps;
+        health = -9;
+        return signals;
+    }
+    assert(seen == signals);
     ++sleeps;
     micros = us;
     if (mode == 11) return -1;
@@ -139,6 +157,89 @@ static void reset(unsigned scenario) {
 }
 static int wait_one(uint64_t limit) {
     return nvrm_gsub_wait(1, waits, VK_SYNC_WAIT_COMPLETE, limit, NULL);
+}
+static void *isolated(void *unused) {
+    (void)unused;
+    assert(!nvrm_previous_fence.last.timed);
+    return NULL;
+}
+static void adjacent_tests(void) {
+    struct nvrm_fence_hint h = {
+        .last = { .fd=7, .slot=0, .generation=5, .wanted=4, .seen=42, .timed=true },
+        .start = 2400,
+    };
+    assert(nvrm_fence_next(&h,32002400,7,0,5,5));
+    assert(!nvrm_fence_next(&h,32002401,7,0,5,5));
+    assert(!nvrm_fence_next(&h,2400,7,0,5,5));
+    assert(!nvrm_fence_next(&h,2300,7,0,5,5));
+    assert(!nvrm_fence_next(&h,5200,7,1,5,5));
+    assert(!nvrm_fence_next(&h,5200,8,0,5,5));
+    assert(!nvrm_fence_next(&h,5200,7,0,6,5));
+    assert(!nvrm_fence_next(&h,5200,7,0,5,4));
+    assert(!nvrm_fence_next(&h,5200,7,0,5,6));
+    h.last.wanted=UINT64_MAX;
+    assert(!nvrm_fence_next(&h,5200,7,0,5,0));
+    h.last.wanted=4;
+    h.last.timed=false;
+    assert(!nvrm_fence_next(&h,5200,7,0,5,5));
+    for (unsigned trial=0; trial<13; ++trial) {
+        reset(0);
+        assert(!wait_one(UINT64_MAX) && checks==1 && sleeps==1 && signals==42);
+        assert(nvrm_previous_fence.last.timed && nvrm_previous_fence.last.wanted==4);
+        if (!trial) {
+            pthread_t t;
+            assert(!pthread_create(&t,NULL,isolated,NULL));
+            assert(!pthread_join(t,NULL));
+        }
+        reset(0);
+        sem[0]=4;
+        signals=42;
+        ticks=1000000;
+        syncs[0].pend[0].seq=5;
+        if (trial==1 || trial==2) { mode=13; signals=trial==1?43:0; }
+        if (trial==3) ++device.osEvent;
+        if (trial==4) ++syncs[0].pend[0].seq;
+        if (trial==5) ++nvkmd_nvrm_slots[0].gen, ++syncs[0].pend[0].gen;
+        if (trial==6) ticks=32000001;
+        if (trial==7) {
+            mode=14;
+            assert(wait_one(1017000)==VK_TIMEOUT && sleeps==1 && !checks);
+            assert(!nvrm_previous_fence.last.timed);
+            continue;
+        }
+        if (trial==8) {
+            mode=15;
+            assert(wait_one(UINT64_MAX)==-9 && sleeps==1 && !checks);
+            assert(!nvrm_previous_fence.last.timed);
+            continue;
+        }
+        if (trial==9) {
+            sem[0]=5;
+            assert(!wait_one(UINT64_MAX) && !sleeps && !checks);
+            continue;
+        }
+        if (trial==10) {
+            syncs[0].base.flags=VK_SYNC_IS_TIMELINE;
+            assert(!wait_one(UINT64_MAX) && !checks && !sleeps && pauses==1);
+            continue;
+        }
+        if (trial==11) {
+            nvkmd_nvrm_slots[0].ctx=&copy;
+            assert(!wait_one(UINT64_MAX) && !checks && !sleeps && pauses==1);
+            continue;
+        }
+        if (trial==12) {
+            mode=11;
+            assert(!wait_one(UINT64_MAX) && !checks && sleeps==1 && pauses==1);
+            assert(!nvrm_previous_fence.last.timed);
+            __atomic_store_n(&nvrm_fence_unavailable,0,__ATOMIC_RELAXED);
+            continue;
+        }
+        assert(!wait_one(UINT64_MAX));
+        assert(sem[0]==8 && !pauses && micros==1000);
+        assert(checks==(trial>=3) && sleeps==(trial==1 || trial==2 ? 2u : 1u));
+    }
+    assert(messages==2);
 }
 int main(int argc, char **argv) {
     assert(argc == 6);
@@ -184,6 +285,7 @@ int main(int argc, char **argv) {
     reset(10); assert(!wait_one(UINT64_MAX) && checks==1 && sleeps==2);
     reset(12); assert(!wait_one(UINT64_MAX) && checks==1 && sleeps==2);
     assert(messages==1);
+    adjacent_tests();
     reset(11); assert(!wait_one(UINT64_MAX) && checks==1 && sleeps==1 && pauses==1);
     reset(0); assert(!wait_one(UINT64_MAX) && !checks && pauses==1);
     __atomic_store_n(&nvrm_fence_unavailable,0,__ATOMIC_RELAXED);

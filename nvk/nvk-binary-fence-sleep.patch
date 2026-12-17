@@ -10,7 +10,7 @@
  
  #include "vk_log.h"
  #include "nvk_device.h"
-@@ -348,6 +351,75 @@
+@@ -348,6 +351,109 @@
     return VK_SUCCESS;
  }
  
@@ -18,7 +18,25 @@
 +   uint64_t wanted;
 +   uint32_t slot, generation, seen;
 +   int fd;
++   bool timed;
 +};
++
++struct nvrm_fence_hint {
++   struct nvrm_fence_cursor last;
++   int64_t start;
++};
++
++static _Thread_local struct nvrm_fence_hint nvrm_previous_fence;
++
++static bool
++nvrm_fence_next(const struct nvrm_fence_hint *hint, int64_t start, int fd,
++                uint32_t slot, uint32_t gen, uint64_t seq)
++{
++   return hint->last.timed && hint->start >= 0 && start > hint->start &&
++          start - hint->start <= 32000000 && hint->last.fd == fd &&
++          hint->last.slot == slot && hint->last.generation == gen &&
++          hint->last.wanted != UINT64_MAX && seq == hint->last.wanted + 1;
++}
 +
 +static pthread_once_t nvrm_fence_once = PTHREAD_ONCE_INIT;
 +static bool nvrm_fence_enabled;
@@ -47,7 +65,7 @@
 +
 +static bool
 +nvrm_fence_step(struct nvrm_fence_cursor *cursor, int fd, uint32_t slot,
-+                uint32_t gen, uint64_t seq, uint64_t timeout_ns)
++                uint32_t gen, uint64_t seq, uint64_t timeout_ns, int64_t start)
 +{
 +   if (fd < 0 || __atomic_load_n(&nvrm_fence_unavailable, __ATOMIC_RELAXED))
 +      return false;
@@ -55,8 +73,17 @@
 +   if (!nvrm_fence_enabled)
 +      return false;
 +
-+   const bool armed = cursor->fd == fd && cursor->slot == slot &&
-+                      cursor->generation == gen && cursor->wanted == seq;
++   bool adjacent = false;
++   if (cursor->fd < 0) {
++      if (nvrm_fence_next(&nvrm_previous_fence, start, fd, slot, gen, seq)) {
++         cursor->seen = nvrm_previous_fence.last.seen;
++         adjacent = true;
++      }
++      nvrm_previous_fence.last.timed = false;
++   }
++   const bool armed = adjacent ||
++      (cursor->fd == fd && cursor->slot == slot &&
++       cursor->generation == gen && cursor->wanted == seq);
 +   uint32_t sleep_us = 0;
 +   if (armed) {
 +      const uint64_t now = os_time_get_nano();
@@ -72,8 +99,15 @@
 +      return false;
 +   }
 +   *cursor = (struct nvrm_fence_cursor) {
-+      .fd = fd, .slot = slot, .generation = gen, .wanted = seq, .seen = (uint32_t)observed,
++      .fd = fd, .slot = slot, .generation = gen, .wanted = seq,
++      .seen = (uint32_t)observed, .timed = armed,
 +   };
++   if (adjacent) {
++      static int reported;
++      if (!__atomic_load_n(&reported, __ATOMIC_RELAXED) &&
++          !__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
++         os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "NVK adjacent binary fence event count reused");
++   }
 +   if (armed) {
 +      static int announced;
 +      if (!__atomic_load_n(&announced, __ATOMIC_RELAXED) &&
@@ -86,7 +120,7 @@
  /* The wait: each pass reaps every sync under the lock and sums the semaphores of the channels it still needs.
   * A changed error notifier = DEVICE_LOST at once; those semaphores standing still for NVRM_FLUSH_TIMEOUT_MS =
   * DEVICE_LOST with the old diagnostic; a wait on a CPU signal or an unsubmitted value has only abs_timeout. */
-@@ -360,10 +432,13 @@
+@@ -360,10 +466,13 @@
     int64_t tp = t0;
     uint64_t lastSum = 0;
     bool seen = false;
@@ -100,7 +134,7 @@
        pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);
        for (uint32_t i = 0; i < n; i++) {
           struct nvkmd_nvrm_sync *s = vk_sync_as_nvkmd_nvrm_sync(waits[i].sync);
-@@ -377,6 +452,7 @@
+@@ -377,6 +486,7 @@
              done++;
              continue;
           }
@@ -108,7 +142,7 @@
           for (uint32_t p = 0; p < s->npend; p++) {
              if (s->pend[p].value < want)
                 continue;
-@@ -393,8 +469,12 @@
+@@ -393,11 +503,17 @@
        }
        for (unsigned h = 0; h < nh; h++) {
           const struct nvkmd_nvrm_slot *sl = &nvkmd_nvrm_slots[hslot[h]];
@@ -123,12 +157,17 @@
        }
        pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
        if (any ? (done > 0 || n == 0) : done == n) {
-@@ -427,6 +507,10 @@
++         if (cursor.fd >= 0 && cursor.timed)
++            nvrm_previous_fence = (struct nvrm_fence_hint){ .last = cursor, .start = t0 };
+          nvkmd_nvrm_reap_deferred();
+          return VK_SUCCESS;
+       }
+@@ -427,6 +543,10 @@
              return r;
           tp = t;
        }
 +      if (fd >= 0 && t - t0 >= 2000 &&
-+          nvrm_fence_step(&cursor, fd, hslot[0], hgen[0], hseq[0], abs_timeout_ns))
++          nvrm_fence_step(&cursor, fd, hslot[0], hgen[0], hseq[0], abs_timeout_ns, t0))
 +         continue;
 +      cursor.fd = -1;
        nvkmd_nvrm_wait_block(t - t0, nh, hslot, hgen, hseq);   /* b73 */
