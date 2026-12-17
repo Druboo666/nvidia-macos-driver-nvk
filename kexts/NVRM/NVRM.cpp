@@ -855,7 +855,7 @@ bool NVRM::start(IOService *provider)
         const char *nm = rm_get_device_name(nv->pci_info.device_id, nv->subsystem_vendor, nv->subsystem_id);
         if (nm && nm[0] && !nvrmNameIsUnknown(nm)) {
             unsigned int len = 0; while (nm[len]) len++;
-            fPCI->setProperty("model", (void *)nm, len + 1);
+            fPCI->setProperty("model", (void *)nm, len);
             LOG("published model=\"%s\" from RM's released-chip table", nm);
         } else {
             LOG("RM cannot name device 0x%04x (subsystem %04x:%04x) - publishing no model rather than a guess",
