@@ -1111,6 +1111,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void prezeroNoteDisplayLocked();
     unsigned prezeroTargetLocked(NvU64 size) const;
     unsigned prezeroRefillSlotsLocked() const;
+    bool prezeroLastDisplayFitsLocked(NvU64 size, unsigned have) const;
     bool prezeroReplaceableLocked(NvU64 size, bool &keptDisplay) const;
     void prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *coldBytesOut) const;
     NvU64 prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked, bool *prime = nullptr) const;
@@ -6337,6 +6338,19 @@ unsigned NVRMNVDAFramebuffer::prezeroRefillSlotsLocked() const
          ? slots - (prezeroPerBucket() - prezeroTargetLocked(fPrezeroDisplayBytes)) : slots;
 }
 
+bool NVRMNVDAFramebuffer::prezeroLastDisplayFitsLocked(NvU64 size, unsigned have) const
+{
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+    return !have && size && size == fPrezeroDisplayBytes && !fPrezeroDisplayBurst &&
+           fPrezeroCount < prezeroMaxSlots() && size <= prezeroMaxBlock() &&
+           size <= prezeroMaxBytes() / 4 && fPrezeroBytes <= prezeroMaxBytes() - size;
+#else
+    (void)size;
+    (void)have;
+    return false;
+#endif
+}
+
 bool NVRMNVDAFramebuffer::prezeroReplaceableLocked(NvU64 size, bool &keptDisplay) const
 {
     if (!keptDisplay && size == fPrezeroDisplayBytes) {
@@ -6409,8 +6423,6 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
             return display;
         }
     }
-#else
-    (void)hottestHave;
 #endif
     if (!hottestWant) return 0;
     if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) {
@@ -6420,6 +6432,7 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
     unsigned coldSlots = 0;
     NvU64 coldBytes = 0;
     prezeroCountColdLocked(&coldSlots, &coldBytes);
+    if (!coldSlots && prezeroLastDisplayFitsLocked(hottestWant, hottestHave)) return hottestWant;
     if (recordBlocked || !coldSlots) {
         OSAddAtomic64(1, &gCntPrezeroBlocked);
         __atomic_store_n(&gLastPrezeroBlockedColdSlots, (SInt64)coldSlots, __ATOMIC_RELAXED);
@@ -6770,7 +6783,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                     unsigned coldSlots = 0;
                     NvU64 coldBytes = 0;
                     prezeroCountColdLocked(&coldSlots, &coldBytes);
-                    if (coldSlots > 0) {
+                    if (coldSlots > 0 || prezeroLastDisplayFitsLocked(want, sameAfter)) {
                         needRefill = true;
                     } else {
                         OSAddAtomic64(1, &gCntPrezeroBlocked);

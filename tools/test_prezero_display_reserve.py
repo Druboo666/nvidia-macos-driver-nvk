@@ -112,6 +112,58 @@ struct NVRMNVDAFramebuffer {
 int main() {
     constexpr bool enabled = NVRMFB_PREZERO_DISPLAY_RESERVE != 0;
     constexpr bool primeMode = NVRMFB_PREZERO_DISPLAY_RESERVE == 2;
+    if (primeMode) {
+        for (unsigned left = 0; left <= 3; ++left) {
+            NVRMNVDAFramebuffer probe;
+            probe.prezeroNoteDisplayLocked();
+            probe.fPrezeroDisplayBurst = false;
+            for (unsigned i = 0; i < probe.prezeroMaxSlots() - left; ++i) {
+                const NvU64 size = (i % 11 + 1) * unit;
+                probe.fPrezeroBuckets[i % 11] = {size, ++probe.fPrezeroTick};
+                probe.add(size);
+            }
+            probe.fPrezeroBuckets[11] = {frame, ++probe.fPrezeroTick};
+            const unsigned initial = probe.fPrezeroCount;
+            assert(!probe.prezeroLastDisplayFitsLocked(unit, 0));
+            assert(!probe.prezeroLastDisplayFitsLocked(frame, 1));
+            bool evict = true, speculative = true;
+            const auto want = probe.prezeroPickNextLocked(&evict, true, &speculative);
+            assert(want == (left ? frame : 0) && !evict && !speculative);
+            probe.refill();
+            assert(probe.count(frame) == unsigned(left != 0));
+            assert(probe.fPrezeroCount == initial + unsigned(left != 0));
+            assert(!probe.kms.freed && probe.prezeroDrainUnderGate());
+        }
+        {
+            NVRMNVDAFramebuffer probe;
+            probe.prezeroNoteDisplayLocked();
+            probe.fPrezeroDisplayBurst = false;
+            probe.fPrezeroBuckets[0] = {34 * MiB, ++probe.fPrezeroTick};
+            probe.fPrezeroBuckets[1] = {32 * MiB, ++probe.fPrezeroTick};
+            probe.fPrezeroBuckets[2] = {frame, ++probe.fPrezeroTick};
+            for (unsigned i = 0; i < 6; ++i) probe.add(34 * MiB);
+            probe.add(32 * MiB);
+            assert(!probe.prezeroLastDisplayFitsLocked(frame, 0));
+            probe.refill();
+            assert(!probe.count(frame) && !probe.kms.freed && probe.prezeroDrainUnderGate());
+        }
+        unsigned hits = 0;
+        for (unsigned seed = 0; seed < 28; ++seed) {
+            NVRMNVDAFramebuffer probe;
+            std::mt19937 rng(seed);
+            for (unsigned j = 0; j < 55; ++j) probe.take((1 + rng() % 52) * unit);
+            probe.take(frame);
+            for (unsigned i = 0; i < 60; ++i) {
+                if (i % 3 == 1)
+                    for (unsigned n = 2; n <= 17; ++n) probe.take((n == 16 ? 15 : n) * unit);
+                hits += probe.take(frame);
+                probe.check();
+            }
+            assert(probe.prezeroDrainUnderGate());
+        }
+        assert(hits == 28 * 60);
+        std::printf("replenished mixed display grants=%u/1680\n", hits);
+    }
     unsigned primed = 0;
     for (unsigned pass = 0; pass < 32; ++pass) {
         NVRMNVDAFramebuffer probe;
