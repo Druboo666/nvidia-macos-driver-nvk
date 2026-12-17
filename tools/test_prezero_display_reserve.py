@@ -51,7 +51,7 @@ struct NVRMNVDAFramebuffer {
     bool held = false;
     bool *fPrezeroLock = &held;
     NvKmsKapiFunctionsTable kms;
-    unsigned displayRefills = 0;
+    unsigned displayRefills = 0, backgroundPrimes = 0, usedPrimes = 0;
 @@POOL@@
     unsigned count(NvU64 size) const {
         unsigned n = 0;
@@ -75,7 +75,13 @@ struct NVRMNVDAFramebuffer {
     void refill() {
         for (unsigned step = 0; step < 2 * kPrezeroMaxSlotsCap + 1; ++step) {
             bool evict = true;
-            NvU64 size = prezeroPickNextLocked(&evict, false);
+            bool prime = true;
+            NvU64 size = prezeroPickNextLocked(&evict, false, &prime);
+            if (prime) {
+                assert(!evict && fPrezeroCount && size == fPrezeroDisplayBytes && !count(size));
+                assert(!prezeroIsHotSizeLocked(size) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2);
+                backgroundPrimes++;
+            }
             if (evict) {
                 NVPrezeroSlot victim = {};
                 assert(!size && prezeroEvictOneLocked(&victim));
@@ -84,6 +90,9 @@ struct NVRMNVDAFramebuffer {
             } else if (size) {
                 displayRefills += size == frame;
                 add(size);
+#if NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+                fPrezeroSlots[fPrezeroCount-1].primed = prime;
+#endif
             } else return;
         }
         assert(false);
@@ -91,6 +100,9 @@ struct NVRMNVDAFramebuffer {
     bool take(NvU64 want) {
 @@TAKE@@
         assert(!gotHit || hit.size == want);
+#if NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+        if (gotHit && hit.primed) usedPrimes++;
+#endif
         check();
         if (needRefill) refill();
         return gotHit;
@@ -98,7 +110,63 @@ struct NVRMNVDAFramebuffer {
 };
 @@BODY@@
 int main() {
-    constexpr bool enabled = NVRMFB_PREZERO_DISPLAY_RESERVE;
+    constexpr bool enabled = NVRMFB_PREZERO_DISPLAY_RESERVE != 0;
+    constexpr bool primeMode = NVRMFB_PREZERO_DISPLAY_RESERVE == 2;
+    unsigned primed = 0;
+    for (unsigned pass = 0; pass < 32; ++pass) {
+        NVRMNVDAFramebuffer probe;
+        probe.prezeroNoteDisplayLocked();
+        bool evict = true, warm = true;
+        assert(!probe.prezeroPickNextLocked(&evict, false, &warm) && !evict && !warm);
+        assert(!probe.take(unit));
+        assert(probe.fPrezeroSlots[0].size == unit);
+        assert(probe.count(frame) == unsigned(primeMode));
+        for (unsigned i = 2; i <= 28; ++i) probe.take((2 + (pass + i * 7) % 33) * unit);
+        assert(!probe.prezeroIsHotSizeLocked(frame));
+        assert(probe.count(frame) == unsigned(primeMode));
+        assert(probe.backgroundPrimes == unsigned(primeMode));
+        primed += probe.take(frame);
+        assert(probe.usedPrimes == unsigned(primeMode));
+        assert(probe.prezeroDrainUnderGate());
+        probe.check();
+    }
+    assert(primed == (primeMode ? 32u : 0u));
+    std::printf("reserve=%u cold-first=%u/32\n",unsigned(NVRMFB_PREZERO_DISPLAY_RESERVE),primed);
+    {
+        NVRMNVDAFramebuffer probe;
+        probe.fH = 1080;
+        probe.take(unit);
+        assert(!probe.backgroundPrimes && !probe.count(frame));
+        assert(probe.prezeroDrainUnderGate());
+        probe.fBarLen = 2048 * MiB;
+        probe.fH = 2160;
+        probe.take(2*unit);
+        assert(!probe.backgroundPrimes && !probe.count(frame));
+        assert(probe.prezeroDrainUnderGate());
+        probe.fBarLen = 8192*MiB;
+        probe.prezeroNoteDisplayLocked();
+        for (auto &b : probe.fPrezeroBuckets) b = {};
+        bool evict=true, warm=true;
+        for (unsigned i=0;i<probe.prezeroMaxSlots();i++) probe.add(unit);
+        assert(!probe.prezeroPickNextLocked(&evict,false,&warm) && !evict && !warm);
+        assert(probe.prezeroDrainUnderGate());
+        for (int i=0;i<7;i++) probe.add(34*MiB);
+        assert(!probe.prezeroPickNextLocked(&evict,false,&warm) && !evict && !warm);
+        assert(probe.prezeroDrainUnderGate());
+        probe.add(unit);
+        for (int i=0;i<3;i++) {
+            probe.fStopping=i==0;probe.fPrezeroSuspended=i==1;gVramPrezero=i!=2;
+            assert(!probe.prezeroPickNextLocked(&evict,false,&warm) && !evict && !warm);
+        }
+        gVramPrezero=1;
+        probe.fStopping=probe.fPrezeroSuspended=false;
+        probe.fPrezeroBuckets[0]={2*unit,++probe.fPrezeroTick};
+        assert(probe.prezeroPickNextLocked(&evict,false,&warm)==2*unit && !evict && !warm);
+        probe.add(2*unit);
+        assert(probe.prezeroPickNextLocked(&evict,false,&warm)==(primeMode?frame:2*unit) && !evict && warm==primeMode);
+        assert(probe.prezeroDrainUnderGate());
+        probe.check();
+    }
     NVRMNVDAFramebuffer fb;
     fb.prezeroNoteDisplayLocked();
     assert(fb.fPrezeroDisplayBytes == (enabled ? frame : 0));
@@ -137,7 +205,7 @@ int main() {
         assert(fb.take(frame) && fb.take(frame));
     }
     assert(hits == (enabled ? 10u : 0u));
-    std::printf("reserve=%d hits=%u/10 display-refills=%u\n", enabled, hits, fb.displayRefills);
+    std::printf("reserve=%d hits=%u/10 display-refills=%u\n", int(NVRMFB_PREZERO_DISPLAY_RESERVE), hits, fb.displayRefills);
     assert(fb.displayRefills == (enabled ? 56 : 86));
     assert(fb.count(frame) == (enabled ? 3 : 6));
     assert(fb.prezeroTargetLocked(unit) == fb.prezeroPerBucket());
@@ -190,11 +258,19 @@ int main() {
     fb.check();
 }
 '''
+for key in ('primed','prime_hits','display_hits','display_misses'):
+    name='nvrmfb_vram_prezero_'+key
+    assert text.count('SYSCTL_QUAD(_debug, OID_AUTO, '+name+', CTLFLAG_RD | CTLFLAG_LOCKED,')==1
+    assert text.count('sysctl_register_oid(&sysctl__debug_'+name+');')==1
+worker=block('void NVRMNVDAFramebuffer::prezeroFire(', 'bool NVRMNVDAFramebuffer::vramGrant(')
+assert worker.count('prezeroPickNextLocked(')==worker.count(', &prime)')==3
+assert worker.index('nvu_zero_wide(') < worker.index('(!prime || me->fPrezeroDisplayBytes == allocSize)') < worker.index('.primed = true;')
+assert 'if (hit.primed) OSAddAtomic64(1, &gCntPrezeroPrimeHits);' in text
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / 'reserve.cpp'
     exe = Path(tmp) / 'reserve'
     src.write_text(fixture.replace('@@POOL@@', pool).replace('@@BODY@@', body).replace('@@TAKE@@', take))
-    for flag in [0, 1]:
+    for flag in [0, 1, 2]:
         options = ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', f'-DNVRMFB_PREZERO_DISPLAY_RESERVE={flag}']
         if os.environ.get('PREZERO_SANITIZE'):
             options += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']

@@ -1086,6 +1086,9 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
         void *kva;
         NvU64 phys;
         NvU64 size;
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+        bool primed = false;
+#endif
     };
     struct NVPrezeroBucket {
         NvU64 size;
@@ -1110,7 +1113,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned prezeroRefillSlotsLocked() const;
     bool prezeroReplaceableLocked(NvU64 size, bool &keptDisplay) const;
     void prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *coldBytesOut) const;
-    NvU64 prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked) const;
+    NvU64 prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked, bool *prime = nullptr) const;
     bool prezeroEvictOneLocked(NVPrezeroSlot *victimOut);
     bool prezeroDrain(bool suspendAndWait);
     bool prezeroDrainUnderGate(NvU64 minBytes = 0);
@@ -6194,6 +6197,16 @@ static SInt64 gCntPrezeroBlocked, gCntPrezeroBlockedZeroCold;
 static SInt64 gLastPrezeroBlockedColdSlots, gLastPrezeroBlockedColdBytes;
 static SInt64 gPrezeroPoolSlots, gPrezeroPoolBytes, gPrezeroMaxSlotsSeen, gPrezeroMaxBytesSeen;
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_prezero, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPrezero, 0, "1 = pre-zero fresh VRAM blocks off-lock for hot surface sizes (0 disables and drains)");
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+static SInt64 gCntPrezeroPrimed;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_primed, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroPrimed, "Fresh display-size spares stored by a background prime");
+static SInt64 gCntPrezeroPrimeHits;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_prime_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroPrimeHits, "VRAM grants served from a preemptively prepared spare");
+static SInt64 gCntPrezeroDisplayHits;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_display_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroDisplayHits, "Fresh VRAM grants matching the eligible display size");
+static SInt64 gCntPrezeroDisplayMisses;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_display_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroDisplayMisses, "Misses at the eligible display size");
+#endif
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroHits, "vramGrant hits served from fresh pre-zeroed supply");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroMisses, "eligible vramGrant misses that ran foreground zeroing");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_refills, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroRefills, "fresh blocks pre-zeroed off-lock by background worker");
@@ -6219,6 +6232,12 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_hits); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_misses);
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_primed);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_prime_hits);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_display_hits);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_display_misses);
+#endif
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_refills); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_drained);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_evicted);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_blocked);
@@ -6342,13 +6361,15 @@ void NVRMNVDAFramebuffer::prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *
     if (coldBytesOut) *coldBytesOut = bytes;
 }
 
-NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked) const
+NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked, bool *prime) const
 {
+    if (prime) *prime = false;
     if (needEvictOut) *needEvictOut = false;
     if (fPrezeroSuspended || !gVramPrezero || OSAddAtomic(0, (volatile SInt32 *)&fStopping)) return 0;
 
     NvU64 hottestWant = 0;
     uint64_t hottestStamp = 0;
+    unsigned hottestHave = 0;
     NvU64 fitWant = 0;
     uint64_t fitStamp = 0;
     const unsigned maxBuckets = prezeroMaxBuckets();
@@ -6365,6 +6386,7 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
         if (!hottestWant || st > hottestStamp) {
             hottestWant = sz;
             hottestStamp = st;
+            hottestHave = have;
         }
         if (fPrezeroCount < maxSlots && fPrezeroBytes + sz <= maxBytes) {
             if (!fitWant || st > fitStamp) {
@@ -6374,6 +6396,22 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
         }
     }
 
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+    const NvU64 display = fPrezeroDisplayBytes;
+    if (display && fPrezeroTick && display <= maxBlock && display <= maxBytes / 4 &&
+        fPrezeroCount && fPrezeroCount < maxSlots && fPrezeroBytes <= maxBytes - display &&
+        (!hottestWant || hottestHave) && !prezeroIsHotSizeLocked(display)) {
+        bool present = false;
+        for (unsigned i = 0; i < fPrezeroCount; ++i)
+            if (fPrezeroSlots[i].size == display) { present = true; break; }
+        if (!present) {
+            if (prime) *prime = true;
+            return display;
+        }
+    }
+#else
+    (void)hottestHave;
+#endif
     if (!hottestWant) return 0;
     if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) {
         return hottestWant;
@@ -6514,13 +6552,13 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
     NVRMCallReference callRef(me);
     if (!me->fPrezeroLock) return;
 
-    bool needEvict = false;
+    bool needEvict = false, prime = false;
     NvU64 want = 0;
     IORecursiveLock *gateLock = nullptr;
 
     IOLockLock(me->fPrezeroLock);
     if (me->fPrezeroWorking) { IOLockUnlock(me->fPrezeroLock); return; }
-    want = me->prezeroPickNextLocked(&needEvict, true);
+    want = me->prezeroPickNextLocked(&needEvict, true, &prime);
     if (!want && !needEvict) { IOLockUnlock(me->fPrezeroLock); return; }
     gateLock = me->fPrezeroGateLock;
     me->fPrezeroWorking = true;
@@ -6545,7 +6583,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             if (!havePlan) {
                 needEvict = false;
                 IOLockLock(me->fPrezeroLock);
-                want = me->prezeroPickNextLocked(&needEvict, !blockedRecorded);
+                want = me->prezeroPickNextLocked(&needEvict, !blockedRecorded, &prime);
                 IOLockUnlock(me->fPrezeroLock);
                 if (needEvict) blockedRecorded = true;
             }
@@ -6553,7 +6591,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
             if (!needEvict) break;
             if (evictAttempts >= maxSlots) {
                 IOLockLock(me->fPrezeroLock);
-                want = me->prezeroPickNextLocked(nullptr, false);
+                want = me->prezeroPickNextLocked(nullptr, false, &prime);
                 IOLockUnlock(me->fPrezeroLock);
                 break;
             }
@@ -6640,9 +6678,16 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         bool stored = false;
         IOLockLock(me->fPrezeroLock);
         if (live && !me->fPrezeroSuspended && gVramPrezero && !OSAddAtomic(0, &me->fStopping)
+            && (!prime || me->fPrezeroDisplayBytes == allocSize)
             && me->fPrezeroCount < maxSlots && me->fPrezeroBytes + allocSize <= maxBytes) {
             me->fPrezeroGateLock = gateLock;
             me->fPrezeroSlots[me->fPrezeroCount++] = {allocKms, allocDev, mem, kva, phys, allocSize};
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+            if (prime) {
+                me->fPrezeroSlots[me->fPrezeroCount - 1].primed = true;
+                OSAddAtomic64(1, &gCntPrezeroPrimed);
+            }
+#endif
             me->fPrezeroBytes += allocSize;
             OSAddAtomic64(1, &gCntPrezeroRefills);
             OSAddAtomic64(1, &gPrezeroPoolSlots);
@@ -6764,10 +6809,17 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 r->mappedTotal = (unsigned long long)(OSAddAtomic64(0, &gVramMappedBytes) + gVramParkedBytes);
                 fVramGrants++;
                 OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)hit.size, &gCntGrantBytes);
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+                if (hit.primed) OSAddAtomic64(1, &gCntPrezeroPrimeHits);
+                if (want == fPrezeroDisplayBytes) OSAddAtomic64(1, &gCntPrezeroDisplayHits);
+#endif
                 OSAddAtomic64(1, &gCntPrezeroHits);
                 return true;
             }
         } else {
+#if defined(NVRMFB_PREZERO_DISPLAY_RESERVE) && NVRMFB_PREZERO_DISPLAY_RESERVE == 2
+            if (want == fPrezeroDisplayBytes) OSAddAtomic64(1, &gCntPrezeroDisplayMisses);
+#endif
             OSAddAtomic64(1, &gCntPrezeroMisses);
         }
     }
