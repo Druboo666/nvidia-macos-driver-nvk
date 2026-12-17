@@ -22,19 +22,39 @@ static void nvbt(const char *tag, int *count, int max);
 // GF::MetalDeviceBufferManager::RegisterBuffer) pass a length rounded past the end of their allocation: Apple's driver
 // wires only real pages and fails cleanly, but the copy fallback below used to memcpy the whole length and fault on the
 // first unmapped byte (EXC_BAD_ACCESS exactly at the end of the caller's MALLOC_LARGE region).
-static size_t nvmtl_readable_extent(const void *p, size_t len)
+static size_t nvmtl_readable_extent(const void *p, size_t len, NSData *__strong *writeRanges)
 {
-    const mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)p, end = start + len;
+    *writeRanges = nil;
+    const mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)p;
+    if (len > UINTPTR_MAX - start) return 0;
+    const mach_vm_address_t end = start + len;
     mach_vm_address_t cur = start;
+    NSMutableData *allowed = nil;
     while (cur < end) {
         mach_vm_address_t ra = cur; mach_vm_size_t rs = 0; mach_port_t obj = MACH_PORT_NULL;
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         const kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (kr != KERN_SUCCESS || ra > cur || !(info.protection & VM_PROT_READ)) break;
-        cur = ra + rs;
+        if (kr != KERN_SUCCESS || ra > cur || !(info.protection & VM_PROT_READ) ||
+            rs > UINTPTR_MAX - ra || ra + rs <= cur) break;
+        const mach_vm_address_t next = ra + rs < end ? ra + rs : end;
+        if (!(info.protection & VM_PROT_WRITE)) {
+            if (!allowed) {
+                allowed = [NSMutableData data];
+                if (!allowed) return SIZE_MAX;
+                if (cur > start) {
+                    const NSRange prefix = NSMakeRange(0, cur - start);
+                    [allowed appendBytes:&prefix length:sizeof prefix];
+                }
+            }
+        } else if (allowed) {
+            const NSRange segment = NSMakeRange(cur - start, next - cur);
+            [allowed appendBytes:&segment length:sizeof segment];
+        }
+        cur = next;
     }
-    return cur >= end ? len : (size_t)(cur - start);
+    *writeRanges = allowed;
+    return (size_t)(cur - start);
 }
 - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInteger)a2 deallocator:(id)a3
 {
@@ -54,7 +74,10 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         return z;
     }
     // Never read past what the caller really mapped (see nvmtl_readable_extent).
-    const size_t readable = nvmtl_readable_extent(a0, (size_t)a1);
+    if (a1 > UINTPTR_MAX - (uintptr_t)a0) return nil;
+    NSData *writeRanges = nil;
+    const size_t readable = nvmtl_readable_extent(a0, (size_t)a1, &writeRanges);
+    if (readable == SIZE_MAX) return nil;
     if (readable < (size_t)a1) {
         static int said; if (said++ < 8) nvlog("newBufferWithBytesNoCopy: %lu bytes at %p but only %zu are mapped readable -> the rest reads as zero",
                                               (unsigned long)a1, a0, readable);
@@ -83,7 +106,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         nvlog("newBufferWithBytesNoCopy: managed buffers from %lu bytes get a VRAM copy (NVMTL_MANAGED_VRAM_MIN=%s)",
               (unsigned long)vramMin, e ? e : "unset");
     }
-    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1 && !writeRanges && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
@@ -97,7 +120,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
     // used to fall to the copy below, where the GPU reads a system-memory copy over PCIe. It now gets a VRAM working
     // copy like an importable one: owned staging memory carries the transfers and the caller's pages stay what contents
     // returns (nvmtl_shared_wc.h finds the changed pages at each submit).
-    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1) {
+    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1 && !writeRanges) {
         static int owned = -1;
         if (owned < 0) { const char *e = getenv("NVMTL_MANAGED_OWNED_VRAM"); owned = e && e[0] == '1';
                          nvlog("newBufferWithBytesNoCopy: unimportable managed ranges %s (NVMTL_MANAGED_OWNED_VRAM=%s)", owned ? "get a VRAM copy with owned staging" : "use the system-memory copy", e ? e : "unset"); }
@@ -118,11 +141,12 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
             nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM copy refused - the system-memory copy", (unsigned long)a1);
         }
     }
-    if (readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+    if (readable == (size_t)a1 && !writeRanges && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
     if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
+        b->_hostDealloc = nil;
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
@@ -136,6 +160,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
                   b->_hostDealloc = ^(void *p, NSUInteger l) { (void)l; user(p, n); }; }
     }
     b->_hostPtr = a0; b->_hostLen = readable;
+    b->_hostWriteRanges = writeRanges;
     { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
                                           (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
     return b;

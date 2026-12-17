@@ -2091,13 +2091,20 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
+    void *ownerBytes = NULL;
+    NSUInteger ownerLength = 0;
+    if (_hostDealloc) {
+        const nvk_buffer *imported = _shadow.imported ? &_shadow : &_b;
+        ownerBytes = _hostPtr ?: imported->map;
+        ownerLength = _hostPtr ? _hostLen : imported->size;
+    }
     nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_swc) { nvmtl_swc_free((nvmtl_swc *)_swc); free(_swc); _swc = NULL; }
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+                        d(ownerBytes, ownerLength); } }
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); if (_swc) nvmtl_expose_shadow(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -11647,6 +11654,26 @@ static void nvmtl_expose_shadow(NVMTLBuffer *b)
     __atomic_store_n(&b->_deferReadback, 0, __ATOMIC_RELEASE);
     os_unfair_lock_unlock(&gSwcLock);
 }
+static size_t nvmtl_host_copy_back(NVMTLBuffer *b, const void *source, size_t available)
+{
+    const size_t limit = b->_hostLen < available ? b->_hostLen : available;
+    if (!limit || !source || !b->_hostPtr) return 0;
+    if (!b->_hostWriteRanges) {
+        memcpy(b->_hostPtr, source, limit);
+        return limit;
+    }
+    const size_t count = b->_hostWriteRanges.length / sizeof(NSRange);
+    const NSRange *ranges = b->_hostWriteRanges.bytes;
+    size_t copied = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t start = ranges[i].location;
+        if (start >= limit) break;
+        const size_t length = ranges[i].length < limit - start ? ranges[i].length : limit - start;
+        memcpy((uint8_t *)b->_hostPtr + start, (const uint8_t *)source + start, length);
+        copied += length;
+    }
+    return copied;
+}
 static void nvmtl_swc_sync_out(NVMTLBuffer *b)
 {
     if (__atomic_load_n(&b->_deferReadback, __ATOMIC_ACQUIRE)) return;
@@ -11654,7 +11681,7 @@ static void nvmtl_swc_sync_out(NVMTLBuffer *b)
     if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size))
         nvlog("shared VRAM copy: copy-back of %zu bytes FAILED - contents keeps the CPU's last bytes", b->_b.size);
     else {
-        if (b->_hostPtr) memcpy(b->_hostPtr, b->_shadow.map, b->_hostLen < b->_shadow.size ? b->_hostLen : b->_shadow.size);
+        if (b->_hostPtr) nvmtl_host_copy_back(b, b->_shadow.map, b->_shadow.size);
         nvmtl_swc_after_complete((nvmtl_swc *)b->_swc, b->_hostPtr ? b->_hostPtr : b->_shadow.map);
     }
     os_unfair_lock_unlock(&gSwcLock);
@@ -11689,7 +11716,7 @@ static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
     if (!nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
         for (unsigned i = 0; i < n; i++) {
             NVMTLBuffer *b = swcList[i];
-            if (b->_hostPtr) memcpy(b->_hostPtr, b->_shadow.map, b->_hostLen < b->_shadow.size ? b->_hostLen : b->_shadow.size);
+            if (b->_hostPtr) nvmtl_host_copy_back(b, b->_shadow.map, b->_shadow.size);
             nvmtl_swc_after_complete((nvmtl_swc *)b->_swc, b->_hostPtr ? b->_hostPtr : b->_shadow.map);
         }
     } else {
@@ -11719,6 +11746,6 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
-    nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+    const size_t copied = nvmtl_host_copy_back(b, b->_b.map, b->_b.size);
+    if (copied) nvmtl_perf_note(NVP_SYNCOUT, t0, copied);
 }
