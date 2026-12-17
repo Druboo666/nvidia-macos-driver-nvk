@@ -59,11 +59,14 @@ paths.
 
 With the linear upload option and `dual-pool-ring` selected together, a
 validated pair can keep its source lease through a short retirement backlog.
-Transfers three and four read the mapped source directly on the GPU. They
-use the same queue, barriers, image pins and completion rules. These two
-additional slots allocate no linear staging and share the original 128 MiB
-limit for all outstanding source leases. A source larger than 32 MiB cannot
-take an additional slot. Further requests retain the snapshot fallback.
+Transfers three and four read the mapped source directly on the GPU. A
+3840 × 2160 or 4096 × 2160 pair may use a fifth slot if the entire mapped
+source, including alignment and padding, fits in one fifth of the original
+128 MiB source budget. The combined size of every outstanding direct lease
+must also fit within 128 MiB. For instance, five 24,891,392-byte mappings
+occupy 124,456,960 bytes. The extra slots use no linear staging and preserve
+queue order, barriers, image pins and completion rules. A source larger than
+32 MiB cannot use an extra slot. Further requests retain the snapshot fallback.
 The regular limit remains two when either option or buffer reuse is off.
 
 The P010 fence trace reports `pool_linear` for this route and `pool_async`

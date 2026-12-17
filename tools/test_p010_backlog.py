@@ -18,6 +18,10 @@ direct = block('int nvmtl_vk_image_copy_p010_source_planes_async_traced(', 'stat
 assert direct.index('spans[p] >') < direct.index('nvmtl_p010_allows_burst(') < direct.index('nvmtl_asyncplanes_reserve(au, lease.buffer->size, 1, allow_burst)')
 assert 'if (!au->direct || au->burst || !nvmtl_p010_pair(' in src
 assert 'if (au->burst) nvmtl_p010_burst_note(1, au->reserved_bytes);' in src
+submit = block('static int nvmtl_asyncplanes_submit(', 'int nvmtl_vk_image_write_host_planes_async(')
+assert submit.index('if (submit_rc == 0)') < submit.index('if (au->burst == NVMTL_P010_BURST_UHD)') < submit.index('dispatch_async_f(g_asyncplanes_queue')
+admission = direct[direct.index('    int allow_burst = '):direct.index('    if (nvmtl_asyncplanes_reserve(')]
+admission += '    return nvmtl_asyncplanes_reserve(au, lease.buffer->size, 1, allow_burst);'
 setup = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -52,6 +56,73 @@ static void give_back(nvmtl_asyncplanes *au) {
     nvmtl_asyncplanes_budget_release_locked(au);
     pthread_mutex_unlock(&g_asyncplanes_mutex);
     *au = (nvmtl_asyncplanes){0};
+}
+static int reserve_pair(nvmtl_asyncplanes *au, unsigned width, unsigned height, size_t bytes) {
+    nvk_image y={.w=width,.h=height,.bpp=2},uv={.w=width/2,.h=height/2,.bpp=4};
+    nvk_image *images[]={&y,&uv};
+    unsigned plane_count=2;
+    nvk_buffer b={.size=bytes};
+    size_t spans[]={2u*width*height,(size_t)width*height};
+    nvmtl_p010_source_lease lease={.buffer=&b,.offsets={0,spans[0]}};
+@ADMISSION@
+}
+static void *race_uhd(void *arg) {
+    ++ready;
+    while(!start) sched_yield();
+    reserve_pair(arg,3840,2160,24891392);
+    return NULL;
+}
+static void check_limits(int live) {
+    nvmtl_asyncplanes pair[6]={{0}};
+    const size_t mapped=24891392;
+    const size_t cap=128u<<20;
+    const size_t ceiling=cap/5;
+    unsigned slots=live?5:2;
+    for(unsigned k=0;k<slots;k++) {
+        assert(!reserve_pair(&pair[k],3840,2160,mapped));
+        assert(pair[k].direct && pair[k].burst==(k==4?NVMTL_P010_BURST_UHD:(k>=2)));
+    }
+    assert(reserve_pair(&pair[slots],3840,2160,mapped));
+    assert(g_asyncplanes_direct_count==slots && g_asyncplanes_direct_bytes==slots*mapped);
+    for(unsigned k=slots;k--;)give_back(&pair[k]);
+    if (!live)return;
+    for(unsigned k=0;k<4;k++)assert(!reserve_pair(&pair[k],3840,2160,mapped));
+    assert(reserve_pair(&pair[4],3840,2160,ceiling+1));
+    assert(reserve_pair(&pair[4],2560,1440,2560u*1440*3));
+    assert(reserve_pair(&pair[4],3840,2158,mapped));
+    assert(reserve_pair(&pair[4],3838,2160,mapped));
+    assert(reserve_pair(&pair[4],3840,2160,3840u*2160*3-1));
+    assert(!reserve_pair(&pair[4],4096,2160,ceiling) && pair[4].burst);
+    assert(reserve_pair(&pair[5],3840,2160,mapped));
+    give_back(&pair[1]);
+    assert(!reserve_pair(&pair[1],3840,2160,mapped) && pair[1].burst);
+    for(unsigned k=5;k--;)give_back(&pair[k]);
+    for(unsigned k=0;k<3;k++)assert(!reserve_pair(&pair[k],3840,2160,26u<<20));
+    size_t combined=cap-(78u<<20)-mapped;
+    assert(!reserve_pair(&pair[3],3840,2160,combined+1));
+    assert(reserve_pair(&pair[4],3840,2160,mapped) && !pair[4].reserved_bytes);
+    give_back(&pair[3]);
+    assert(!reserve_pair(&pair[3],3840,2160,combined));
+    assert(!reserve_pair(&pair[4],3840,2160,mapped) && g_asyncplanes_direct_bytes==cap);
+    for(unsigned k=0;k<5;k++)give_back(&pair[k]);
+    assert(!g_asyncplanes_direct_count && !g_asyncplanes_direct_bytes);
+    pthread_t pool[N];
+    ready=0;
+    start=0;
+    for(unsigned i=0;i<N;i++)assert(!pthread_create(&pool[i],NULL,race_uhd,&tasks[i]));
+    while (ready!=N)sched_yield();
+    start=1;
+    unsigned ok=0,direct=0,fifth=0;
+    for(unsigned i=0;i<N;i++) {
+        assert(!pthread_join(pool[i],NULL));
+        ok+=!!tasks[i].reserved_bytes;
+        direct+=!!tasks[i].burst;
+        fifth+=tasks[i].burst==NVMTL_P010_BURST_UHD;
+    }
+    assert(ok==5 && direct==3 && fifth==1 && g_asyncplanes_direct_bytes==5*mapped);
+    for(unsigned i=0;i<N;i++)if(tasks[i].reserved_bytes)give_back(&tasks[i]);
+    assert(!g_asyncplanes_direct_count && !g_asyncplanes_direct_bytes);
+    puts("PASS fifth 4K pair, sixth fallback, mixed sizes, 128 MiB and 16 contenders");
 }
 int main(int argc, char **argv) {
     assert(argc==2);
@@ -114,6 +185,7 @@ int main(int argc, char **argv) {
     for(unsigned i=0;i<N;i++)if(tasks[i].reserved_bytes)give_back(&tasks[i]);
     assert(!g_asyncplanes_direct_count&&!g_asyncplanes_direct_bytes);
     assert(!g_asyncplanes_snapshot_count&&!g_asyncplanes_snapshot_bytes);
+    check_limits(live);
     printf("PASS backlog eligibility=%d, direct and snapshot limits, 16 contenders, balanced releases\n",live);
     return 0;
 }
@@ -122,7 +194,7 @@ with tempfile.TemporaryDirectory() as folder:
     p = Path(folder)
     source = p/'test.c'
     output = p/'slots'
-    source.write_text('\n'.join((setup,caps,ready,claim,release,cases)))
+    source.write_text('\n'.join((setup,caps,ready,claim,release,cases.replace('@ADMISSION@',admission))))
     for extra in (['-O2'],['-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all'],['-O1','-fsanitize=thread']):
         subprocess.run(['xcrun','clang','-Wall','-Wextra','-Werror',*extra,'-I',str(Path.home()/'Vulkan-Headers/include'),'-I',str(root/'plugin'),str(source),'-o',str(output)],check=True)
         print(' '.join(extra),flush=True)

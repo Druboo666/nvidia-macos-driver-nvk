@@ -11729,6 +11729,8 @@ static int nvmtl_asyncup_stage_take(size_t bytes, nvk_buffer *out)
 #define NVMTL_ASYNC_PLANES_MAX_BYTES (128ull << 20)
 #define NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT 2u
 #define NVMTL_ASYNC_PLANES_BURST_MAX_COUNT 4u
+#define NVMTL_ASYNC_PLANES_UHD_MAX_COUNT 5u
+enum { NVMTL_P010_BURST_NONE, NVMTL_P010_BURST_PAIR, NVMTL_P010_BURST_UHD };
 #define NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES (128ull << 20)
 #define NVMTL_ASYNC_PLANES_CACHE_BYTES (64ull << 20)
 #define NVMTL_ASYNC_PLANES_CACHE_COUNT 8u
@@ -11877,8 +11879,13 @@ static int nvmtl_asyncplanes_reserve(nvmtl_asyncplanes *au, size_t bytes, int di
     pthread_mutex_lock(&g_asyncplanes_mutex);
     const unsigned count = direct ? g_asyncplanes_direct_count : g_asyncplanes_snapshot_count;
     const uint64_t used = direct ? g_asyncplanes_direct_bytes : g_asyncplanes_snapshot_bytes;
-    const unsigned max_count = !direct ? NVMTL_ASYNC_PLANES_MAX_COUNT :
-        allow_burst ? NVMTL_ASYNC_PLANES_BURST_MAX_COUNT : NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT;
+    unsigned max_count = direct ? NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT : NVMTL_ASYNC_PLANES_MAX_COUNT;
+    if (direct && (allow_burst == NVMTL_P010_BURST_PAIR || allow_burst == NVMTL_P010_BURST_UHD)) {
+        max_count = NVMTL_ASYNC_PLANES_BURST_MAX_COUNT;
+        if (allow_burst == NVMTL_P010_BURST_UHD &&
+            bytes <= NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES / NVMTL_ASYNC_PLANES_UHD_MAX_COUNT)
+            max_count = NVMTL_ASYNC_PLANES_UHD_MAX_COUNT;
+    }
     const uint64_t max_bytes = direct ? NVMTL_ASYNC_PLANES_DIRECT_MAX_BYTES : NVMTL_ASYNC_PLANES_MAX_BYTES;
     if (!bytes || count >= max_count || used > max_bytes || bytes > max_bytes - used) {
         pthread_mutex_unlock(&g_asyncplanes_mutex);
@@ -11888,7 +11895,9 @@ static int nvmtl_asyncplanes_reserve(nvmtl_asyncplanes *au, size_t bytes, int di
     else { g_asyncplanes_snapshot_count++; g_asyncplanes_snapshot_bytes += bytes; }
     au->reserved_bytes = bytes;
     au->direct = direct != 0;
-    au->burst = direct && count >= NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT;
+    au->burst = NVMTL_P010_BURST_NONE;
+    if (direct && count >= NVMTL_ASYNC_PLANES_DIRECT_MAX_COUNT)
+        au->burst = count < NVMTL_ASYNC_PLANES_BURST_MAX_COUNT ? NVMTL_P010_BURST_PAIR : NVMTL_P010_BURST_UHD;
     pthread_mutex_unlock(&g_asyncplanes_mutex);
     return 0;
 }
@@ -12182,6 +12191,17 @@ static int nvmtl_asyncplanes_submit(nvk_queue *q, nvmtl_asyncplanes *au, nvk_ima
         // The process-lifetime serial queue is initialized before recording. dispatch_async_f has no recoverable
         // enqueue refusal, so after QueueSubmit the completion token always reaches its waiter.
         if (au->burst) nvmtl_p010_burst_note(1, au->reserved_bytes);
+        if (au->burst == NVMTL_P010_BURST_UHD) {
+            static _Atomic uint64_t fifth_queued;
+            const uint64_t n = atomic_fetch_add_explicit(&fifth_queued, 1, memory_order_relaxed) + 1;
+            if (n == 1 || !(n & 255u))
+                nvlog("P010 fifth direct bytes=%zu count=%llu", au->reserved_bytes, (unsigned long long)n);
+            if (nvmtl_compositor_wait_trace_enabled())
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                 "P010 fifth direct t=%{public}llu bytes=%{public}llu count=%{public}llu",
+                                 (unsigned long long)mach_absolute_time(), (unsigned long long)au->reserved_bytes,
+                                 (unsigned long long)n);
+        }
         dispatch_async_f(g_asyncplanes_queue, au, nvmtl_asyncplanes_finish);
         return NVMTL_SURFACE_UPLOAD_QUEUED;
     }
@@ -12354,7 +12374,12 @@ int nvmtl_vk_image_copy_p010_source_planes_async_traced(nvk_queue *q, nvk_image 
 
     nvmtl_asyncplanes *au = calloc(1, sizeof *au);
     if (!au) return nvmtl_asyncplanes_lease_refusal(&trace, &lease, NVMTL_SURFACE_UPLOAD_FALLBACK);
-    const int allow_burst = nvmtl_p010_allows_burst(images, plane_count, &lease, spans);
+    int allow_burst = NVMTL_P010_BURST_NONE;
+    if (nvmtl_p010_allows_burst(images, plane_count, &lease, spans)) {
+        const unsigned width = images[0]->w;
+        allow_burst = images[0]->h == 2160 && (width == 3840 || width == 4096)
+                    ? NVMTL_P010_BURST_UHD : NVMTL_P010_BURST_PAIR;
+    }
     if (nvmtl_asyncplanes_reserve(au, lease.buffer->size, 1, allow_burst)) {
         if (allow_burst) nvmtl_p010_burst_note(0, lease.buffer->size);
         free(au);

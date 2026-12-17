@@ -643,7 +643,8 @@ static void count_p010_lease_release(void *context) {
 }
 
 static int run_p010_backlog(backend_api *api, nvk_queue *queue, void *library) {
-    enum { Width = 3840, Height = 2160, Slots = 5 };
+    enum { Width = 3840, Height = 2160, Slots = 6 };
+    const unsigned attempts = getenv("P010_TEST_SIXTH") ? Slots : Slots - 1u;
     nvk_image images[Slots][2] = {{{0}}};
     nvmtl_p010_source_lease leases[Slots] = {{0}};
     source_lease_owner *owned[Slots] = {0};
@@ -655,7 +656,7 @@ static int run_p010_backlog(backend_api *api, nvk_queue *queue, void *library) {
     const char *check = getenv("P010_TEST_HELD_SLOTS");
     int result = -1;
     if ((hold && !check) || (!hold && check)) goto done;
-    for (unsigned k = 0; k < Slots; ++k) {
+    for (unsigned k = 0; k < attempts; ++k) {
         owned[k] = make_source_lease(api, Width, Height, k + 101, &leases[k]);
         if (!owned[k]) goto done;
         leases[k].release = count_p010_lease_release;
@@ -666,7 +667,7 @@ static int run_p010_backlog(backend_api *api, nvk_queue *queue, void *library) {
         }
     }
     if (hold) hold(1);
-    for (unsigned k = 0; k < Slots; ++k) {
+    for (unsigned k = 0; k < attempts; ++k) {
         nvk_image *pair[2] = { &images[k][0], &images[k][1] };
         const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
@@ -692,11 +693,11 @@ static int run_p010_backlog(backend_api *api, nvk_queue *queue, void *library) {
         }
         hold(0);
     }
-    if (count != Slots) {
+    if (count != attempts) {
         fprintf(stderr, "incomplete submission or incorrect slot ownership\n");
         return -1;
     }
-    for (unsigned k = Slots; k-- > 0;) {
+    for (unsigned k = attempts; k-- > 0;) {
         for (unsigned p = 0; p < 2; ++p) {
             api->image_upload_barrier(&images[k][p]);
             if (verify_image(api, queue, &images[k][p], out, Width >> p, Height >> p, 2u << p, k + 101, p))
@@ -704,10 +705,11 @@ static int run_p010_backlog(backend_api *api, nvk_queue *queue, void *library) {
         }
         if (wait_for_source_release(owned[k])) return -1;
     }
-    puts("PASS five 4K source leases, reverse readback, exact Y and UV, one release each");
+    if (attempts == Slots) puts("PASS six 4K source leases, reverse readback, exact Y and UV, one release each");
+    else puts("PASS five 4K source leases, reverse readback, exact Y and UV, one release each");
     result = 0;
 done:
-    for (unsigned k = 0; k < Slots; ++k) {
+    for (unsigned k = 0; k < attempts; ++k) {
         if (owned[k]) {
             api->buffer_destroy(&owned[k]->buffer);
             free(owned[k]->memory);
