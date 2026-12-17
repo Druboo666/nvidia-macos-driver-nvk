@@ -6,6 +6,12 @@ Revision 9 builds on Revision 8 at `614f9e98` and retains HighDelay main
 `945ebefc`. See the [profile](../build/geekaudio-341-r9.json) and
 [measurements](GEEKAUDIO-R9.md). Preserve these behaviors across merges.
 
+* Preserve the native RM telemetry and the existing temperature timer.
+  Keep the GA102 memory temperature limited to PCI 10de:2206. Preserve the
+  exact PCI model length and the Stats GPU memory alias. Check the SMC key
+  inventory and power management gates before enabling optional publication.
+  The implementation is adapted from GeekAudio commit a0d49a2a with the
+  vendored SDK notices. See [GPU sensors](GPU-SENSORS.md).
 * Stage the signed sensor helper with `build/stage_package.py --nvmtl-smi`.
   Use the 620.70.06 header and the read-only system memory mapping. Retain
   protocol v1 identity checks, numeric index mode and the third-party notices.

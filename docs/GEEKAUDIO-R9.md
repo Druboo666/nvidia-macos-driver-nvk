@@ -2,17 +2,27 @@
 
 [发布配置 / Build profile](../build/geekaudio-341-r9.json) · [修订 8 / Revision 8](GEEKAUDIO-R8.md) · [English](#english)
 
+## 原生 GPU 监控
+
+本次更新更换 NVRM 及 macOS 15 和 26 的 NVAccel。已装同名旧版的用户应重新下载驱动完整包，按发布页 SHA-256 校验。保留现有启动配置和可恢复的旧版驱动，安装后整机重启。
+
+- 在 RTX 3080 上，原版 Stats 的 GPU 内存数值和历史图已显示独显使用量。驱动在该卡的统计字典中为 Stats 提供按字节计的兼容读数，系统内存统计保持原值。Stats 的 Intel 版仍显示 ANE 和 FPS 不可用。
+- 已加载 VirtualSMC 时，驱动检查现有键位，提供只读的核心温度、有效平均功率和独立风扇控制器转速。已有风扇槽位会保留，包括 0 RPM。无需单独安装传感器内核扩展。启动参数 `nvsmcoff=1` 可禁用这一层。[采样和映射说明](GPU-SENSORS.md)
+- RTX 3080 GA102（PCI ID `10de:2206`）可在 NVAccel 读取显存温度。驱动核对设备和映射范围，读数无效时清除相应字段。此路径仅针对该设备 ID。显存与核心温度各自取样。
+- 原版 iStat Menus 7.50 的传感器面板已显示显卡温度、转速和两路频率。去掉 PCI 型号末尾多余的空字符后，型号保持完整，后缀分别为 Core 和 Memory。窄面板可能将 Memory 缩写为 Mem…。“CPU 与 GPU”摘要仍可能显示 0 RPM，可在“传感器”中核对实际转速。
+
+以上在 RTX 3080 10 GiB、macOS 26.7.4 上进行实机检查。正式包在编译时将本机源文件路径改为相对路径，NVRM 的构建标识因此不同。以下播放成绩来自本次监控更新之前的修订 9。
+
 ## 传感器工具
 
 完整包在 `/Library/GPUBundles/nvmtl/bin/nvmtl-smi` 安装只读工具。可直接运行 `/Library/GPUBundles/nvmtl/bin/nvmtl-smi 0` 获取第一张卡的常规读数。需要指定设备时，用 `--sensors` 加当前启动会话的 NVAccel 十进制注册表 ID。详细字段和采样约定见[传感器协议](NVMTL-SMI-SENSORS.md)。
 
 工具一次返回所选 GPU 的时钟、温度、分路风扇、瞬时与平均功率、P-State、利用率和显存信息。读数取决于设备和固件。首次读到 0 RPM 无法区分未接风扇和停转，显存温度无有效来源时省略。显存活动字节数和驱动页分配器用量分开显示。新工具随运行库安装、备份与卸载，无需另装 SMC 插件。
 
-本次重打包沿用已发布的 BAR1 版本内核组件和 Metal 插件。只需要菜单栏读数且已安装上一份含 BAR1 的 r9 时，更新带有该工具的 [NVControl v2.1.5](https://github.com/GeekAudio/NVControl/releases/tag/v2.1.5) 即可。
 
 ## BAR1 地址与 Above 4G
 
-修订 9 已补齐两项 PCI 读数。已安装早期修订 9 的用户需要重新下载完整包并更新驱动，重启后再读新字段。当前完整包以发布页的 SHA-256 为准。NVRM 的 UUID 为 `41531A75-37B2-378F-AEF0-5493A2B424EF`。
+修订 9 已补齐两项 PCI 读数。已安装早期修订 9 的用户需要重新下载完整包并更新驱动，重启后再读新字段。当前完整包以发布页的 SHA-256 为准。NVRM 的 UUID 为 `D429A2E7-852E-39C2-BFFB-4642B9B99855`。
 
 | 所选 GPU 的 IOPCIDevice 属性 | 单位与含义 |
 | --- | --- |
@@ -21,7 +31,7 @@
 
 驱动先检查当前 GPU，再按需检查系统里其他活动 PCI 设备。使用未经过 IOMMU 转换的物理地址。结果描述驱动启动时能观察到的路由，无法据此判断 BIOS 菜单选项或显卡是否独占高地址。原有的接管前窗口、当前大小、ReBAR 状态与硬件上限独立记录。无 ReBAR 能力或读取失败也能提供有效的地址和路由证据。
 
-仅增加遥测。BAR 分配、窗口缩放、DMA、休眠唤醒与显示策略保持不变。下文播放记录来自同版初次构建。此次新 NVRM 在两条分支通过优化和地址与未定义行为检查构建的 77 项 BAR1 与 16 项地址及路由检查，分别通过独立的辅助内核集合链接验证。
+前次 BAR1 遥测通过 77 项 BAR1 与 16 项地址及路由检查。
 
 ## AppleVTD 自动优化
 
@@ -52,12 +62,27 @@ RTX 3080 10 GiB，Intel macOS 26.7.4，AppleVTD 已启用。主屏 3840 × 2160 
 
 ## English
 
+Revision 9 now includes native accelerator telemetry and optional read-only
+[VirtualSMC readings](GPU-SENSORS.md). Existing fan slots are preserved.
+The boot argument `nvsmcoff=1` disables SMC publication. Memory temperature
+is enabled for the tested GA102 RTX 3080 with PCI ID `10de:2206`.
+
+The original Stats GPU display showed discrete memory usage and its history.
+ANE and FPS remain unavailable on Intel in that reader. iStat Menus 7.50
+showed the measured fan speed in Sensors. Its CPU & GPU summary can still
+show 0 RPM. The PCI model retains the full name and no longer includes
+a trailing NUL before the Core and Memory suffixes. Narrow panels may
+truncate the second suffix.
+
+Hardware checks used one RTX 3080 on Intel macOS 26.7.4. The packaged NVRM
+was rebuilt with a relative source path, changing its build ID. Download the
+refreshed driver, verify its checksum, install and reboot for the new readings.
+
 The refreshed archive installs the read-only [sensor helper](NVMTL-SMI-SENSORS.md) at
 `/Library/GPUBundles/nvmtl/bin/nvmtl-smi`. Index mode remains available. The
 `--sensors` mode checks the selected accelerator and PCI parent, reports
 per-slot fan data, power, clocks and memory, and omits unavailable sensors.
-No additional SMC extension is needed. This package retains the kernel and
-Metal binaries from the previous BAR1 refresh.
+No additional SMC extension is needed. The Metal binaries match the previous release.
 
 Revision 9 includes two readings on the selected GPU's PCI provider.
 `nvrm-bar1-addr` is the final 64-bit CPU physical base in bytes when available.

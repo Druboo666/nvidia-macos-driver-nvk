@@ -23,6 +23,8 @@ These keys are in NVAccel's `PerformanceStatistics` dictionary:
 
 | Keys sharing a value | Value |
 | --- | --- |
+| `GPU Memory Temperature(C)` | GA102 RTX 3080 (10de:2206) graphics memory temperature in Celsius when valid |
+| `In use system memory`, `inUseVidMemoryBytes` | Per-accelerator in-use video memory in bytes, including a compatibility alias for Stats |
 | `Temperature(C)`, `GPU Temperature(C)` | Existing GPU temperature in degrees Celsius |
 | `Device Utilization %`, `GPU Core Utilization %`, `GPU Activity(%)`, `GPU Core Utilization` | Graphics engine utilization, 0–100 |
 | `GPU Memory Utilization %`, `GPU FB Utilization(%)` | Memory controller utilization, 0–100; not VRAM allocation |
@@ -68,6 +70,14 @@ independent validity and timestamps. Unsupported or failed readings are omitted.
 Repeated firmware timestamps do not refresh the cache; samples older than five
 seconds disappear. After a sleep cycle, a new timestamp must show that polling
 has resumed before values are published again.
+
+The RTX 3080 memory reading uses a separate field on the existing BAR0 mapping.
+The device gate and field layout follow the [GA102 entry](https://github.com/olealgoritme/gddr6/blob/master/lib/src/gddr6.c#L43)
+and its [decoder](https://github.com/olealgoritme/gddr6/blob/master/lib/src/gddr6.c#L158).
+No Linux mapping code is included. This register is hardware-specific.
+The top-level NVAccel properties are `NVRMVRAMTemperatureC` and
+`NVRMVRAMTemperatureSource` with source `ga102-bar0-e2a8`. A client using
+this fallback must match the selected accelerator.
 
 ## Optional SMC publication
 

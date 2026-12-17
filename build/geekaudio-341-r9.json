@@ -1,8 +1,8 @@
 {
   "release": "v3.4.1-geekaudio.9-stable",
-  "base": "614f9e982c419c7faa6f9659c0d1a1893c784ad8",
-  "base_archive_sha256": "e9aa8af5e117d61e50ba0c0d38318f70191d6c15144c7dc42ea4086646285d34",
-  "base_manifest_sha256": "1d043a9323ec10fb2de06f577ada455a621377a1a1cb31386c1a2abae2ff687a",
+  "base": "92d2a7923f6daa42a5c51c4b1333859ab3454f58",
+  "base_archive_sha256": "adcfb16f8f3cb75a32d1d7068effda0612115e005b8f16ea1de01dc9ffdeaf3e",
+  "base_manifest_sha256": "43cb11c59db66f8c02d4829a0243be755b9a1b10e00d803bf6350b76e9efb8fb",
   "upstream_release": "c483aa8b1da76cfccf0a820aac95c3efb3847768",
   "upstream_main": "945ebefcd1e80b82db438202e732953eb9eeeb49",
   "build": {
@@ -26,11 +26,11 @@
     "NVMTL_WS_FIRST_USE": "WindowServer",
     "NVMTL_WS_COMPACT_RESOURCES": "WindowServer"
   },
-  "runtime_source": "7b228a9154c0c6048ce3955b14abb3dbec28e8f7",
+  "runtime_source": "32c68ea8713375181c0c0afc7c874cbd39f8cce0",
   "components": {
     "NVRM": {
-      "uuid": "41531A75-37B2-378F-AEF0-5493A2B424EF",
-      "sha256": "b3499d97ebe481fc7bb1bd86fb211165cff3011db637d9a61adfe0513d7d9189"
+      "uuid": "D429A2E7-852E-39C2-BFFB-4642B9B99855",
+      "sha256": "c22c6313c10a302b97c941c97ff462450499799c4f472bd59459044e1fe94fd8"
     },
     "NVRMFB": {
       "uuid": "DDA90677-39DC-39D0-BD56-6218742A018F",
@@ -41,12 +41,12 @@
       "sha256": "2aaa2d7ccebde863b6c0810d68d2ce36ffee6ad36eb3667ac44b16cdec09c9f6"
     },
     "NVAccel26": {
-      "uuid": "B59193C7-ABE2-37FF-B39A-7DABE56843C2",
-      "sha256": "bdc86b72c1deb30e45f490caf47cdbe9cdf66030f8de95ade663568a48e75680"
+      "uuid": "4D5E547C-6EB0-31DF-BA1B-1705BD090EAD",
+      "sha256": "47ccd6884535b1101e2756b8758488758bf939459491b3a1028a7e04b87c603b"
     },
     "NVAccel15": {
-      "uuid": "54E1AEEE-DE57-3C2C-9D63-854CB511CE6E",
-      "sha256": "293977a73a3d63ed57282fba6ee80e680f5b27bdf635ab4adfc73f71636ef4b6"
+      "uuid": "32F04984-99BF-3024-BC96-DF86C341E691",
+      "sha256": "fbd49db960945136d7c159adc9fe14922cf50a7e914e32a6a983cd50e176903c"
     },
     "NVK": {
       "uuid": "DA681FC4-2B79-36E1-B004-D6717E1037E9",
@@ -90,5 +90,18 @@
     "mesa": "fec8830e9c94b1d67f3d8469467d5529fb2978cd",
     "ogkm": "e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9",
     "rusd_bytes": 3184
+  },
+  "monitoring": {
+    "nvaccel_smc_abi": 1,
+    "disable_smc_boot_arg": "nvsmcoff=1",
+    "ga102_memory_temperature_pci_ids": [
+      "10de:2206"
+    ],
+    "source_licenses": [
+      "SMCNvidiaGPU-LICENSE.txt",
+      "VirtualSMC-LICENSE.txt",
+      "Lilu-LICENSE.txt"
+    ],
+    "model_terminator": false
   }
 }
