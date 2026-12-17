@@ -28,8 +28,10 @@ static uint64_t cpu(void) {
 }
 int main(int argc, char **argv) { @autoreleasepool {
     const BOOL paired=argc==7 && !strcmp(argv[6],"paired");
-    if((argc!=6 && !paired) || argv[1][0]!='/')return 2;
+    const BOOL sharedInput=argc==7 && !strcmp(argv[6],"reuse");
+    if((argc!=6 && !paired && !sharedInput) || argv[1][0]!='/')return 2;
     unsigned n=(unsigned)atoi(argv[2]),count=(unsigned)atoi(argv[3]),managed=(unsigned)atoi(argv[4]),pace=(unsigned)atoi(argv[5]);
+    if(sharedInput && (managed || count!=4))return 2;
     if((paired && count<4) || n<10 || n>4096 || count<2 || count>8 || managed>1 || pace>30000)return 2;
     assert(!pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0));
     assert(dlopen(argv[1],RTLD_LOCAL|RTLD_NOW));
@@ -81,6 +83,8 @@ int main(int argc, char **argv) { @autoreleasepool {
                 [blit copyFromBuffer:host sourceOffset:0 toBuffer:checks destinationOffset:0 size:4096];
             }else if(paired && j==2){
                 [blit fillBuffer:checks range:NSMakeRange(4096*j,4096) value:(uint8_t)(v+66)];
+            }else if(sharedInput && j==3){
+                [blit copyFromBuffer:host sourceOffset:0 toBuffer:checks destinationOffset:4096*j size:4096];
             }else if(managed && j==3){
                 [blit copyFromBuffer:staging sourceOffset:0 toBuffer:checks destinationOffset:4096*j size:4096];
             }else{
@@ -114,7 +118,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         const uint64_t end=now();
         for(unsigned j=0;j<count;j++){
             const unsigned char *ptr=(const unsigned char*)checks.contents+4096*j;
-            const unsigned char expected=managed && j==3 ? 94 : (unsigned char)(v+j);
+            const unsigned char expected=sharedInput && j==3 ? v : managed && j==3 ? 94 : (unsigned char)(v+j);
             for(unsigned k=0;k<4096;k++)assert(ptr[k]==expected);
         }
         if(i>=24){

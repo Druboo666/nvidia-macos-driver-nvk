@@ -21,6 +21,7 @@ source = r'''
 #include <stdio.h>
 #include <stdint.h>
 #include <unistd.h>
+#define nvlog(...) ((void)0)
 static unsigned logged;
 static void acceptLog(const char *format, ...) { if (strstr(format, "event=ws_idle_submit ")) ++logged; }
 static uint64_t nvmtl_global_trace_id(id cb) { return (uint64_t)(uintptr_t)(__bridge const void *)cb; }
@@ -60,6 +61,12 @@ static unsigned inlineCount;
 static _Atomic int gsub_inflight, nvmtl_ws_marks_on;
 static BOOL server, late, allowAhead, failSubmit, raiseError;
 static unsigned directCalls, pumps, state;
+static unsigned immediate;
+static BOOL nvmtl_ahead_handoff(void) {
+    assert(!pumps && !directCalls && state == 4);
+    ++immediate;
+    return YES;
+}
 static NSMutableArray *nvmtl_pending_buffers;
 static _Thread_local const void *nvmtl_waiting_submit;
 static BOOL nvmtl_compositor_wait_trace_enabled(void) {return YES;}
@@ -212,7 +219,7 @@ int main(void) {
     assert(nvmtl_ws_select_submit_option("applevtd") && releasedVtd==1);
 
     unsigned acceptedPeers=0;
-    for(int pass=0;pass<13;pass++) for(int arm=0;arm<192;arm++)@autoreleasepool{
+    for(int pass=0;pass<13;pass++) for(int arm=0;arm<204;arm++)@autoreleasepool{
         if(pass>=3) {
             const int selected = pass==8 ? 94 : (pass==7 || pass>=11) ? 92 : 35;
             if(arm!=selected) continue;
@@ -234,7 +241,7 @@ int main(void) {
         p->copyInputs=@[b];
         cb->_parts=[NSMutableArray arrayWithObject:p];
         nvmtl_pending_buffers=[NSMutableArray new];
-        state=directCalls=pumps=logged=0;
+        state=directCalls=pumps=logged=immediate=0;
         nvmtl_waiting_submit=(__bridge const void *)cb;
         server=allowAhead=YES;late=nvmtl_idle_submitting=nvmtl_pumping=raiseError=failSubmit=NO;
         atomic_store(&gsub_inflight,0);atomic_store(&nvmtl_ws_marks_on,1);
@@ -367,7 +374,36 @@ int main(void) {
                 prev->_nextSubmit=0;prior->queueSubmitted=prior->claimed=NO;
                 prior->copyInputs=p->copyInputs=nil;
                 prior->commands.cb=(void*)9;prior->encoders=1;
-                if (arm>=182) {
+                if (arm >= 192) {
+                    prev->_nextSubmit = 1;
+                    prior->queueSubmitted = prior->claimed = YES;
+                    prior->copyInputs = p->copyInputs = @[b];
+                    int depth = arm == 193 || arm == 194 || arm == 196 ? 5 : arm == 195 ? 6 : 4;
+                    int peers = arm == 194 ? 2 : arm == 196 ? 1 : 0;
+                    for (int i = 2; i < depth; ++i) {
+                        NVMTLCommandBuffer *entry = [NVMTLCommandBuffer new];
+                        entry->_committed = YES;
+                        entry->_nextSubmit = 1;
+                        entry->_queue = i - 2 < peers ? cb->_queue : [NVMTLQueue new];
+                        if (entry->_queue == cb->_queue) {
+                            NVMTLQueueReservation *slot = [NVMTLQueueReservation new];
+                            slot->buffer = entry;
+                            entry->_reservation = slot;
+                            [entry->_queue->_reservations insertObject:slot atIndex:0];
+                        }
+                        NVMTLSubmissionPart *queued = [NVMTLSubmissionPart new];
+                        queued->queueSubmitted = queued->claimed = YES;
+                        entry->_parts = [NSMutableArray arrayWithObject:queued];
+                        [nvmtl_pending_buffers insertObject:entry atIndex:0];
+                    }
+                    if (arm == 197) rb->buffer = prev;
+                    if (arm == 198) ra->buffer = nil;
+                    if (arm == 199) batchAllowed = NO;
+                    if (arm == 200) nvmtl_waiting_submit = NULL;
+                    if (arm == 201) p->waitEvent = @1;
+                    if (arm == 202) p->signalEvent = @1;
+                    if (arm == 203) late = YES;
+                } else if (arm>=182) {
                     for (int j=0;j<2;++j) {
                         NVMTLCommandBuffer *older=[NVMTLCommandBuffer new];
                         older->_committed=YES;older->_nextSubmit=1;
@@ -539,6 +575,7 @@ int main(void) {
                                 arm==49 || arm==55 || arm==56 || (arm>=67 && arm<=70) || arm==86 || arm==87);
         if(observedOverlap!=(unsigned)(arm>=35 && expected))fprintf(stderr,"arm=%d overlap=%u expected=%u\n",arm,observedOverlap,(unsigned)expected);
         assert(observedOverlap==(unsigned)(arm>=35 && expected));
+        assert(immediate == (unsigned)(arm >= 192 && arm <= 194));
         assert(directCalls==(unsigned)expected);
         assert(handoffOffered==handoffTaken && handoffOffered==(unsigned)(pass==4 || pass==6 || pass==7));
         if(handoffOffered) {
@@ -550,12 +587,13 @@ int main(void) {
         assert(batchHits==(unsigned)batched);
         assert(followupCount==(unsigned)(arm==70 || arm==86));
         if (arm>=70 && arm<92) assert(!nvmtl_ws_last_submit);
-        const BOOL keepWorker = paired || batched || arm==35 || arm==36 || arm==49 || arm==70 || arm==86;
+        const BOOL keepWorker = immediate || paired || batched || arm==35 || arm==36 || arm==49 || arm==70 || arm==86;
         assert(nvmtl_pump_generation==(uint64_t)keepWorker);
         assert(pumps==(unsigned)!keepWorker && nvmtl_idle_submitting==(arm==21 || arm==61));
         [nvmtl_pending_buffers removeAllObjects];
     }
     assert(acceptedPeers==3);
+    puts("PASS 36 contended schedule checks, queue membership, signal, policy and depth exclusions");
     puts("PASS fourth command with no copies or checked disjoint input, alias, policy and deeper exclusions");
     puts("PASS eligible paired callback handoff and fallback exclusions");
     puts("PASS 40 reserved-tail paths with and without inline callbacks, ownership, ordering, cap, alias, failure and recheck");

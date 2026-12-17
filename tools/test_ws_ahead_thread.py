@@ -107,7 +107,32 @@ int main(int argc, char **argv) { @autoreleasepool {
     quiet();
     assert(atomic_load(&passes) == before);
     @synchronized ([NVMTLCommandBuffer class]) { nvmtl_idle_submitting = NO; }
+    if (!nvmtl_ahead_signal) assert(!nvmtl_ahead_handoff());
     if (nvmtl_ahead_signal) {
+        dispatch_suspend(original_queue);
+        int served = atomic_load(&passes);
+        for (int cycle = 0; cycle < 40; ++cycle) {
+            @synchronized ([NVMTLCommandBuffer class]) {
+                assert(nvmtl_ahead_handoff());
+                assert(!nvmtl_ahead_handoff());
+            }
+            quiet();
+            assert(atomic_load(&passes) == served + cycle + 1);
+        }
+        dispatch_resume(original_queue);
+        dispatch_sync(original_queue, ^{});
+        assert(atomic_load(&passes) == served + 40);
+        before += 40;
+        NSCondition *waiting = [NSCondition new];
+        [waiting lock];
+        atomic_store(&nvmtl_ahead_state, NVMTL_AHEAD_HANDOFF);
+        nvmtl_ahead_wait_once(waiting);
+        [waiting unlock];
+        dispatch_sync(original_queue, ^{});
+        quiet();
+        ++before;
+        assert(atomic_load(&passes) == before);
+        assert(!nvmtl_ahead_drain());
         dispatch_suspend(original_queue);
         int saved = atomic_load(&passes);
         NSCondition *condition = [NSCondition new];
@@ -131,6 +156,17 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     assert(calls == (mode == 1 || mode == 2 || mode == 5));
     assert(atomic_load(&passes) == before + 300);
+    if (nvmtl_ahead_signal) {
+        dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+            for (unsigned i = 0; i < 1000; ++i) {
+                atomic_fetch_add(&generation, 1);
+                if (((k + i) & 1) || !nvmtl_ahead_handoff()) nvmtl_ahead_kick();
+            }
+        });
+        quiet();
+        dispatch_sync(original_queue, ^{});
+        assert(atomic_load(&done) == 42301 && !nvmtl_ahead_drain());
+    }
     printf("PASS mode=%d generation=%d starts=%d runs=%d\n", mode, atomic_load(&done), calls, atomic_load(&passes));
     return 0;
 } }
