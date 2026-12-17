@@ -61,6 +61,7 @@ struct NVRMNVDAFramebuffer {
     IOReturn unregisterInterrupt(void *);
     bool fHwVblArmed=false;
     uint64_t fVblPhasePeriod=0;
+    uint64_t fVblReferencePeriod=0;
     NvrmVblPhase fVblPhase;
     bool fHwVblTracePending=false;
     UInt64 fHwVblTraceTick=0,fHwVblTracePendingCount=0;
@@ -303,6 +304,108 @@ static void startup()
     printf("PASS %u primary/secondary callback replays at boot policy %d\n", cases, expected);
 }
 
+static void sparseDelivery()
+{
+    using V = NvrmVblPhase;
+    constexpr uint64_t observed = 16666666, raster = 16666729;
+    constexpr uint64_t start = 1782652963606ull;
+    struct Span { unsigned cycles; int64_t phase; };
+    constexpr Span samples[] = {
+        {1595, 2821931}, {2088, -2487117}, {1264, 4222438}, {6663, 4518713},
+        {9644, 685479}, {300, 1200361}, {26415, 81861}, {400, 490593},
+        {128, 0}, {45, -3}, {8, 520833}, {8, 520834}, {8, 8333333},
+        {9, 8333332}, {16383, 3200000}, {16384, 3200000}, {64, -4585477}
+    };
+    static_assert(start + 1595 * observed + 2821931 == 1809239117807ull);
+    unsigned cases = 0, extra = 0;
+    for (unsigned head : {0u, 1u}) for (int mask : {0, 1, 3, 4, 12})
+    for (bool calibrated : {false, true}) for (const auto &z : samples) {
+        NVRMNVDAFramebuffer fb;
+        OSObject target;
+        Listener v = {&fb, &target, nullptr, 0, 0};
+        gVblPhaseMask = mask;
+        gVblRequestMask = 3;
+        gVblQueueMask = 0;
+        fb.fHead = head;
+        fb.fVblPhasePeriod = raster;
+        fb.fVblReferencePeriod = calibrated ? observed : 0;
+        fb.install(callback, &target, &v, &v.handle);
+        auto tick = [&](uint64_t t, bool armed) {
+            clockValue = t;
+            if (armed) assert(!fb.setInterruptState(v.handle, kEnabledInterruptState));
+            fb.scheduleCall(&fb.hw, 0);
+            fb.fire();
+        };
+        assert(!fb.setInterruptState(v.handle, kDisabledInterruptState));
+        for (unsigned n = 12; n > 0; --n) tick(start - n * observed, false);
+        tick(start, true);
+        assert(v.calls == 1);
+        assert(!fb.setInterruptState(v.handle, kDisabledInterruptState));
+        const auto before = gVblRequests[head];
+        for (unsigned n = 1; n <= z.cycles; ++n) {
+            const int64_t offset = n + 7 >= z.cycles ? z.phase : 0;
+            tick(start + n * observed + offset, n == z.cycles);
+        }
+        const auto policy = V::mode(mask, head);
+        const bool compare = !head && calibrated && policy != V::Off && z.cycles < 16384;
+        const bool late = compare && z.phase > int64_t(observed / 32) && z.phase < int64_t(observed / 2);
+        const bool held = late && policy == V::Guard;
+        assert(gVblRequests[head].referenceChecks - before.referenceChecks == int(compare));
+        assert(gVblRequests[head].referenceExtra - before.referenceExtra == int(late));
+        assert(gVblRequests[head].phaseLate - before.phaseLate == int(late));
+        assert(gVblRequests[head].phaseDeferred - before.phaseDeferred == int(held));
+        assert(v.calls == 2u - unsigned(held));
+        tick(start + (z.cycles + 1) * observed + z.phase, false);
+        assert(v.calls == 3u - unsigned(held));
+        assert(fb.refs == 1 && target.refs == 1 && !fb.hw.pending && !locked);
+        extra += late;
+        ++cases;
+    }
+    for (unsigned scenario = 0; scenario < 13; ++scenario) {
+        V f;
+        auto edge = [&](uint64_t stamp, uint64_t ref = 16666666) { f.edge(V::Guard, raster, stamp, false, ref); };
+        for (unsigned i = 0; i <= 8; ++i) edge(start - (8 - i) * observed);
+        assert(f.delivery(V::Guard, raster, start, true, observed) == V::Timely);
+        if (scenario == 0) f.reset();
+        if (scenario == 1) f.edge(V::Off, raster, start + observed, false, observed);
+        if (scenario == 2) f.edge(V::Guard, raster, start + observed, true, observed);
+        if (scenario == 3) f.edge(V::Observe, raster, start + observed, false, observed);
+        if (scenario == 4) f.edge(V::Guard, 0, start + observed, false, observed);
+        if (scenario == 5) edge(start + observed, 0);
+        if (scenario == 6) edge(start + observed, observed + 1);
+        if (scenario == 7) edge(start);
+        if (scenario == 8) edge(start + 3 * observed);
+        if (scenario == 9) f.delivery(V::Guard, raster, start + observed, false, observed);
+        if (scenario == 10) f.edge(V::Guard, raster + 1, start + observed, false, observed);
+        if (scenario == 11) f.delivery(V::Guard, raster, start + observed, true, observed);
+        if (scenario == 12) edge(start + observed, 1);
+        for (unsigned n = scenario == 8 ? 4u : 2u; n < 12; ++n) edge(start + n * observed);
+        const uint64_t t = start + 20 * observed + 2821931;
+        for (unsigned i = 8; i > 0; --i) edge(t - i * observed);
+        edge(t);
+        assert(f.delivery(V::Guard, raster, t, true, observed) == V::Timely);
+        assert(f.reference == V::None);
+    }
+    for (unsigned noisy = 0; noisy < 3; ++noisy) {
+        V f;
+        const uint64_t stop = start + 1595 * observed + 2821931;
+        for (unsigned i = 0; i <= 8; ++i) f.edge(V::Guard, raster, start - (8 - i) * observed, false, observed);
+        assert(f.delivery(V::Guard, raster, start, true, observed) == V::Timely);
+        for (unsigned i = 1; i < 1595; ++i) {
+            uint64_t noise = (noisy && i == 1592) ? 900000 : 0;
+            if (noisy == 2 && i == 1593) noise = 2550000;
+            f.edge(V::Guard, raster, start + i * observed + noise, false, observed);
+        }
+        f.edge(V::Guard, raster, stop, false, observed);
+        assert(f.delivery(V::Guard, raster, stop, true, observed) == V::Defer);
+        assert(f.reference == (noisy ? V::Extra : V::Compared));
+        f.edge(V::Guard, raster, stop + observed, false, observed);
+        assert(f.delivery(V::Guard, raster, stop + observed, true, observed) == V::Pass);
+    }
+    gVblPhaseMask = 0;
+    printf("PASS %u sparse delivery cases, %u extra late classifications, 13 discontinuities and 3 edge histories\n", cases, extra);
+}
+
 static void phaseGuard()
 {
     using V = NvrmVblPhase;
@@ -413,6 +516,7 @@ int main()
     startup();
     deferred();
     phaseGuard();
+    sparseDelivery();
     OSObject target;
     for(int mask=0;mask<=4;++mask)for(unsigned head=0;head<=2;++head) {
         gVblRequestMask=mask;

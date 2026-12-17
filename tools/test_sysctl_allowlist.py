@@ -104,6 +104,15 @@ for head in (0, 1):
         arm(name + " is a read-only counter", flags == ["CTLFLAG_RD | CTLFLAG_LOCKED"] and
             contents.count("SYSCTL_QUAD(_debug, OID_AUTO, " + name + ",") == 1 and
             contents.count("sysctl_register_oid(&sysctl__debug_" + name + ");") == 1)
+for field, storage in (("checks", "referenceChecks"), ("extra", "referenceExtra")):
+    name = "nvrmfb_vbl_phase_reference_" + field + "_h0"
+    decls = [m.group(2).split(",") for m in DECL.finditer(contents) if m.group(1) == name]
+    arm(name + " is a read-only primary counter", len(decls) == 1 and
+        decls[0][0].strip() == "CTLFLAG_RD | CTLFLAG_LOCKED" and
+        decls[0][1].strip() == "&gVblRequests[0]." + storage and
+        contents.count("SYSCTL_QUAD(_debug, OID_AUTO, " + name + ",") == 1 and
+        contents.count("sysctl_register_oid(&sysctl__debug_" + name + ");") == 1 and
+        name[:-1] + "1" not in contents)
 arm("every shipped sysctl is reviewed: none user-writable, writable ones listed, physical-memory ones gated",
     not allp, "; ".join(allp))
 # the check itself fires (negative controls on synthetic sources)

@@ -926,6 +926,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fVblEnabled = true;
     bool fHwVblArmed = false;
     uint64_t fVblPhasePeriod = 0;
+    uint64_t fVblReferencePeriod = 0;
+    uint64_t vblReferencePeriodAbs() const;
     NvrmVblPhase fVblPhase;
     bool queueHwVblLocked(bool trace);
     void deliverRequestedVbl(bool hardware = false);
@@ -3829,12 +3831,33 @@ uint64_t NVRMNVDAFramebuffer::vblPeriodAbs()
     uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;
 }
 #if defined(NVRMFB_VBL_REQUESTS)
+uint64_t NVRMNVDAFramebuffer::vblReferencePeriodAbs() const
+{
+#if defined(NVRMFB_VBL_PRIMARY_GUARD) && NVRMFB_VBL_PRIMARY_GUARD && defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60 && defined(NVRMFB_T2751U_VBL_CALIBRATION) && NVRMFB_T2751U_VBL_CALIBRATION
+    if (fHead || fIndex || !fT2751UAttempted || !fT2751UActive || !fT2751UTrimmed ||
+        (fRotationEnabled && (fTransform & kIOScaleRotateFlags)) || fInternal || fStandby ||
+        fDpyLost || fHeadSlept || fHidden || fConsoleAperture || fSurActive || fSurBuilding ||
+        fVrrOn || fHdrActive || fSubmissionFaulted || !nvrmT2751UTiming(fMode.timings, true, true)) return 0;
+    if (fCurId == kModeId) {
+        if (fBootW && !nvrmT2751UTiming(fBootMode.timings, true, true)) return 0;
+    } else if (!nvrmT2751UTrimRaster(fCurDT) || fCurDT.minPixelClock != fCurDT.pixelClock ||
+               fCurDT.maxPixelClock != fCurDT.pixelClock) return 0;
+    uint64_t ticks = 0;
+    const uint64_t pixels = (uint64_t)fMode.timings.hTotal * fMode.timings.vTotal;
+    nanoseconds_to_absolutetime(1000000000ull * pixels / kT2751UClock60, &ticks);
+    return ticks;
+#else
+    return 0;
+#endif
+}
+
 static int gVblRequestMask = NVRMFB_VBL_REQUESTS;
 static int gVblQueueMask = 0;
 static int gVblPhaseMask = NvrmVblPhase::startupMask(NVRMFB_VBL_REQUESTS);
 struct NvrmVblStats {
     SInt64 enables, disables, forwarded, masked, skipped, unarmed;
     SInt64 phaseChecks, phaseLate, phaseDeferred;
+    SInt64 referenceChecks, referenceExtra;
 };
 static NvrmVblStats gVblRequests[2];
 
@@ -3890,7 +3913,8 @@ bool NVRMNVDAFramebuffer::queueHwVblLocked(bool trace)
     const auto phase = NvrmVblPhase::mode(__atomic_load_n(&gVblPhaseMask, __ATOMIC_RELAXED), fHead);
     if (phase != NvrmVblPhase::Off && fVbl.proc &&
         nvrmVblHeadSelected(__atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED), fHead))
-        fVblPhase.edge(phase, __atomic_load_n(&fVblPhasePeriod, __ATOMIC_ACQUIRE), mach_absolute_time(), trace);
+        fVblPhase.edge(phase, __atomic_load_n(&fVblPhasePeriod, __ATOMIC_ACQUIRE), mach_absolute_time(), trace,
+                       fHead ? 0 : __atomic_load_n(&fVblReferencePeriod, __ATOMIC_ACQUIRE));
     else fVblPhase.reset();
     if (trace || !fVbl.proc || fVblEnabled ||
         !nvrmVblHeadSelected(__atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED), fHead) ||
@@ -3922,8 +3946,11 @@ void NVRMNVDAFramebuffer::deliverRequestedVbl(bool hardware)
                 }
                 const auto phase = NvrmVblPhase::mode(__atomic_load_n(&gVblPhaseMask, __ATOMIC_RELAXED), fHead);
                 if (hardware && phase != NvrmVblPhase::Off) {
-                    const auto verdict = fVblPhase.delivery(phase, __atomic_load_n(&fVblPhasePeriod, __ATOMIC_ACQUIRE),
-                                                           mach_absolute_time(), armed);
+                    const auto period = __atomic_load_n(&fVblPhasePeriod, __ATOMIC_ACQUIRE);
+                    const auto reported = fHead ? 0 : __atomic_load_n(&fVblReferencePeriod, __ATOMIC_ACQUIRE);
+                    const auto verdict = fVblPhase.delivery(phase, period, mach_absolute_time(), armed, reported);
+                    if (fVblPhase.reference != NvrmVblPhase::None) OSAddAtomic64(1, &stats.referenceChecks);
+                    if (fVblPhase.reference == NvrmVblPhase::Extra) OSAddAtomic64(1, &stats.referenceExtra);
                     if (verdict != NvrmVblPhase::Pass) OSAddAtomic64(1, &stats.phaseChecks);
                     if (verdict == NvrmVblPhase::WouldDefer || verdict == NvrmVblPhase::Defer)
                         OSAddAtomic64(1, &stats.phaseLate);
@@ -4026,6 +4053,10 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
 #if defined(NVRMFB_VBL_REQUESTS)
         const uint64_t stablePeriod = hwLive && me->fHwVblCb && me->fOwnsHead && !me->fVrrOn &&
             me->fModeSet && !me->fDpyLost && me->fMode.timings.pixelClockHz ? per : 0;
+        if (!me->fHead) {
+            const uint64_t reference = stablePeriod ? me->vblReferencePeriodAbs() : 0;
+            __atomic_store_n(&me->fVblReferencePeriod, reference, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&me->fVblPhasePeriod, stablePeriod, __ATOMIC_RELEASE);
         if (!hwLive)
 #else
@@ -6067,9 +6098,13 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vbl_phase_mask, CTLFLAG_RW | CTLFLAG_LOCKED,
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_checks_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
             &gVblRequests[0].phaseChecks, "Isolated hardware VBLs checked against seven preceding edges");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_late_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
-            &gVblRequests[0].phaseLate, "VBLs outside the recent cadence with six agreeing references");
+            &gVblRequests[0].phaseLate, "VBLs late against recent edges or the calibrated callback reference");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_deferred_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
             &gVblRequests[0].phaseDeferred, "Isolated late VBLs left pending for the next enabled edge");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_reference_checks_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].referenceChecks, "Isolated head zero callbacks compared with a previous calibrated delivery");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_reference_extra_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].referenceExtra, "Additional late head zero callbacks identified only by the delivered phase");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_checks_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
             &gVblRequests[1].phaseChecks, "Isolated hardware VBLs checked against seven preceding edges");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_phase_late_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -6271,6 +6306,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_checks_h0);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_late_h0);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_deferred_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_reference_checks_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_reference_extra_h0);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_checks_h1);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_late_h1);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_phase_deferred_h1);
