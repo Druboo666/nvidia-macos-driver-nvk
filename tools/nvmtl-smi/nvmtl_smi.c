@@ -14,10 +14,19 @@
 #include <sys/sysctl.h>
 #include "rusd_format.h"
 #include "tgp_format.h"
+#include "sensor_registry.h"
 
 int main(int argc, char **argv)
 {
-    unsigned want = argc > 1 ? (unsigned)atoi(argv[1]) : 0;
+    const bool sensors = argc > 1 && !strcmp(argv[1], "--sensors");
+    struct sensor_device device = {0};
+    uint64_t accelerator = 0;
+    if (sensors && (argc != 3 || !sensor_id(argv[2], &accelerator) ||
+                    !sensor_lookup(accelerator, &device) || setenv("NVK_ACCEL_ID", argv[2], 1))) {
+        fprintf(stderr, "nvmtl-smi: --sensors requires an unambiguous NVAccel registry ID\n");
+        return 2;
+    }
+    unsigned want = !sensors && argc > 1 ? (unsigned)atoi(argv[1]) : 0;
     struct NvRmApi rm; memset(&rm, 0, sizeof rm);
     rm.fd = NVRM_OPEN(NVRM_CTL_NODE_NAME);
     if (rm.fd < 0) { fprintf(stderr, "nvmtl-smi: cannot open %s (is the driver loaded?)\n", NVRM_CTL_NODE_NAME); return 2; }
@@ -25,7 +34,9 @@ int main(int argc, char **argv)
     if (nvRmApiAlloc(&rm, 0, &hClient, NV01_ROOT_CLIENT, NULL) != NV_OK) { fprintf(stderr, "nvmtl-smi: no RM client\n"); return 2; }
     rm.hClient = hClient;
     NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids; memset(&ids, 0xff, sizeof ids);
-    if (nvRmApiControl(&rm, hClient, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, &ids, sizeof ids) != NV_OK || want >= NV0000_CTRL_GPU_MAX_ATTACHED_GPUS || ids.gpuIds[want] == NV0000_CTRL_GPU_INVALID_ID) {
+    if (nvRmApiControl(&rm, hClient, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, &ids, sizeof ids) != NV_OK ||
+        (sensors && !sensor_select(&device, ids.gpuIds, NV0000_CTRL_GPU_MAX_ATTACHED_GPUS, &want)) ||
+        want >= NV0000_CTRL_GPU_MAX_ATTACHED_GPUS || ids.gpuIds[want] == NV0000_CTRL_GPU_INVALID_ID) {
         fprintf(stderr, "nvmtl-smi: no GPU %u\n", want); return 2;
     }
     NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS info = { .gpuId = ids.gpuIds[want] };
@@ -43,6 +54,15 @@ int main(int argc, char **argv)
     st = nvRmApiMapMemory(&rm, hDevice, hRusd, 0, sizeof(NV00DE_SHARED_DATA), false, 0, &map);
     if (st != NV_OK || !map.address) { fprintf(stderr, "nvmtl-smi: cannot map the shared-data block (0x%x)\n", st); return 3; }
     usleep(1500 * 1000);   /* polling starts at allocation; give it a pass */
+    if (sensors) {
+        struct sensor_device current;
+        if (!sensor_lookup(accelerator, &current) || current.pci != device.pci || current.gpu != device.gpu) {
+            fprintf(stderr, "nvmtl-smi: the selected device changed during sampling\n");
+            return 3;
+        }
+        sensor_report(&current, map.address, stdout);
+        return ferror(stdout) ? 3 : 0;
+    }
     NV00DE_SHARED_DATA snap;
     memcpy(&snap, map.address, sizeof snap);
     rusd_format(&snap, stdout);
