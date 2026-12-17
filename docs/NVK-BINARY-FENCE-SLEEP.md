@@ -15,7 +15,7 @@ the normal lock and checks for errors, stalls and timeouts. The next wait
 uses that earlier counter only for the same connection, slot, generation
 and target. A thread that completed a timed wait can also carry the counter to
 the immediately following sequence on the same connection, slot and
-generation. Both waits must start within 32 milliseconds of each other.
+generation. Both waits must start within 5 milliseconds of each other.
 A different thread, a gap in sequence numbers, a rollover, or any change
 in identity uses the ordinary counter query.
 

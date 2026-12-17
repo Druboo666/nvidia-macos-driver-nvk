@@ -33,7 +33,7 @@
 +                uint32_t slot, uint32_t gen, uint64_t seq)
 +{
 +   return hint->last.timed && hint->start >= 0 && start > hint->start &&
-+          start - hint->start <= 32000000 && hint->last.fd == fd &&
++          start - hint->start <= 5000000 && hint->last.fd == fd &&
 +          hint->last.slot == slot && hint->last.generation == gen &&
 +          hint->last.wanted != UINT64_MAX && seq == hint->last.wanted + 1;
 +}

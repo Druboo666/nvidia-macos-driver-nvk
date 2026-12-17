@@ -168,8 +168,8 @@ static void adjacent_tests(void) {
         .last = { .fd=7, .slot=0, .generation=5, .wanted=4, .seen=42, .timed=true },
         .start = 2400,
     };
-    assert(nvrm_fence_next(&h,32002400,7,0,5,5));
-    assert(!nvrm_fence_next(&h,32002401,7,0,5,5));
+    assert(nvrm_fence_next(&h,5002400,7,0,5,5));
+    assert(!nvrm_fence_next(&h,5002401,7,0,5,5));
     assert(!nvrm_fence_next(&h,2400,7,0,5,5));
     assert(!nvrm_fence_next(&h,2300,7,0,5,5));
     assert(!nvrm_fence_next(&h,5200,7,1,5,5));
@@ -200,7 +200,7 @@ static void adjacent_tests(void) {
         if (trial==3) ++device.osEvent;
         if (trial==4) ++syncs[0].pend[0].seq;
         if (trial==5) ++nvkmd_nvrm_slots[0].gen, ++syncs[0].pend[0].gen;
-        if (trial==6) ticks=32000001;
+        if (trial==6) ticks=5000001;
         if (trial==7) {
             mode=14;
             assert(wait_one(1017000)==VK_TIMEOUT && sleeps==1 && !checks);
