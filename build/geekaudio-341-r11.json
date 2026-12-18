@@ -1,0 +1,24 @@
+{
+  "release": "v3.4.1-geekaudio.11-stable",
+  "base_release": "v3.4.1-geekaudio.10-stable",
+  "base": "f66c3673af1a9203323166c276332e3c258671ad",
+  "base_archive_sha256": "97ffd96e8346324609feb7518690154f38753babb61df1e9f5ff0563ece66919",
+  "base_build_record_sha256": "8f764d3b6c0f8677813dd9846938e323e8f54b3d2c66a0efcf25bfe058a22040",
+  "plugin_source_commit": "3deca2d58e2d1a8b021ba622ede39955e74cae10",
+  "upstream_pr": "https://github.com/nullmoth/nvidia-macos-driver/pull/757",
+  "upstream_change": "6897a2ee564398cb3acd93b08787bb886a5085a9",
+  "components": {
+    "NVMTLDriver": {
+      "uuid": "5C4B03F5-335A-3917-8923-547B8E761F8B",
+      "sha256": "0f01cd66eddb8cfb4f46b680010c364b6e2bbdbf979fe7cf92ba1f9659a63dbf",
+      "architecture": "x86_64",
+      "minimum_macos": "15.0",
+      "signing": "ad-hoc",
+      "mesa_header_commit": "fec8830e9c94b1d67f3d8469467d5529fb2978cd"
+    }
+  },
+  "companions": {
+    "nvidia-arm-scripts-3.4.1.tar.gz": "cb70086d4eacba88c65d90c53a15dd46a1658a03ddae97a73e7be2c74a21e95f",
+    "wine-nvk-provider-3.4.1-nvk-dxvk-3.2.tar.gz": "2a69e0cfdc035a2fb21faab499cf6905444dc3008756b160e9c36d3406208f53"
+  }
+}
