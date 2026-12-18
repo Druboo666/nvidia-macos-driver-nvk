@@ -1,0 +1,129 @@
+{
+  "release": "v3.4.1-geekaudio.11-stable.1",
+  "previous_source": "ae24f5e2ac8f1659f939afe94ef47252efb1de9a",
+  "tested_driver_source": "52a4b9781299c11667c298ad5833ed7e0827e82b",
+  "replaces_archive_sha256": "c93db0b7eb016b61ead39aa18130d407e1ee176ff6b871114b87f93dcdbc8a47",
+  "parts": {
+    "NVMTLDriver": {
+      "sha256": "d0258de33244dd2ddfba737058286ad53b1833862364209a7a239d73ed87565f",
+      "uuid": "E0176B4D-FE61-3B1C-8BF6-A5E9F525807E"
+    },
+    "libnvenc_dynamic_boost.dylib": {
+      "sha256": "a59f50e6422e62cd446cbbbd5a347e034ce0c31b460661b6eff8de3769b77539",
+      "uuid": "98B487B3-9779-34DC-BC9E-6D4B93C61412"
+    }
+  },
+  "archives": {
+    "wine-nvk-provider-3.4.1-nvk-dxvk-3.2.tar.gz": "2a69e0cfdc035a2fb21faab499cf6905444dc3008756b160e9c36d3406208f53",
+    "nvidia-macos-driver-3.4.1-nvk.tar.gz": "b6ad584efb219b46cc178a9f361fe128fc56f8eb62f9b5eed44dc52bba1222de",
+    "nvidia-arm-scripts-3.4.1.tar.gz": "cb70086d4eacba88c65d90c53a15dd46a1658a03ddae97a73e7be2c74a21e95f"
+  },
+  "internal_checksum_entries": 242,
+  "scope": "GA102 HEVC Main 8-bit native 1080p/UHD batch only. Separate opt-in, real-time/Main10/decode excluded. Maintains r11 icons and H.264; kexts, encoder libraries, NVK and standalone archives unchanged.",
+  "test_environment": "RTX 3080 / macOS 26.7.5 (25G5511b); GPU-Z 1.8.3; exact installed Metal plugin and companion",
+  "baseline": [
+    {
+      "mode": "编码",
+      "item": "HEVC 1080p",
+      "fps": 289.2,
+      "frames": 120,
+      "dropped": 0
+    },
+    {
+      "mode": "编码",
+      "item": "HEVC 4K",
+      "fps": 104.4,
+      "frames": 48,
+      "dropped": 0
+    },
+    {
+      "mode": "解码",
+      "item": "H.264 4K",
+      "fps": 200.7,
+      "frames": 48,
+      "dropped": 0
+    },
+    {
+      "mode": "解码",
+      "item": "HEVC 4K",
+      "fps": 394.5,
+      "frames": 48,
+      "dropped": 0
+    }
+  ],
+  "hevc_rounds": [
+    [
+      {
+        "mode": "编码",
+        "item": "HEVC 1080p",
+        "fps": 441.7,
+        "frames": 120,
+        "dropped": 0
+      },
+      {
+        "mode": "编码",
+        "item": "HEVC 4K",
+        "fps": 113.1,
+        "frames": 48,
+        "dropped": 0
+      },
+      {
+        "mode": "解码",
+        "item": "H.264 4K",
+        "fps": 201.5,
+        "frames": 48,
+        "dropped": 0
+      },
+      {
+        "mode": "解码",
+        "item": "HEVC 4K",
+        "fps": 391.9,
+        "frames": 48,
+        "dropped": 0
+      }
+    ],
+    [
+      {
+        "mode": "编码",
+        "item": "HEVC 1080p",
+        "fps": 442.2,
+        "frames": 120,
+        "dropped": 0
+      },
+      {
+        "mode": "编码",
+        "item": "HEVC 4K",
+        "fps": 113.1,
+        "frames": 48,
+        "dropped": 0
+      }
+    ]
+  ],
+  "h264_regression": [
+    {
+      "mode": "编码",
+      "item": "H.264 1080p",
+      "fps": 465.9,
+      "frames": 120,
+      "dropped": 0
+    },
+    {
+      "mode": "编码",
+      "item": "H.264 4K",
+      "fps": 117.2,
+      "frames": 48,
+      "dropped": 0
+    }
+  ],
+  "idle_after_watts": [
+    40,
+    40
+  ],
+  "hevc_4k_psnr_db_off_and_on": [
+    40.55,
+    40.55
+  ],
+  "hevc_1080p60": "frames=900/900 errors=0 dropped=0 hardware=1 late_over_16.67ms=4 max_ms=17.32",
+  "rapid_submission_realtime": "frames=900/900 errors=0 dropped=0 hardware=1 late_over_16.67ms=0 max_ms=15.40",
+  "limits": "No new clean install, long-duration Premiere/Resolve/FFmpeg test, or additional GPU qualification. Local test enabled HEVC per process; system defaults stay unchanged."
+}
