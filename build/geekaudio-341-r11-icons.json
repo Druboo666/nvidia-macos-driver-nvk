@@ -1,0 +1,34 @@
+{
+  "release": "v3.4.1-geekaudio.11-stable.1",
+  "base_release": "v3.4.1-geekaudio.11-stable",
+  "base": "88e64dfe33ae3ab6bd6699a4779dbb9d3ce0dd00",
+  "base_archive_sha256": "998323f6c336bb665f92f2308ae5341e729b2bb93f94a405acb2b4503996d5a4",
+  "plugin_source_commit": "5b75cd73faeb3fb452ab1c95c82ac12f84d282ef",
+  "upstream_pr": "https://github.com/nullmoth/nvidia-macos-driver/pull/757",
+  "scope": "Replace the signed Metal executable and its package checksum only; all other payload files and companion archives are unchanged.",
+  "components": {
+    "NVMTLDriver": {
+      "uuid": "BFB1E560-0F2A-302A-AD66-5C8D737B8A01",
+      "sha256": "227bfd4975200d4f16e7ee8d469f8e5c43f6254a75c24d75dc5377567944c03c",
+      "architecture": "x86_64",
+      "minimum_macos": "15.0",
+      "signing": "ad-hoc",
+      "mesa_header_commit": "fec8830e9c94b1d67f3d8469467d5529fb2978cd"
+    }
+  },
+  "archives": {
+    "nvidia-arm-scripts-3.4.1.tar.gz": "cb70086d4eacba88c65d90c53a15dd46a1658a03ddae97a73e7be2c74a21e95f",
+    "nvidia-macos-driver-3.4.1-nvk.tar.gz": "f12008147abeabee70caffa7c18dbb25f05ef96ea9070d1472a41762e2b2ca9a",
+    "wine-nvk-provider-3.4.1-nvk-dxvk-3.2.tar.gz": "2a69e0cfdc035a2fb21faab499cf6905444dc3008756b160e9c36d3406208f53"
+  },
+  "validation": {
+    "package_checksum_entries": 241,
+    "device": "RTX 3080",
+    "os": "macOS 26.7.5 (25G5511b)",
+    "embedded_iosurface_mismatches_before": 4096,
+    "embedded_iosurface_mismatches_after": 0,
+    "launchpad_safari_regeneration": "pass",
+    "post_reboot_report": "Reporter confirmed icons no longer turned black after reboot with the same plugin.",
+    "clean_install_from_refresh_archive": "not performed"
+  }
+}
