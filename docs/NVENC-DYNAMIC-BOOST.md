@@ -8,7 +8,7 @@ refused boost request leaves the native encoder usable.
 
 Enable `NVMTL_NVENC_DYNAMIC_BOOST=1` only with `NVRM_610_BOOST=0` or `apps`,
 then relaunch the encoding app. The candidate applies to the native GA102 encoder
-and 1920×1080 pixel buffers, not WindowServer, hardware decode, HEVC, 4K, or
+and 1920×1080 or 3840×2160 pixel buffers, not WindowServer, hardware decode, HEVC, or
 VideoToolbox sessions explicitly marked real-time.
 The adapter looks for several tightly spaced submissions, then requests a three-second
 RM boost lease. Renewals are limited to once per second while the burst continues.

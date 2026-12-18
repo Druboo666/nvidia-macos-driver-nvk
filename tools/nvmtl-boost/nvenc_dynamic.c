@@ -57,8 +57,8 @@ typedef struct {
     CloseFn closeRM;
     CtlFn ctl;
     NvHandle device,sub;
-    uint64_t lastSubmit,lastRenew;
-    unsigned streak;
+    uint64_t lastSubmit,lastReturn,lastRenew;
+    unsigned streak, workload, inflight;
     bool unavailable, eligible, realTime;
 } ProxyState;
 static void *native;
@@ -105,15 +105,21 @@ static bool openLease(ProxyState *p)
 fail:
     releaseLease(p);return false;
 }
-static void observe(ProxyState *p)
+static bool observe(ProxyState *p,unsigned workload)
 {
     const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&p->lock);
-    if(!p->eligible || p->realTime){ pthread_mutex_unlock(&p->lock); return; }
-    if(p->lastSubmit && now-p->lastSubmit<11000000ull){
+    if(!p->eligible || p->realTime){ pthread_mutex_unlock(&p->lock); return false; }
+    if(p->workload!=workload){p->workload=workload;p->lastSubmit=0;p->lastReturn=0;p->streak=0;}
+    const bool measureReturn=workload==2160;
+    const bool demand=measureReturn
+        ? (p->inflight || (p->lastReturn && now>=p->lastReturn && now-p->lastReturn<3000000ull))
+        : (p->lastSubmit && now-p->lastSubmit<11000000ull);
+    p->lastSubmit=now;
+    if(demand){
         if(p->streak<5)p->streak++;
     }else p->streak=0;
-    p->lastSubmit=now;
+    if(measureReturn)p->inflight++;
     if(!p->unavailable && p->streak>=4 && (!p->lastRenew||now-p->lastRenew>=1000000000ull)){
         if(p->rm.fd<0 && !openLease(p)) p->unavailable=true;
         if(!p->unavailable){
@@ -125,6 +131,15 @@ static void observe(ProxyState *p)
         }
     }
     pthread_mutex_unlock(&p->lock);
+    return measureReturn;
+}
+static void returned(ProxyState *p,OSStatus rc)
+{
+    pthread_mutex_lock(&p->lock);
+    if(p->inflight)p->inflight--;
+    p->lastReturn=rc==noErr?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
+    if(rc!=noErr)p->streak=0;
+    pthread_mutex_unlock(&p->lock);
 }
 static OSStatus start(CMBaseObjectRef o,void *session,CMVideoDimensions dim)
 {
@@ -133,16 +148,22 @@ static OSStatus start(CMBaseObjectRef o,void *session,CMVideoDimensions dim)
     pthread_mutex_lock(&p->lock);
     releaseLease(p);
     p->eligible=rc==noErr;
-    p->lastSubmit=0;p->streak=0;
+    p->lastSubmit=0;p->lastReturn=0;p->streak=0;
     pthread_mutex_unlock(&p->lock);
     return rc;
 }
 static OSStatus frame(CMBaseObjectRef o,void *f,CVImageBufferRef buf,CMTime pt,CMTime dur,CFDictionaryRef options,VTEncodeInfoFlags *flags)
 {
     ProxyState *p=state(o);
-    if(buf && CFGetTypeID(buf)==CVPixelBufferGetTypeID() &&
-        CVPixelBufferGetWidth(buf)==1920 && CVPixelBufferGetHeight(buf)==1080) observe(p);
-    return p->table->encoder->frame(p->inner,f,buf,pt,dur,options,flags);
+    bool measured=false;
+    if(buf && CFGetTypeID(buf)==CVPixelBufferGetTypeID()) {
+        size_t width=CVPixelBufferGetWidth(buf), height=CVPixelBufferGetHeight(buf);
+        if(width==1920 && height==1080) measured=observe(p,1080);
+        else if(width==3840 && height==2160) measured=observe(p,2160);
+    }
+    OSStatus rc=p->table->encoder->frame(p->inner,f,buf,pt,dur,options,flags);
+    if(measured)returned(p,rc);
+    return rc;
 }
 static OSStatus complete(CMBaseObjectRef o,CMTime end)
 {
@@ -150,7 +171,7 @@ static OSStatus complete(CMBaseObjectRef o,CMTime end)
     OSStatus result=p->table->encoder->complete(p->inner,end);
     if(!CMTIME_IS_VALID(end)){
         pthread_mutex_lock(&p->lock);
-        releaseLease(p);p->lastSubmit=0;
+        releaseLease(p);p->lastSubmit=0;p->lastReturn=0;
         pthread_mutex_unlock(&p->lock);
     }
     return result;
@@ -170,7 +191,7 @@ static OSStatus setProperty(CMBaseObjectRef o,CFStringRef k,CFTypeRef v)
         CFGetTypeID(v)==CFBooleanGetTypeID()) {
         pthread_mutex_lock(&p->lock);
         p->realTime=CFBooleanGetValue((CFBooleanRef)v);
-        if(p->realTime){releaseLease(p);p->lastSubmit=0;p->streak=0;}
+        if(p->realTime){releaseLease(p);p->lastSubmit=0;p->lastReturn=0;p->streak=0;}
         pthread_mutex_unlock(&p->lock);
     }
     return rc;
