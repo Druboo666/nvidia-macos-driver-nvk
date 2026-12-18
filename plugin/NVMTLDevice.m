@@ -693,6 +693,29 @@ static NSDictionary *nvmtl_encoder_registration_info(NSString *ident, NSString *
 }
 static bool nvmtl_loadable_root_only(const char *path);
 
+static void *nvmtl_nvenc_dynamic_factory(const char *path, const char *lib, void *module,
+                                         void *factory, bool hevc)
+{
+    const char *dynamic = getenv(hevc ? "NVMTL_NVENC_HEVC_DYNAMIC_BOOST" : "NVMTL_NVENC_DYNAMIC_BOOST");
+    const char *graphicsBoost = getenv("NVRM_610_BOOST");
+    const char *gpuName = nvmtl_vk_device_name();
+    if (!dynamic || strcmp(dynamic, "1") || !graphicsBoost ||
+        (strcmp(graphicsBoost, "0") && strcmp(graphicsBoost, "apps")) || !gpuName ||
+        !strstr(gpuName, "GA102") ||
+        strcmp(lib, hevc ? "libnvenc_hevc_ga10x.dylib" : "libnvenc_h264_ga10x.dylib")) return factory;
+    char companion[1200], companionDir[1200];
+    strlcpy(companionDir, path, sizeof companionDir);
+    snprintf(companion, sizeof companion, "%s/libnvenc_dynamic_boost.dylib", dirname(companionDir));
+    if (!nvmtl_loadable_root_only(companion)) return factory;
+    void *boost = dlopen(companion, RTLD_NOW | RTLD_LOCAL);
+    const char *abi = boost ? dlsym(boost, "NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1") : NULL;
+    typedef void *(*WrapFn)(void *, void *);
+    WrapFn wrap = boost ? (WrapFn)dlsym(boost, hevc ? "NVEncDynamicWrapHEVCFactory" : "NVEncDynamicWrapFactory") : NULL;
+    if (!wrap || !abi || strcmp(abi, "NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1")) return factory;
+    void *wrapped = wrap(module, factory);
+    return wrapped ? wrapped : factory;
+}
+
 static void nvmtl_nvenc_register(void)
 {
     static dispatch_once_t once;
@@ -716,26 +739,7 @@ static void nvmtl_nvenc_register(void)
         void *fac = dlsym(h, "NVEncH264_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncH264_CreateInstance", path); return; }
         nvmtl_codec_sandbox_handles(fac, path);
-        const char *dynamic = getenv("NVMTL_NVENC_DYNAMIC_BOOST");
-        const char *graphicsBoost = getenv("NVRM_610_BOOST");
-        const char *gpuName = nvmtl_vk_device_name();
-        if (dynamic && !strcmp(dynamic, "1") && graphicsBoost &&
-                (!strcmp(graphicsBoost, "0") || !strcmp(graphicsBoost, "apps")) &&
-                !strcmp(lib, "libnvenc_h264_ga10x.dylib") && gpuName && strstr(gpuName, "GA102")) {
-            char companion[1200], companionDir[1200];
-            strlcpy(companionDir, path, sizeof companionDir);
-            snprintf(companion, sizeof companion, "%s/libnvenc_dynamic_boost.dylib", dirname(companionDir));
-            if (nvmtl_loadable_root_only(companion)) {
-                void *module = dlopen(companion, RTLD_NOW | RTLD_LOCAL);
-                const char *abi = module ? dlsym(module, "NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1") : NULL;
-                typedef void *(*WrapFn)(void *, void *);
-                WrapFn wrap = module ? (WrapFn)dlsym(module, "NVEncDynamicWrapFactory") : NULL;
-                if (wrap && abi && !strcmp(abi, "NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1")) {
-                    void *wrapped = wrap(h, fac);
-                    if (wrapped) fac = wrapped;
-                }
-            }
-        }
+        fac = nvmtl_nvenc_dynamic_factory(path, lib, h, fac, false);
         NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.avc.nvenc", @"NVIDIA NVENC H.264");
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: H.264 encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
@@ -936,6 +940,7 @@ static void nvmtl_nvenc_hevc_register(void)
         void *fac = dlsym(h, "NVEncHEVC_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncHEVC_CreateInstance", path); return; }
         nvmtl_codec_sandbox_handles(fac, path);
+        fac = nvmtl_nvenc_dynamic_factory(path, lib, h, fac, true);
         NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.hevc.nvenc", @"NVIDIA NVENC HEVC");
         int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: HEVC encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",

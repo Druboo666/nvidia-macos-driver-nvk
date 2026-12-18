@@ -28,3 +28,17 @@ Do not activate the setting on an older release.
 Candidate validation must compare hardware encoder identity, output completeness,
 decoded quality, throughput, and idle power after completion, cancellation, and process
 failure. Do not use GPU-Z scoring alone as a release gate.
+
+## Optional HEVC Main batch boost
+
+On GA102, `NVMTL_NVENC_HEVC_DYNAMIC_BOOST=1` enables an independent short
+boost for the native HEVC hardware encoder at 1920×1080 or 3840×2160 with 8-bit
+NV12 input. The H.264 setting and NVControl v2.1.11 behavior are unchanged.
+Main 10/P010 input, explicit real-time sessions, hardware decode, and other GPUs
+remain on their original policy. The HEVC option is off by default.
+
+Edit `/Library/GPUBundles/nvmtl/nvrm610.conf` as administrator and place the
+single key in the `my settings, kept on update` section (create that section
+if needed). Set `NVRM_610_BOOST=0` or `apps`; continuous and all-process
+boost are incompatible. Relaunch the encoding app. Remove the HEVC key or set
+it to `0` to revert. NVControl v2.1.11 continues to show only the H.264 toggle.

@@ -54,15 +54,17 @@ typedef struct {
     const EncoderTable *table;
     pthread_mutex_t lock;
     NvRmApi rm;
+    void *module;
     CloseFn closeRM;
     CtlFn ctl;
     NvHandle device,sub;
     uint64_t lastSubmit,lastReturn,lastRenew;
     unsigned streak, workload, inflight;
-    bool unavailable, eligible, realTime;
+    bool unavailable, eligible, realTime, hevc;
 } ProxyState;
-static void *native;
-static Factory nativeFactory;
+static pthread_mutex_t factoryLock=PTHREAD_MUTEX_INITIALIZER;
+static void *avcModule,*hevcModule;
+static Factory avcNative,hevcNative;
 
 static ProxyState *state(CMBaseObjectRef o)
 { return *(ProxyState **)CMBaseObjectGetDerivedStorage(o); }
@@ -78,10 +80,10 @@ static void releaseLease(ProxyState *p)
 }
 static bool openLease(ProxyState *p)
 {
-    OpenFn op=(OpenFn)dlsym(native,"nvrm_xnu_open");
-    AllocFn alloc=(AllocFn)dlsym(native,"nvRmApiAlloc");
-    p->ctl=(CtlFn)dlsym(native,"nvRmApiControl");
-    p->closeRM=(CloseFn)dlsym(native,"nvrm_xnu_close");
+    OpenFn op=(OpenFn)dlsym(p->module,"nvrm_xnu_open");
+    AllocFn alloc=(AllocFn)dlsym(p->module,"nvRmApiAlloc");
+    p->ctl=(CtlFn)dlsym(p->module,"nvRmApiControl");
+    p->closeRM=(CloseFn)dlsym(p->module,"nvrm_xnu_close");
     if(!op||!alloc||!p->ctl||!p->closeRM)return false;
     p->rm=(NvRmApi){.fd=op("/dev/nvidiactl")};
     if(p->rm.fd<0)return false;
@@ -111,7 +113,7 @@ static bool observe(ProxyState *p,unsigned workload)
     pthread_mutex_lock(&p->lock);
     if(!p->eligible || p->realTime){ pthread_mutex_unlock(&p->lock); return false; }
     if(p->workload!=workload){p->workload=workload;p->lastSubmit=0;p->lastReturn=0;p->streak=0;}
-    const bool measureReturn=workload==2160;
+    const bool measureReturn=p->hevc || workload==2160;
     const bool demand=measureReturn
         ? (p->inflight || (p->lastReturn && now>=p->lastReturn && now-p->lastReturn<3000000ull))
         : (p->lastSubmit && now-p->lastSubmit<11000000ull);
@@ -156,7 +158,9 @@ static OSStatus frame(CMBaseObjectRef o,void *f,CVImageBufferRef buf,CMTime pt,C
 {
     ProxyState *p=state(o);
     bool measured=false;
-    if(buf && CFGetTypeID(buf)==CVPixelBufferGetTypeID()) {
+    if(buf && CFGetTypeID(buf)==CVPixelBufferGetTypeID() &&
+       (!p->hevc || CVPixelBufferGetPixelFormatType(buf)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                    CVPixelBufferGetPixelFormatType(buf)==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
         size_t width=CVPixelBufferGetWidth(buf), height=CVPixelBufferGetHeight(buf);
         if(width==1920 && height==1080) measured=observe(p,1080);
         else if(width==3840 && height==2160) measured=observe(p,2160);
@@ -218,8 +222,13 @@ static const struct { uint32_t padding; EncoderMethods table; } __attribute__((a
     0,{.version=1,.start=start,.frame=frame,.complete=complete,.dictionary=supported}
 };
 static const EncoderTable proxyTable={.base={.baseClass=&baseHeld.table},.encoder=&methodsHeld.table};
-static OSStatus factory(FourCharCode codec,CFAllocatorRef allocator,CMBaseObjectRef *out)
+static OSStatus factory(FourCharCode codec,CFAllocatorRef allocator,CMBaseObjectRef *out,bool hevc)
 {
+    pthread_mutex_lock(&factoryLock);
+    Factory nativeFactory=hevc?hevcNative:avcNative;
+    void *module=hevc?hevcModule:avcModule;
+    pthread_mutex_unlock(&factoryLock);
+    if(!nativeFactory || !module)return kVTCouldNotFindVideoEncoderErr;
     CMBaseObjectRef inner=NULL;
     OSStatus rc=nativeFactory(codec,allocator,&inner);
     if(rc||!inner)return rc?rc:kVTCouldNotFindVideoEncoderErr;
@@ -231,21 +240,41 @@ static OSStatus factory(FourCharCode codec,CFAllocatorRef allocator,CMBaseObject
     }
     ProxyState *p=calloc(1,sizeof(*p));
     if(!p){*out=inner;return noErr;}
-    p->inner=inner;p->table=table;p->rm.fd=-1;
+    p->inner=inner;p->table=table;p->rm.fd=-1;p->module=module;p->hevc=hevc;
     if(pthread_mutex_init(&p->lock,NULL)){free(p);*out=inner;return noErr;}
     rc=CMDerivedObjectCreate(allocator,&proxyTable.base,VTVideoEncoderGetClassID(),out);
     if(rc){pthread_mutex_destroy(&p->lock);free(p);*out=inner;return noErr;}
     *(ProxyState **)CMBaseObjectGetDerivedStorage(*out)=p;
     return noErr;
 }
+static OSStatus factoryAVC(FourCharCode codec,CFAllocatorRef allocator,CMBaseObjectRef *out)
+{ return factory(codec,allocator,out,false); }
+
+static OSStatus factoryHEVC(FourCharCode codec,CFAllocatorRef allocator,CMBaseObjectRef *out)
+{ return factory(codec,allocator,out,true); }
+
+static void *bindFactory(void *module,void *implementation,bool hevc)
+{
+    if(!module||!implementation)return NULL;
+    pthread_mutex_lock(&factoryLock);
+    void **boundModule=hevc?&hevcModule:&avcModule;
+    Factory *boundFactory=hevc?&hevcNative:&avcNative;
+    void *result=NULL;
+    if(!*boundFactory || (*boundModule==module && *boundFactory==(Factory)implementation)){
+        *boundModule=module;
+        *boundFactory=(Factory)implementation;
+        result=(void *)(hevc?factoryHEVC:factoryAVC);
+    }
+    pthread_mutex_unlock(&factoryLock);
+    return result;
+}
 __attribute__((visibility("default")))
 const char NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1[]="NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1";
 
 __attribute__((visibility("default")))
 void *NVEncDynamicWrapFactory(void *module,void *implementation)
-{
-    if(!module||!implementation)return NULL;
-    native=module;
-    nativeFactory=(Factory)implementation;
-    return (void *)factory;
-}
+{ return bindFactory(module,implementation,false); }
+
+__attribute__((visibility("default")))
+void *NVEncDynamicWrapHEVCFactory(void *module,void *implementation)
+{ return bindFactory(module,implementation,true); }
