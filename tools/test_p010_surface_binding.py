@@ -246,14 +246,16 @@ static unsigned reuse_events;
 static unsigned binding_events;
 static bool binding_trace_enabled;
 static uint32_t binding_sid, binding_seed;
-static uint64_t binding_cb;
+static uint64_t binding_cb, binding_tick, binding_clock;
+#define mach_absolute_time() (++binding_clock)
 static uint64_t nvmtl_global_trace_id(id cb) { assert(cb); return 19; }
 static bool nvmtl_compositor_wait_trace_enabled(void) { return binding_trace_enabled; }
-static void nvmtl_compositor_wait_trace_p010_bind(uint64_t cb, uint32_t sid, uint32_t seed) {
+static void nvmtl_compositor_wait_trace_p010_bind(uint64_t cb, uint32_t sid, uint32_t seed, uint64_t bound) {
     binding_events++;
     binding_cb = cb;
     binding_sid = sid;
     binding_seed = seed;
+    binding_tick = bound;
 }
 static BOOL last_reuse_pair;
 static NSUInteger last_reuse_plane;
@@ -269,6 +271,7 @@ static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOO
 @interface NVMTLCommandBuffer : NSObject {
 @public NSMutableSet *_surfOverwrites, *_pendingWrites;
     NSMutableArray *_surfInPending;
+    uint64_t _flowP010BoundMach;
 }
 @end
 @implementation NVMTLCommandBuffer
@@ -737,7 +740,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     advanceOnRead=nil;
     uv->_surfSeed=surface.seed;
     generationReads=0;
-    assert(binding_events==0);
+    assert(binding_events==0 && cb->_flowP010BoundMach==0);
     binding_trace_enabled=true;
     reuse_events=0;
     nvmtl_surface_in_for_cb(cb,y);  // the second plane bind for this seed must deduplicate
@@ -746,7 +749,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     generationReads=0;
     assert(reuse_events==1 && last_reuse_pair);
     assert(binding_events==1 && binding_cb==nvmtl_global_trace_id(cb) &&
-        binding_sid==surface.id && binding_seed==surface.seed);
+        binding_sid==surface.id && binding_seed==surface.seed && binding_tick==1 && cb->_flowP010BoundMach==1);
 
     // A changed IOSurface seed queues a new snapshot and republishes both planes together.
     surface.seed++;
@@ -754,7 +757,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(generationReads==2);
     assert(async_uploads==2 && async_planes==2 && sync_uploads==0);
     assert(y->_surfSeed==surface.seed && uv->_surfSeed==surface.seed);
-    assert(binding_events==2 && binding_seed==surface.seed);
+    assert(binding_events==2 && binding_seed==surface.seed && binding_tick==2 && cb->_flowP010BoundMach==1);
     assert(y->_surfGen==20 && uv->_surfGen==21);
 
     // If one plane is already current, enqueue only the stale plane.
@@ -931,7 +934,7 @@ checks = checks.replace(
     'int main(int argc, char **argv) { @autoreleasepool {\n    test_mapping_profile();\n    test_mapping_stats_gate();\n    if (argc==1) deferred_render_checks();',
     1,
 )
-source = (ROOT / "plugin/nvmtl_ws_gap.h").read_text() + "\n" + (ROOT / "plugin/nvmtl_trace_gate.h").read_text() + "\n" + TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \
+source = (ROOT / "plugin/nvmtl_p010_submit_trace.h").read_text() + "\n" + (ROOT / "plugin/nvmtl_ws_gap.h").read_text() + "\n" + (ROOT / "plugin/nvmtl_trace_gate.h").read_text() + "\n" + TRACE_HEADER + "\n" + fixture + "\n" + P010_SYSCTL_STUB + "\n" + P010_MAPPING_STATS + "\n" + \
     P010_STATS_GATE_TEST + "\n" + surfin_import + "\n" + frame_lease + "\n" + \
     frame_lease_release + "\n" + "\n".join(P010_HELPERS) + "\n" + pair_registration + "\n" + batch_on + "\n" + binding + "\n" + checks
 source = source.replace("#define NVMTL_P010_HOST_IMPORT_CAP (128ull << 20)", P010_HOST_IMPORT_CAP, 1)

@@ -167,7 +167,7 @@ extern id gNVMTLMainDevice;
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
-  uint64_t _frameTraceCB, _frameTraceDraws;
+  uint64_t _frameTraceCB, _frameTraceDraws, _flowP010BoundMach;
   NSMutableDictionary *_frameTraceWrites, *_frameTraceWriters, *_frameTraceSubmits;
   NSMutableDictionary<NSNumber *, NSMutableSet<NVMTLTexture *> *> *_frameTracePrivateReads;
   NSMutableArray *_parts, *_scheduledHandlers;

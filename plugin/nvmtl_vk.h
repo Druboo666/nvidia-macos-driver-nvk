@@ -415,7 +415,7 @@ void nvmtl_compositor_wait_trace_gpu(uint64_t cb_token, uint64_t part, uint64_t 
                                      uint64_t wait_end_mach, uint64_t wait_api_ticks,
                                      uint32_t calls, uint32_t retries, int32_t vk_result);
 /* Call only after the category gate succeeds and the P010 bind is HANDLED. */
-void nvmtl_compositor_wait_trace_p010_bind(uint64_t cb_token, uint32_t sid, uint32_t seed);
+void nvmtl_compositor_wait_trace_p010_bind(uint64_t cb_token, uint32_t sid, uint32_t seed, uint64_t bound_mach);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
 int nvmtl_vk_pre_copy(nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);

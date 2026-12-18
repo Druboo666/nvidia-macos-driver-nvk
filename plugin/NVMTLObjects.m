@@ -21,6 +21,7 @@ void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropp
 
 #import "NVMTLObjects.h"
 #include "nvmtl_ds_range.h"
+#include "nvmtl_p010_submit_trace.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 static pthread_mutex_t g_nvmtl_frame_trace_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -617,11 +618,17 @@ void nvmtl_compositor_wait_trace_gpu(uint64_t cbToken, uint64_t part, uint64_t s
         (unsigned long long)waitEndMach, (unsigned long long)waitApiTicks,
         calls, retries, vkResult, (unsigned)qos_class_self());
 }
-void nvmtl_compositor_wait_trace_p010_bind(uint64_t cbToken, uint32_t sid, uint32_t seed) {
+void nvmtl_compositor_wait_trace_p010_bind(uint64_t cbToken, uint32_t sid, uint32_t seed, uint64_t boundMach) {
     os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
-        "event=p010_bind t=%{public}llu pid=%{public}d tid=%{public}llu cb=%{public}llx sid=%{public}u seed=%{public}u bind=handled",
-        (unsigned long long)mach_absolute_time(), getpid(),
+        "event=p010_bind t=%{public}llu pid=%{public}d tid=%{public}llu cb=%{public}llx sid=%{public}u seed=%{public}u bind=handled pair=submit",
+        (unsigned long long)boundMach, getpid(),
         (unsigned long long)nvmtl_compositor_wait_tid(), (unsigned long long)cbToken, sid, seed);
+}
+
+static void nvmtl_compositor_wait_trace_p010_submit(uint64_t cbToken, uint64_t boundMach, uint64_t entryMach) {
+    os_log_with_type(g_compositor_wait_log, OS_LOG_TYPE_DEFAULT,
+        "event=p010_submit pid=%{public}d cb=%{public}llx bound_mach=%{public}llu entry_mach=%{public}llu bind=handled",
+        getpid(), (unsigned long long)cbToken, (unsigned long long)boundMach, (unsigned long long)entryMach);
 }
 @protocol NVMTLFunctionConstantInit
 - (instancetype)initWithName:(NSString *)name type:(NSUInteger)type index:(NSUInteger)index required:(BOOL)required;
@@ -3913,8 +3920,10 @@ static BOOL nvmtl_p010_already_current(NVMTLTexture *t, NVMTLTexture *companion,
 static void nvmtl_p010_trace_binding(NVMTLCommandBuffer *cb, NVMTLTexture *texture, uint32_t seed) {
     nvmtl_ws_gap_binding(texture->_surf, seed);
     if (!nvmtl_compositor_wait_trace_enabled()) return;
+    const uint64_t boundMach = mach_absolute_time();
+    nvmtl_p010_trace_record(&cb->_flowP010BoundMach, boundMach);
     nvmtl_compositor_wait_trace_p010_bind(nvmtl_global_trace_id(cb),
-                                         (uint32_t)IOSurfaceGetID(texture->_surf), seed);
+                                         (uint32_t)IOSurfaceGetID(texture->_surf), seed, boundMach);
 }
 static BOOL nvmtl_p010_async_enabled(void) {
     static _Atomic int state;
@@ -10473,6 +10482,12 @@ static void nvmtl_late_present(void) {
     return self.status != MTLCommandBufferStatusError;
 }
 - (void)commit {
+    if (nvmtl_p010_trace_has_bind(&_flowP010BoundMach)) {
+        const uint64_t entryMach = mach_absolute_time();
+        const uint64_t boundMach = nvmtl_p010_trace_consume(&_flowP010BoundMach, entryMach);
+        if (boundMach && nvmtl_compositor_wait_trace_enabled())
+            nvmtl_compositor_wait_trace_p010_submit(nvmtl_global_trace_id(self), boundMach, entryMach);
+    }
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     nvmtl_ws_gap_stage(NVG_COMMIT);
     [self nvmtlSubmitWithEvents];
