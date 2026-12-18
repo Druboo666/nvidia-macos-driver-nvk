@@ -59,7 +59,7 @@ typedef struct {
     NvHandle device,sub;
     uint64_t lastSubmit,lastRenew;
     unsigned streak;
-    bool unavailable, eligible;
+    bool unavailable, eligible, realTime;
 } ProxyState;
 static void *native;
 static Factory nativeFactory;
@@ -109,12 +109,12 @@ static void observe(ProxyState *p)
 {
     const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&p->lock);
-    if(!p->eligible){ pthread_mutex_unlock(&p->lock); return; }
+    if(!p->eligible || p->realTime){ pthread_mutex_unlock(&p->lock); return; }
     if(p->lastSubmit && now-p->lastSubmit<11000000ull){
-        if(p->streak<4)p->streak++;
+        if(p->streak<5)p->streak++;
     }else p->streak=0;
     p->lastSubmit=now;
-    if(!p->unavailable && p->streak>=2 && (!p->lastRenew||now-p->lastRenew>=1000000000ull)){
+    if(!p->unavailable && p->streak>=4 && (!p->lastRenew||now-p->lastRenew>=1000000000ull)){
         if(p->rm.fd<0 && !openLease(p)) p->unavailable=true;
         if(!p->unavailable){
             NV2080_CTRL_PERF_BOOST_PARAMS request={.flags=NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,.duration=3};
@@ -165,7 +165,15 @@ static OSStatus copyProperty(CMBaseObjectRef o,CFStringRef k,CFAllocatorRef a,vo
 static OSStatus setProperty(CMBaseObjectRef o,CFStringRef k,CFTypeRef v)
 {
     ProxyState *p=state(o);
-    return p->table->base.baseClass->setProperty?p->table->base.baseClass->setProperty(p->inner,k,v):kCMBaseObjectError_ValueNotAvailable;
+    OSStatus rc=p->table->base.baseClass->setProperty?p->table->base.baseClass->setProperty(p->inner,k,v):kCMBaseObjectError_ValueNotAvailable;
+    if(rc==noErr && k && v && CFEqual(k,kVTCompressionPropertyKey_RealTime) &&
+        CFGetTypeID(v)==CFBooleanGetTypeID()) {
+        pthread_mutex_lock(&p->lock);
+        p->realTime=CFBooleanGetValue((CFBooleanRef)v);
+        if(p->realTime){releaseLease(p);p->lastSubmit=0;p->streak=0;}
+        pthread_mutex_unlock(&p->lock);
+    }
+    return rc;
 }
 static OSStatus invalidate(CMBaseObjectRef o)
 {
