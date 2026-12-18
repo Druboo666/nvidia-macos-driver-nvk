@@ -1,0 +1,222 @@
+#include <dlfcn.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include <stdlib.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <limits.h>
+#include <pthread.h>
+typedef struct CMBaseProtocolVTable CMBaseProtocolVTable;
+typedef struct CMBaseProtocolTable CMBaseProtocolTable;
+#include "CMBaseObjectSPI.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "nvtypes.h"
+#include "nvos.h"
+#include "nvstatus.h"
+#include "class/cl0000.h"
+#include "class/cl0080.h"
+#include "class/cl2080.h"
+#include "ctrl/ctrl0000/ctrl0000gpu.h"
+#include "ctrl/ctrl2080/ctrl2080perf.h"
+
+typedef struct {
+    int fd;
+    NvHandle hClient;
+    const char *nodeName;
+} NvRmApi;
+typedef NvU32 (*AllocFn)(NvRmApi *, NvU32, NvU32 *, NvU32, void *);
+typedef NvU32 (*CtlFn)(NvRmApi *, NvU32, NvU32, void *, NvU32);
+typedef int (*OpenFn)(const char *);
+typedef int (*CloseFn)(int);
+
+typedef OSStatus (*Factory)(FourCharCode,CFAllocatorRef,CMBaseObjectRef *);
+extern CMBaseClassID VTVideoEncoderGetClassID(void);
+#pragma pack(push,4)
+typedef struct {
+    uint32_t version;
+    OSStatus (*start)(CMBaseObjectRef,void *,CMVideoDimensions);
+    OSStatus (*frame)(CMBaseObjectRef,void *,CVImageBufferRef,CMTime,CMTime,CFDictionaryRef,VTEncodeInfoFlags *);
+    OSStatus (*complete)(CMBaseObjectRef,CMTime);
+    OSStatus (*dictionary)(CMBaseObjectRef,CFDictionaryRef *);
+    void *reserved[8];
+} EncoderMethods;
+#pragma pack(pop)
+typedef struct {
+    CMBaseVTable base;
+    const EncoderMethods *encoder;
+} EncoderTable;
+typedef struct {
+    CMBaseObjectRef inner;
+    const EncoderTable *table;
+    pthread_mutex_t lock;
+    NvRmApi rm;
+    CloseFn closeRM;
+    CtlFn ctl;
+    NvHandle device,sub;
+    uint64_t lastSubmit,lastRenew;
+    unsigned streak;
+    bool unavailable, eligible;
+} ProxyState;
+static void *native;
+static Factory nativeFactory;
+
+static ProxyState *state(CMBaseObjectRef o)
+{ return *(ProxyState **)CMBaseObjectGetDerivedStorage(o); }
+
+static void releaseLease(ProxyState *p)
+{
+    if(p->rm.fd<0)return;
+    if(p->lastRenew){
+        NV2080_CTRL_PERF_BOOST_PARAMS clear={.flags=NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR};
+        p->ctl(&p->rm,p->sub,NV2080_CTRL_CMD_PERF_BOOST,&clear,sizeof clear);
+    }
+    p->closeRM(p->rm.fd);p->rm.fd=-1;p->lastRenew=0;p->streak=0;
+}
+static bool openLease(ProxyState *p)
+{
+    OpenFn op=(OpenFn)dlsym(native,"nvrm_xnu_open");
+    AllocFn alloc=(AllocFn)dlsym(native,"nvRmApiAlloc");
+    p->ctl=(CtlFn)dlsym(native,"nvRmApiControl");
+    p->closeRM=(CloseFn)dlsym(native,"nvrm_xnu_close");
+    if(!op||!alloc||!p->ctl||!p->closeRM)return false;
+    p->rm=(NvRmApi){.fd=op("/dev/nvidiactl")};
+    if(p->rm.fd<0)return false;
+    NvHandle cl=0;
+    if(alloc(&p->rm,0,&cl,NV01_ROOT_CLIENT,NULL)!=NV_OK)goto fail;
+    p->rm.hClient=cl;
+    NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids;
+    memset(&ids,0xff,sizeof ids);
+    if(p->ctl(&p->rm,cl,NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,&ids,sizeof ids)!=NV_OK)goto fail;
+    NvU32 gpu=NV0000_CTRL_GPU_INVALID_ID,count=0;
+    for(unsigned i=0;i<NV0000_CTRL_GPU_MAX_ATTACHED_GPUS;i++)
+        if(ids.gpuIds[i]!=NV0000_CTRL_GPU_INVALID_ID){gpu=ids.gpuIds[i];count++;}
+    if(count!=1)goto fail;
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS info={.gpuId=gpu};
+    if(p->ctl(&p->rm,cl,NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,&info,sizeof info)!=NV_OK)goto fail;
+    NV0080_ALLOC_PARAMETERS dp={.deviceId=info.deviceInstance,.hClientShare=cl};
+    NV2080_ALLOC_PARAMETERS sp={.subDeviceId=info.subDeviceInstance};
+    if(alloc(&p->rm,cl,&p->device,NV01_DEVICE_0,&dp)!=NV_OK ||
+       alloc(&p->rm,p->device,&p->sub,NV20_SUBDEVICE_0,&sp)!=NV_OK)goto fail;
+    return true;
+fail:
+    releaseLease(p);return false;
+}
+static void observe(ProxyState *p)
+{
+    const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&p->lock);
+    if(!p->eligible){ pthread_mutex_unlock(&p->lock); return; }
+    if(p->lastSubmit && now-p->lastSubmit<11000000ull){
+        if(p->streak<4)p->streak++;
+    }else p->streak=0;
+    p->lastSubmit=now;
+    if(!p->unavailable && p->streak>=2 && (!p->lastRenew||now-p->lastRenew>=1000000000ull)){
+        if(p->rm.fd<0 && !openLease(p)) p->unavailable=true;
+        if(!p->unavailable){
+            NV2080_CTRL_PERF_BOOST_PARAMS request={.flags=NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,.duration=3};
+            NvU32 rc=p->ctl(&p->rm,p->sub,NV2080_CTRL_CMD_PERF_BOOST,&request,sizeof request);
+            if(getenv("NVENC_DYNAMIC_LEASE_TRACE")) fprintf(stderr,"NVENC dynamic lease: %u\n",rc);
+            if(rc==NV_OK)p->lastRenew=now;
+            else { p->unavailable=true;releaseLease(p); }
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+}
+static OSStatus start(CMBaseObjectRef o,void *session,CMVideoDimensions dim)
+{
+    ProxyState *p=state(o);
+    OSStatus rc=p->table->encoder->start(p->inner,session,dim);
+    pthread_mutex_lock(&p->lock);
+    releaseLease(p);
+    p->eligible=rc==noErr;
+    p->lastSubmit=0;p->streak=0;
+    pthread_mutex_unlock(&p->lock);
+    return rc;
+}
+static OSStatus frame(CMBaseObjectRef o,void *f,CVImageBufferRef buf,CMTime pt,CMTime dur,CFDictionaryRef options,VTEncodeInfoFlags *flags)
+{
+    ProxyState *p=state(o);
+    if(buf && CFGetTypeID(buf)==CVPixelBufferGetTypeID() &&
+        CVPixelBufferGetWidth(buf)==1920 && CVPixelBufferGetHeight(buf)==1080) observe(p);
+    return p->table->encoder->frame(p->inner,f,buf,pt,dur,options,flags);
+}
+static OSStatus complete(CMBaseObjectRef o,CMTime end)
+{
+    ProxyState *p=state(o);
+    OSStatus result=p->table->encoder->complete(p->inner,end);
+    if(!CMTIME_IS_VALID(end)){
+        pthread_mutex_lock(&p->lock);
+        releaseLease(p);p->lastSubmit=0;
+        pthread_mutex_unlock(&p->lock);
+    }
+    return result;
+}
+static OSStatus supported(CMBaseObjectRef o,CFDictionaryRef *out)
+{ ProxyState *p=state(o);return p->table->encoder->dictionary(p->inner,out); }
+static OSStatus copyProperty(CMBaseObjectRef o,CFStringRef k,CFAllocatorRef a,void *out)
+{
+    ProxyState *p=state(o);
+    return p->table->base.baseClass->copyProperty?p->table->base.baseClass->copyProperty(p->inner,k,a,out):kCMBaseObjectError_ValueNotAvailable;
+}
+static OSStatus setProperty(CMBaseObjectRef o,CFStringRef k,CFTypeRef v)
+{
+    ProxyState *p=state(o);
+    return p->table->base.baseClass->setProperty?p->table->base.baseClass->setProperty(p->inner,k,v):kCMBaseObjectError_ValueNotAvailable;
+}
+static OSStatus invalidate(CMBaseObjectRef o)
+{
+    ProxyState *p=state(o);
+    if(!p)return noErr;
+    OSStatus result=p->table->base.baseClass->invalidate?p->table->base.baseClass->invalidate(p->inner):noErr;
+    pthread_mutex_lock(&p->lock);p->eligible=false;releaseLease(p);pthread_mutex_unlock(&p->lock);
+    return result;
+}
+static void finalize(CMBaseObjectRef o)
+{
+    ProxyState *p=state(o);if(!p)return;
+    pthread_mutex_lock(&p->lock);releaseLease(p);pthread_mutex_unlock(&p->lock);
+    CFRelease(p->inner);
+    pthread_mutex_destroy(&p->lock);free(p);*(ProxyState **)CMBaseObjectGetDerivedStorage(o)=NULL;
+}
+static const struct { uint32_t padding; CMBaseClass table; } __attribute__((aligned(8))) baseHeld={
+    0,{.version=1,.derivedStorageSize=sizeof(void *),.invalidate=invalidate,.finalize=finalize,.copyProperty=copyProperty,.setProperty=setProperty}
+};
+static const struct { uint32_t padding; EncoderMethods table; } __attribute__((aligned(8))) methodsHeld={
+    0,{.version=1,.start=start,.frame=frame,.complete=complete,.dictionary=supported}
+};
+static const EncoderTable proxyTable={.base={.baseClass=&baseHeld.table},.encoder=&methodsHeld.table};
+static OSStatus factory(FourCharCode codec,CFAllocatorRef allocator,CMBaseObjectRef *out)
+{
+    CMBaseObjectRef inner=NULL;
+    OSStatus rc=nativeFactory(codec,allocator,&inner);
+    if(rc||!inner)return rc?rc:kVTCouldNotFindVideoEncoderErr;
+    const EncoderTable *table=(const EncoderTable *)CMBaseObjectGetVTable(inner);
+    if(!table||!table->base.baseClass||table->base.baseClass->version!=1||
+        table->base.baseClass->protocolTable||!table->encoder||table->encoder->version!=1||
+        !table->encoder->start||!table->encoder->frame||!table->encoder->complete||!table->encoder->dictionary){
+        *out=inner;return noErr;
+    }
+    ProxyState *p=calloc(1,sizeof(*p));
+    if(!p){*out=inner;return noErr;}
+    p->inner=inner;p->table=table;p->rm.fd=-1;
+    if(pthread_mutex_init(&p->lock,NULL)){free(p);*out=inner;return noErr;}
+    rc=CMDerivedObjectCreate(allocator,&proxyTable.base,VTVideoEncoderGetClassID(),out);
+    if(rc){pthread_mutex_destroy(&p->lock);free(p);*out=inner;return noErr;}
+    *(ProxyState **)CMBaseObjectGetDerivedStorage(*out)=p;
+    return noErr;
+}
+__attribute__((visibility("default")))
+const char NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1[]="NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1";
+
+__attribute__((visibility("default")))
+void *NVEncDynamicWrapFactory(void *module,void *implementation)
+{
+    if(!module||!implementation)return NULL;
+    native=module;
+    nativeFactory=(Factory)implementation;
+    return (void *)factory;
+}

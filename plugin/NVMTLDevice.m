@@ -691,6 +691,8 @@ static NSDictionary *nvmtl_encoder_registration_info(NSString *ident, NSString *
     props[@"SupportedSelectionProperties"] = @{ @"EnableLowLatencyRateControl": @[ @YES, @NO ] };
     return props;
 }
+static bool nvmtl_loadable_root_only(const char *path);
+
 static void nvmtl_nvenc_register(void)
 {
     static dispatch_once_t once;
@@ -714,6 +716,26 @@ static void nvmtl_nvenc_register(void)
         void *fac = dlsym(h, "NVEncH264_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncH264_CreateInstance", path); return; }
         nvmtl_codec_sandbox_handles(fac, path);
+        const char *dynamic = getenv("NVMTL_NVENC_DYNAMIC_BOOST");
+        const char *graphicsBoost = getenv("NVRM_610_BOOST");
+        const char *gpuName = nvmtl_vk_device_name();
+        if (dynamic && !strcmp(dynamic, "1") && graphicsBoost &&
+                (!strcmp(graphicsBoost, "0") || !strcmp(graphicsBoost, "apps")) &&
+                !strcmp(lib, "libnvenc_h264_ga10x.dylib") && gpuName && strstr(gpuName, "GA102")) {
+            char companion[1200], companionDir[1200];
+            strlcpy(companionDir, path, sizeof companionDir);
+            snprintf(companion, sizeof companion, "%s/libnvenc_dynamic_boost.dylib", dirname(companionDir));
+            if (nvmtl_loadable_root_only(companion)) {
+                void *module = dlopen(companion, RTLD_NOW | RTLD_LOCAL);
+                const char *abi = module ? dlsym(module, "NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1") : NULL;
+                typedef void *(*WrapFn)(void *, void *);
+                WrapFn wrap = module ? (WrapFn)dlsym(module, "NVEncDynamicWrapFactory") : NULL;
+                if (wrap && abi && !strcmp(abi, "NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1")) {
+                    void *wrapped = wrap(h, fac);
+                    if (wrapped) fac = wrapped;
+                }
+            }
+        }
         NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.avc.nvenc", @"NVIDIA NVENC H.264");
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: H.264 encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",

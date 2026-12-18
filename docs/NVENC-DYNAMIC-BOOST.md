@@ -1,0 +1,29 @@
+# Opt-in dynamic boost for native GA102 H.264 encoding
+
+The candidate keeps the existing H.264 encoder and its VideoToolbox registration ID.
+It does not replace its codec, rate control, frame handling, or quality settings.
+The paired Metal plugin and codesigned companion are required; the companion by
+itself does nothing. A missing companion, unsupported encoder object layout, or
+refused boost request leaves the native encoder usable.
+
+Enable `NVMTL_NVENC_DYNAMIC_BOOST=1` only with `NVRM_610_BOOST=0` or `apps`,
+then relaunch the encoding app. The candidate applies to the native GA102 encoder
+and 1920×1080 pixel buffers, not WindowServer, hardware decode, HEVC, or 4K.
+The adapter looks for several tightly spaced submissions, then requests a three-second
+RM boost lease. Renewals are limited to once per second while the burst continues.
+Draining, invalidating, or releasing the encoding session clears its request.
+Process exit closes the RM client; a missing renewal cannot create an unlimited lease.
+
+NVControl exposes this setting only if the installed Metal plugin and its companion
+both report the versioned contract. It does not change the graphics-wide boost setting
+when dynamic encoding boost is selected. An explicit graphics setting of Off or Apps
+Only is required; continuous and all-process boost cannot be paired with this mode.
+
+Build the companion with `tools/nvmtl-boost/build_encode_dynamic.sh` using the matching
+NVIDIA headers and pinned WebKit SPI header. For integration, install it as
+`libnvenc_dynamic_boost.dylib` alongside the Metal executable in the signed GPU bundle.
+Do not activate the setting on an older release.
+
+Candidate validation must compare hardware encoder identity, output completeness,
+decoded quality, throughput, and idle power after completion, cancellation, and process
+failure. Do not use GPU-Z scoring alone as a release gate.
