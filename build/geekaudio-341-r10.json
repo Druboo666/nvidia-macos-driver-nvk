@@ -1,0 +1,27 @@
+{
+  "release": "v3.4.1-geekaudio.10-stable",
+  "base_release": "v3.4.1-geekaudio.9-stable",
+  "base": "efc84830f3a5346dfb95b101f7bb5cea6d0de615",
+  "base_archive_sha256": "214cc425581f9bbf4d4ffd8fc5759e2c102429c54351f12541d0eb1349b4c88d",
+  "base_build_record_sha256": "d05f3bdcdca8aadbfd2be46d72daf219fb00f312534a43ecad765c23c992e24a",
+  "plugin_source_commit": "dfa56f0ffc123e18da726cdb2a739954bb9641fe",
+  "components": {
+    "NVMTLDriver": {
+      "uuid": "B9A56078-F3A2-3026-B1FC-CA220ED93DFD",
+      "sha256": "94ee3e3816614fd3b2c995b7d22ae7ff51bbd3607d2e619b55ee770ea2fdcaeb",
+      "architecture": "x86_64",
+      "minimum_macos": "15.0",
+      "signing": "ad-hoc",
+      "mesa_header_commit": "fec8830e9c94b1d67f3d8469467d5529fb2978cd"
+    }
+  },
+  "compatible_NVControl": {
+    "version": "2.1.7",
+    "build": 37,
+    "commit": "44da96154914d706faa12d9cbdb6007f90d47b71"
+  },
+  "companions": {
+    "nvidia-arm-scripts-3.4.1.tar.gz": "cb70086d4eacba88c65d90c53a15dd46a1658a03ddae97a73e7be2c74a21e95f",
+    "wine-nvk-provider-3.4.1-nvk-dxvk-3.2.tar.gz": "2a69e0cfdc035a2fb21faab499cf6905444dc3008756b160e9c36d3406208f53"
+  }
+}
