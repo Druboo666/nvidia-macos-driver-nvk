@@ -164,7 +164,8 @@ with tempfile.TemporaryDirectory(prefix="nullmoth-card-tests-") as directory:
     (tmp / "log.c").write_text(LOG)
     run("xcrun", "clang", "-I" + str(ROOT / "plugin"), str(tmp / "log.c"), "-o", str(tmp / "log"))
     print(run(str(tmp / "log")))
-    submit = snippet("plugin/NVMTLObjects.m", "- (BOOL)commitAndWaitUntilSubmitted {", "- (void)commit {\n    if (nvmtl_cbt_on()")
+    submit = snippet("plugin/NVMTLObjects.m", "- (BOOL)commitAndWaitUntilSubmitted {", "\n- (void)commit {")
+    assert submit.rstrip().endswith("}") and "\n- (void)commit" not in submit
     options = snippet("plugin/NVMTLEventSync.m", "static _Thread_local const void *nvmtl_waiting_submit;", "static BOOL nvmtl_ws_nmframe_trace_enabled(")
     submit_fixture = SUBMIT.replace("POLICY", options)
     (tmp / "submit.m").write_text(submit_fixture.replace("PRODUCTION", submit))

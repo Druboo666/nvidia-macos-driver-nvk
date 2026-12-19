@@ -164,12 +164,17 @@ check('the argument encoder bounds the offset against the buffer length',
 # go-w-clear ALLOW, root-owned group-writable REFUSE.
 dev = (root / 'plugin/NVMTLDevice.m').read_text()
 _nvcvt = dev.split('static void nvmtl_nvencvt_register')[1].split('\n}\n')[0] if 'nvmtl_nvencvt_register' in dev else ''
-_guard = dev.split('static bool nvmtl_loadable_root_only')[1].split('\n}\n')[0] if 'nvmtl_loadable_root_only' in dev else ''
+_guards = re.findall(r'^static bool nvmtl_loadable_root_only\s*\([^;{}]*\)\s*\{(.*?)^\}', dev, re.M | re.S)
+_guard = _guards[0] if len(_guards) == 1 else ''
 check('the external encoder loads only from a root-owned, non-writable path',
       bool(_guard) and _guard.count('lstat(') == 2          # the file AND its directory
       and 'st.st_uid != 0' in _guard and 'ds.st_uid == 0' in _guard
       and _guard.count('S_IWGRP | S_IWOTH') == 2
       and 'S_ISREG' in _guard and 'S_ISDIR' in _guard)
+_adapter = dev.split('static void *nvmtl_nvenc_dynamic_factory(', 1)[1].split('\n}\n', 1)[0]
+check('dynamic encoder companion validation precedes loading',
+      'if (!nvmtl_loadable_root_only(companion)) return factory;' in _adapter
+      and _adapter.index('nvmtl_loadable_root_only(companion)') < _adapter.index('dlopen(companion,'))
 check('the external encoder is off unless a conf knob names the process',
       bool(_nvcvt) and 'getenv("NVMTL_NVENCVT")' in _nvcvt and 'return;' in _nvcvt)
 check('the external encoder stays out of WindowServer, like the other codec registrars',
