@@ -743,6 +743,8 @@ def stage(args):
         elif air_dis is not None or air_runtime is not None:
             run("codesign", "--force", "--sign", "-", "--timestamp=none", work / PLUGIN)
             run("codesign", "--verify", "--strict", work / PLUGIN)
+        if b"verify_webkit_runtime.sh" in (work / "install.sh").read_bytes():
+            replace_file(REPO / "package/verify_webkit_runtime.sh", work / "verify_webkit_runtime.sh")
         # install.sh chooses the OS variant. Refresh only replaced variants.
         for major, accelerator in accelerators.items():
             if accelerator:

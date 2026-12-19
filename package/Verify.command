@@ -3,6 +3,12 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "$HERE"
 /usr/bin/shasum -a 256 --strict -c SHA256SUMS --quiet
+if [ "${1:-}" = --webkit-runtime ]; then
+  exec /bin/bash "$HERE/verify_webkit_runtime.sh" loaded
+fi
+if [ -d "$HERE/Optional/NVWebKitFixup" ] && /usr/sbin/sysctl -n debug.nvwkfixup >/dev/null 2>&1; then
+  /bin/bash "$HERE/verify_webkit_runtime.sh" loaded
+fi
 if [ -d "$HERE/Library/GPUBundles/NVKZinkGLDriver.bundle" ]; then
   for accelerator in Library/Extensions/NVAccel.kext Library/NullMoth/kexts/{15,26}/NVAccel.kext; do
     selected=$(/usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities:NVAccel:IOGLBundleName' \

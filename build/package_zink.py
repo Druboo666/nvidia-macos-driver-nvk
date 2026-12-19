@@ -417,6 +417,8 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         for name in ('Install.command', 'Uninstall.command', 'Verify.command',
                      'install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
             base_tools.regular(payload / name)
+        if b"verify_webkit_runtime.sh" in (payload / "Verify.command").read_bytes():
+            base_tools.regular(payload / "verify_webkit_runtime.sh")
         native_dlss = None
         if (payload / 'dlss_fetch.sh').is_file():
             run('/bin/bash', ROOT / 'build/build_dlss_cache.sh', payload)

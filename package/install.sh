@@ -773,6 +773,12 @@ chown -R root:wheel ${GLD_BUNDLE:+"$GB/$GLD_BUNDLE"} "$GB/NVMTLDriver.bundle" "$
 # ("Failed to create MetalDevice") on every start: the crash loop after install on many machines.
 chmod -R go-w,a+rX ${GLD_BUNDLE:+"$GB/$GLD_BUNDLE"} "$GB/NVMTLDriver.bundle" "$GB/nvmtl" && chmod 644 "$GB/nvmtl-allow.txt" || die "$(msg BUNDLE_PERMS_FAILED)"
 sudo -u _windowserver /bin/test -r "$GB/nvmtl-allow.txt" || die "$(msg WS_CANNOT_READ "$GB/nvmtl-allow.txt" "$BK")"
+if [ -d "$HERE/Optional/NVWebKitFixup" ]; then
+  webkit_state=$(/usr/sbin/sysctl -n debug.nvwkfixup 2>/dev/null || true)
+  if [ -n "$webkit_state" ] || [ "$WEBKIT_CHOICE" = auto ]; then
+    /bin/bash "$HERE/verify_webkit_runtime.sh" installed || die "$(msg WEBKIT_FILES_FAILED)"
+  fi
+fi
 # Create the shared shader caches the plugin looks for. Without them NVMTL_AIRCACHE_DIR never resolves, so
 # WindowServer, which compiles the compositor's pipelines on demand, re-translates them from scratch at every start
 # and its content renders black until the translation finishes (community patch #19; ownership below).

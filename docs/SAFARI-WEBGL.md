@@ -131,3 +131,17 @@ config manually in that case. From another boot environment, the backup's
 `config.plist` and previous `NVWebKitFixup.kext` can be restored manually. If no
 helper existed before installation, remove the new kext after restoring the old
 config. Keep a separate working EFI for recovery.
+
+## Installed runtime checks
+
+Run `bash Verify.command --webkit-runtime` from the extracted package after
+restarting with NVWebKitFixup. The check compares the installed WebKit runtime
+files with the package, verifies their ownership, access modes and system file
+protection, and checks the Metal bundle signature. A running helper alone cannot
+show whether a newly launched WebKit GPU process actually loaded Metal.
+
+Install the complete package using Install.command. Copying a prebuilt bundle
+from another directory and exchanging it with the installed bundle can leave
+the new files without the system protection inherited at the destination.
+Keep the system's protections intact. If the check fails, keep the diagnostic
+and backup, then verify the installation on the intended macOS volume.
