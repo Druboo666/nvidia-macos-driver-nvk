@@ -225,6 +225,25 @@ def replace_file(source, destination):
     shutil.copy2(source, destination)
 
 
+ENCODE_BOOST = PLUGIN / "Contents/MacOS/libnvenc_dynamic_boost.dylib"
+
+
+def checked_encode_boost(plugin, library):
+    if ENCODE_BOOST.name.encode() not in plugin.read_bytes():
+        require(library is None, "Metal plugin does not load the encode boost companion")
+        return None
+    require(library is not None, "supply the matching signed --encode-boost companion")
+    regular(library)
+    run("lipo", library, "-verify_arch", "x86_64")
+    run("codesign", "--verify", "--strict", library)
+    name = run("otool", "-D", library).stdout.splitlines()[1:]
+    require(name == ["@rpath/" + ENCODE_BOOST.name], "unexpected install name for the encode boost companion")
+    exports = set(run("nm", "-gjU", library).stdout.splitlines())
+    required = {"_NVEncDynamicWrapFactory", "_NVEncDynamicWrapHEVCFactory", "_NVMTL_NVENC_DYNAMIC_BOOST_ABI_V1"}
+    require(required <= exports, "incomplete encode boost ABI")
+    return library
+
+
 def validate_video_runtime(root, *, inherited=False):
     """Verify a standalone or already packaged codec addon against the pin."""
     root = root.resolve(strict=True)
@@ -560,6 +579,9 @@ def stage(args):
     with plist.open("rb") as stream:
         require(plistlib.load(stream).get("CFBundleExecutable") == "NVRMFB", "not an NVRMFB Info.plist")
     replacements = [(plugin, PLUGIN / "Contents/MacOS/NVMTLDriver"), (translator, TRANSLATOR)]
+    encoder = checked_encode_boost(plugin, getattr(args, "encode_boost", None))
+    if encoder is not None:
+        replacements.append((encoder, ENCODE_BOOST))
     # The 2.9 loader's fallback is an open-source helper beside the executable.
     # Refuse an incomplete package instead of silently keeping the old air-opt.
     air_dis = getattr(args, "air_dis", None)
@@ -740,7 +762,7 @@ def stage(args):
             stage_air_runtime(work, air_runtime.resolve(strict=True))
         if video or inherited_video:
             stage_video_runtime(work, video, video_files)
-        elif air_dis is not None or air_runtime is not None:
+        elif air_dis is not None or air_runtime is not None or encoder is not None:
             run("codesign", "--force", "--sign", "-", "--timestamp=none", work / PLUGIN)
             run("codesign", "--verify", "--strict", work / PLUGIN)
         if b"verify_webkit_runtime.sh" in (work / "install.sh").read_bytes():
@@ -790,6 +812,7 @@ def main():
     parser.add_argument("--accel-15", type=Path, help="optional complete rebuilt Sequoia NVAccel.kext")
     parser.add_argument("--minecraft-runtime", type=Path, help="optional native Minecraft runtime built by nvk/native-macos/build.py")
     parser.add_argument("--wine-runtime", type=Path, help="optional compact Wine/NVK provider built by nvk/wine-macos/provider.py")
+    parser.add_argument("--encode-boost", type=Path, help="matching signed H.264 and HEVC boost companion")
     parser.add_argument("--video-runtime", type=Path, help="signed codec runtime built by build/build_nvenc.py")
     parser.add_argument("--nvk", type=Path, help="optional matched libvulkan_nouveau.dylib built by build/build_nvk.sh")
     parser.add_argument("--vulkan-loader", type=Path, help="optional x86_64 libvulkan.1.dylib built by build/build_vulkan_loader.sh")
