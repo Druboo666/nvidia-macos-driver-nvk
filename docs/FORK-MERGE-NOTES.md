@@ -1,5 +1,23 @@
 # Retained fork changes for upstream merges
 
+## GeekAudio 3.4.1 Revision 12
+
+Use the verified final r11 archive (`4f4d1aeb`, asset digest pinned in
+`build/package_geekaudio_r12.py`) as the binary base. Keep the r11 graphics
+pipeline, event policy, display timings, codec binaries and kernel collections.
+The installer validation work starts at HighDelay main `f0ae3c69`.
+Port only the WebKit installation checks from `0dc69587`. The encoder
+adapter is fork-specific. Its isolated source and packaging changes
+(`ccf1d6c4`, `3abb24cc`) use the r11 adapter on the same HighDelay baseline.
+
+Build the companion using the [NVENC guide](NVENC-DYNAMIC-BOOST.md).
+Create the full archive with `python3 -B build/package_geekaudio_r12.py
+R11_ARCHIVE SIGNED_COMPANION NEW_OUTPUT_DIRECTORY` in a clean checkout.
+Keep the new BUILD.json outside the payload. Include the unchanged matching
+r11 standalone ARM and Wine archives and a fresh SHA256SUMS.
+Check the [installed WebKit runtime](SAFARI-WEBGL.md#installed-runtime-checks)
+after an update, including when only the driver bundle is replaced.
+
 ## GeekAudio 3.4.1 Revision 9, 2026-12-18
 
 Revision 9 builds on Revision 8 at `614f9e98` and retains HighDelay main
