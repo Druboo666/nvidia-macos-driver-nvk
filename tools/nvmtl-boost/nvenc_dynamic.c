@@ -58,7 +58,7 @@ typedef struct {
     CloseFn closeRM;
     CtlFn ctl;
     NvHandle device,sub;
-    uint64_t lastSubmit,lastReturn,lastRenew;
+    uint64_t lastSubmit,lastReturn,lastRenew,epoch;
     unsigned streak, workload, inflight;
     bool unavailable, eligible, realTime, hevc;
 } ProxyState;
@@ -87,6 +87,7 @@ static bool openLease(ProxyState *p)
     if(!op||!alloc||!p->ctl||!p->closeRM)return false;
     p->rm=(NvRmApi){.fd=op("/dev/nvidiactl")};
     if(p->rm.fd<0)return false;
+    p->device=0;p->sub=0;
     NvHandle cl=0;
     if(alloc(&p->rm,0,&cl,NV01_ROOT_CLIENT,NULL)!=NV_OK)goto fail;
     p->rm.hClient=cl;
@@ -107,40 +108,65 @@ static bool openLease(ProxyState *p)
 fail:
     releaseLease(p);return false;
 }
-static bool observe(ProxyState *p,unsigned workload)
+static void resetBurst(ProxyState *p)
 {
-    const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    p->epoch++;
+    p->lastSubmit=0;
+    p->lastReturn=0;
+    p->inflight=0;
+    p->streak=0;
+}
+
+typedef struct {
+    uint64_t epoch;
+    bool active;
+} Submission;
+
+static Submission observe(ProxyState *p,unsigned workload)
+{
+    Submission ticket={0};
     pthread_mutex_lock(&p->lock);
-    if(!p->eligible || p->realTime){ pthread_mutex_unlock(&p->lock); return false; }
-    if(p->workload!=workload){p->workload=workload;p->lastSubmit=0;p->lastReturn=0;p->streak=0;}
-    const bool measureReturn=p->hevc || workload==2160;
-    const bool demand=measureReturn
-        ? (p->inflight || (p->lastReturn && now>=p->lastReturn && now-p->lastReturn<3000000ull))
-        : (p->lastSubmit && now-p->lastSubmit<11000000ull);
-    p->lastSubmit=now;
-    if(demand){
-        if(p->streak<5)p->streak++;
-    }else p->streak=0;
-    if(measureReturn)p->inflight++;
-    if(!p->unavailable && p->streak>=4 && (!p->lastRenew||now-p->lastRenew>=1000000000ull)){
-        if(p->rm.fd<0 && !openLease(p)) p->unavailable=true;
-        if(!p->unavailable){
-            NV2080_CTRL_PERF_BOOST_PARAMS request={.flags=NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,.duration=3};
-            NvU32 rc=p->ctl(&p->rm,p->sub,NV2080_CTRL_CMD_PERF_BOOST,&request,sizeof request);
-            if(getenv("NVENC_DYNAMIC_LEASE_TRACE")) fprintf(stderr,"NVENC dynamic lease: %u\n",rc);
-            if(rc==NV_OK)p->lastRenew=now;
-            else { p->unavailable=true;releaseLease(p); }
-        }
+    if(p->eligible && !p->realTime && !p->unavailable){
+        const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const bool queued=p->hevc || workload==2160;
+        const bool demand=queued
+            ? (p->inflight || (p->lastReturn && now>=p->lastReturn && now-p->lastReturn<3000000ull))
+            : (p->lastSubmit && now>=p->lastSubmit && now-p->lastSubmit<11000000ull);
+        if(!demand || p->workload!=workload) resetBurst(p);
+        p->workload=workload;
+        p->lastSubmit=now;
+        p->inflight++;
+        ticket=(Submission){.epoch=p->epoch,.active=true};
     }
     pthread_mutex_unlock(&p->lock);
-    return measureReturn;
+    return ticket;
 }
-static void returned(ProxyState *p,OSStatus rc)
+
+static void returned(ProxyState *p,Submission ticket,OSStatus rc)
 {
+    if(!ticket.active)return;
     pthread_mutex_lock(&p->lock);
+    if(ticket.epoch!=p->epoch)goto done;
     if(p->inflight)p->inflight--;
-    p->lastReturn=rc==noErr?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
-    if(rc!=noErr)p->streak=0;
+    if(rc!=noErr){
+        resetBurst(p);
+        goto done;
+    }
+    const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    p->lastReturn=now;
+    if(p->streak<5)p->streak++;
+    if(!p->eligible || p->realTime || p->unavailable || p->streak<5)goto done;
+    if(p->lastRenew && (now<p->lastRenew || now-p->lastRenew<1000000000ull))goto done;
+    if(p->rm.fd<0 && !openLease(p)){
+        p->unavailable=true;
+        goto done;
+    }
+    NV2080_CTRL_PERF_BOOST_PARAMS request={.flags=NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX,.duration=3};
+    NvU32 status=p->ctl(&p->rm,p->sub,NV2080_CTRL_CMD_PERF_BOOST,&request,sizeof request);
+    if(getenv("NVENC_DYNAMIC_LEASE_TRACE")) fprintf(stderr,"NVENC dynamic lease: %u\n",status);
+    if(status==NV_OK)p->lastRenew=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    else {p->unavailable=true;releaseLease(p);}
+done:
     pthread_mutex_unlock(&p->lock);
 }
 static OSStatus start(CMBaseObjectRef o,void *session,CMVideoDimensions dim)
@@ -150,23 +176,23 @@ static OSStatus start(CMBaseObjectRef o,void *session,CMVideoDimensions dim)
     pthread_mutex_lock(&p->lock);
     releaseLease(p);
     p->eligible=rc==noErr;
-    p->lastSubmit=0;p->lastReturn=0;p->streak=0;
+    resetBurst(p);
     pthread_mutex_unlock(&p->lock);
     return rc;
 }
 static OSStatus frame(CMBaseObjectRef o,void *f,CVImageBufferRef buf,CMTime pt,CMTime dur,CFDictionaryRef options,VTEncodeInfoFlags *flags)
 {
     ProxyState *p=state(o);
-    bool measured=false;
+    Submission ticket={0};
     if(buf && CFGetTypeID(buf)==CVPixelBufferGetTypeID() &&
        (!p->hevc || CVPixelBufferGetPixelFormatType(buf)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                     CVPixelBufferGetPixelFormatType(buf)==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
         size_t width=CVPixelBufferGetWidth(buf), height=CVPixelBufferGetHeight(buf);
-        if(width==1920 && height==1080) measured=observe(p,1080);
-        else if(width==3840 && height==2160) measured=observe(p,2160);
+        if(width==1920 && height==1080) ticket=observe(p,1080);
+        else if(width==3840 && height==2160) ticket=observe(p,2160);
     }
     OSStatus rc=p->table->encoder->frame(p->inner,f,buf,pt,dur,options,flags);
-    if(measured)returned(p,rc);
+    returned(p,ticket,rc);
     return rc;
 }
 static OSStatus complete(CMBaseObjectRef o,CMTime end)
@@ -175,7 +201,7 @@ static OSStatus complete(CMBaseObjectRef o,CMTime end)
     OSStatus result=p->table->encoder->complete(p->inner,end);
     if(!CMTIME_IS_VALID(end)){
         pthread_mutex_lock(&p->lock);
-        releaseLease(p);p->lastSubmit=0;p->lastReturn=0;
+        releaseLease(p);resetBurst(p);
         pthread_mutex_unlock(&p->lock);
     }
     return result;
@@ -195,7 +221,7 @@ static OSStatus setProperty(CMBaseObjectRef o,CFStringRef k,CFTypeRef v)
         CFGetTypeID(v)==CFBooleanGetTypeID()) {
         pthread_mutex_lock(&p->lock);
         p->realTime=CFBooleanGetValue((CFBooleanRef)v);
-        if(p->realTime){releaseLease(p);p->lastSubmit=0;p->lastReturn=0;p->streak=0;}
+        if(p->realTime){releaseLease(p);resetBurst(p);}
         pthread_mutex_unlock(&p->lock);
     }
     return rc;
@@ -205,7 +231,7 @@ static OSStatus invalidate(CMBaseObjectRef o)
     ProxyState *p=state(o);
     if(!p)return noErr;
     OSStatus result=p->table->base.baseClass->invalidate?p->table->base.baseClass->invalidate(p->inner):noErr;
-    pthread_mutex_lock(&p->lock);p->eligible=false;releaseLease(p);pthread_mutex_unlock(&p->lock);
+    pthread_mutex_lock(&p->lock);p->eligible=false;releaseLease(p);resetBurst(p);pthread_mutex_unlock(&p->lock);
     return result;
 }
 static void finalize(CMBaseObjectRef o)

@@ -42,3 +42,16 @@ single key in the `my settings, kept on update` section (create that section
 if needed). Set `NVRM_610_BOOST=0` or `apps`; continuous and all-process
 boost are incompatible. Relaunch the encoding app. Remove the HEVC key or set
 it to `0` to revert. NVControl v2.1.11 continues to show only the H.264 toggle.
+
+## Submission accounting in revision 12
+
+Both encoders require five successful native frame submissions in the current
+burst. A failed submission discards that burst's progress. A full drain,
+session restart, real-time transition or workload change ends the accounting
+epoch. Late returns from an earlier epoch cannot renew the current lease.
+The adapter tests the one-second renewal interval under the session lock and
+records the time after a successful request. Each request lasts three seconds.
+
+Run `tools/nvmtl-boost/test_encode_dynamic.sh "$OGKM" "$SPI"` with the same
+headers as the build. It exercises the production policy with a simulated
+clock and resource manager under AddressSanitizer, UBSan and ThreadSanitizer.
