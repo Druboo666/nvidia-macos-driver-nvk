@@ -38,7 +38,7 @@ assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
 assert 'if (!waitForLatch && nvrmFlipLatchMode(gFlipLatch, gFlipLatchAuto, flipWaitUs() * 800ull) == 2 && !surround)' in fb
 assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
-assert 'if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
+assert 'if (l10r ? !canFlipL10r() : ((fScan30 || fScanWant30 || fScanConsole) && !directDesktop())) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 
 fixture = r'''
 #include <cassert>
@@ -60,7 +60,7 @@ enum { kIOReturnSuccess, kIOReturnNoMemory, kIOReturnNotReady, kIOReturnBadArgum
 enum { NvKmsSurfaceMemoryFormatX8R8G8B8 = 1, NvKmsSurfaceMemoryFormatX2B10G10R10 = 2,
        NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 };
 enum { kIODynamicRangeSDR = 1, kIODynamicRangeHDR10 = 2, kIOPixelEncodingRGB444 = 1,
-       kIOBitsPerColorComponent10 = 2, kIOColorimetryNativeRGB = 4 };
+       kIOBitsPerColorComponent10 = 2, kIOColorimetryNativeRGB = 4, kIOColorimetryBT2100 = 512, kIOInterlacedCEATiming = 1 };
 
 struct IORecursiveLock { unsigned depth; };
 static IORecursiveLock management{};
@@ -103,7 +103,9 @@ struct IODetailedTimingInformationV2 {
     unsigned horizontalBlanking, verticalBlanking, dscCompressedBitsPerPixel, detailedTimingModeID;
     unsigned dynamicRange, pixelEncoding, bitsPerColorComponent, colorimetry;
     uint64_t pixelClock;
+    unsigned signalConfig, dscSliceWidth, dscSliceHeight;
 };
+#include "fb/nvrm-hdr-desktop.h"
 struct NvKmsKapiDisplayMode { uint64_t clock; };
 static int gNDpy = 1;
 static struct { unsigned hdaConnectorType; bool mst; } gDpy[] = {{0x400, false}};
@@ -125,6 +127,7 @@ struct FB {
     void *fKva = pixels;
     UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
     bool fSdrRgbLimited = false;
+    bool fDesktopExperiment = false;
     bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
     bool fL10rFlipEnabled = false;
     unsigned depth = 0;
@@ -183,9 +186,9 @@ ROUTE
     void dtToKapi(const IODetailedTimingInformationV2 *timing, NvKmsKapiDisplayMode *mode) { mode->clock = timing->pixelClock; }
     IOReturn switchMode(IODisplayModeID id, const NvKmsKapiDisplayMode &mode, unsigned w, unsigned h,
                         unsigned rotation, bool hdr, bool justTest) {
-        assert(id & 0x80);
+        assert(fDesktopExperiment ? ((unsigned)id >> 16) == 5u : (id & 0x80) != 0);
         assert(!rotation && hdr && justTest && w == fBootW && h == fBootH);
-        assert(mode.clock <= 576000000 && management.depth == 1);
+        assert((fDesktopExperiment || mode.clock <= 576000000) && management.depth == 1);
         ++validations;
         return allowHdrLink ? kIOReturnSuccess : kIOReturnUnsupported;
     }
@@ -284,6 +287,52 @@ int main() {
     head.fHdrEnabled = false;
     gDpy[0] = {0x400, false};
     assert(head.addHdrRefreshModes(0, 2) == 2 && head.validations == 2);
+    head.fDesktopExperiment = head.fHdrEnabled = true;
+    head.fBootW = 3840; head.fBootH = 2160;
+    gDpy[0] = {0x400, false};
+    unsigned rates[] = {29970, 30000, 50000, 59940, 60000, 100000, 119880, 120000, 144000, 160000};
+    for (unsigned rate : rates) {
+        sd = {0, 0, 0, 3840, 2160, 160, 40, 257, 0x11300, kIODynamicRangeSDR, 1, 0, 0, 8800ull * rate, 0, 960, 2160};
+        head.allowHdrLink = false;
+        assert(head.addHdrRefreshModes(0, 1) == 1);
+        head.allowHdrLink = true;
+        assert(head.addHdrRefreshModes(0, 1) == 2 && nvrmTwinSurface(fast));
+        assert(fast.detailedTimingModeID == 0x51300 && fast.pixelClock == sd.pixelClock);
+        assert(fast.dscSliceHeight == 2160 && fast.dscSliceWidth == 960 && fast.dscCompressedBitsPerPixel == 257);
+        assert(head.addHdrRefreshModes(0, 2) == 2);
+    }
+    for (unsigned hz = 1; hz <= 240; ++hz) {
+        sd.pixelClock = hz * 8800000ull;
+        bool offered = hz == 30 || hz == 50 || hz == 60 || hz == 100 || hz == 120 || hz == 144 || hz == 160;
+        assert((head.addHdrRefreshModes(0, 1) == 2) == offered);
+    }
+    sd.pixelClock = 8800000ull * 120;
+    sd.signalConfig = kIOInterlacedCEATiming;
+    assert(!nvrmDesktopTwinId(sd));
+    sd.signalConfig = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        sd.detailedTimingModeID = 0x10000 + 256 * i;
+        assert(nvrmDesktopTwinId(sd) == 0x50000 + 256 * i);
+        sd.detailedTimingModeID++;
+        assert(!nvrmDesktopTwinId(sd));
+    }
+    unsigned char blocks[256]{};
+    for (int i = 1; i < 7; ++i) blocks[i] = 255;
+    blocks[126] = 1; blocks[127] = 5;
+    assert(nvrmPqBlocksComplete(blocks, 256) && !nvrmPqBlocksComplete(blocks, 128));
+    blocks[255]++;
+    assert(!nvrmPqBlocksComplete(blocks, 256));
+    struct Color { int m[3][4]; } c = {{{91, 2, -3, 10}, {1, 82, 3, -9}, {4, 5, 86, 77}}};
+    auto before = c;
+    nvrmL10rInput(c);
+    for (int i = 0; i < 3; ++i) {
+        assert(c.m[i][0] == before.m[i][2] && c.m[i][2] == before.m[i][0]);
+        assert(c.m[i][1] == before.m[i][1] && c.m[i][3] == before.m[i][3]);
+    }
+    nvrmL10rInput(c);
+    assert(!memcmp(&c, &before, sizeof c));
+    puts("PASS: 4K HDR10 twins, DSC, EDID integrity, depth and CSC");
+
     puts("PASS: console format, stale copies, latch and HDR timing validation");
 }
 '''

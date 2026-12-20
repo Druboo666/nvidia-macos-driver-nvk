@@ -17,7 +17,9 @@ def method(signature):
 maxdepth = next(l for l in fb.split('\n') if 'IOIndex maxDepth() const' in l)
 pixel, setmode = method('IOReturn NVRMNVDAFramebuffer::getPixelInformation('), method('IOReturn NVRMNVDAFramebuffer::setDisplayMode(')
 current = method('IOReturn NVRMNVDAFramebuffer::getCurrentDisplayMode(')
-assert fb.count('info->maxDepthIndex = maxDepth();') == 2 and fb.count('info->maxDepthIndex = grouped ? 0 : maxDepth();') == 1
+for limit in ('desktopLimit(d)', 'desktopLimit(nullptr)', 'grouped ? 0 : desktopLimit(&d)'):
+    assert fb.count('info->maxDepthIndex = ' + limit + ';') == 1
+maxdepth += '\n' + fb[fb.index('    IOIndex desktopLimit('):fb.index('    bool canFlipL10r(')]
 assert 'getPixelFormats() override { return maxDepth() ? kPixelFormats30 : kPixelFormats; }' in fb
 submit = method('NvBool NVRMNVDAFramebuffer::submitConfig(struct')
 assert 'const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;' in submit
@@ -52,12 +54,17 @@ enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, k
 #define IO32BitDirectPixels "--------RRRRRRRRGGGGGGGGBBBBBBBB"
 #define kIO30BitDirectPixels "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB"
 struct IOPixelInformation { unsigned bytesPerRow, bytesPerPlane, bitsPerPixel, pixelType, componentCount, bitsPerComponent, componentMasks[8]; char pixelFormat[64]; unsigned flags, activeWidth, activeHeight; };
-struct IODetailedTimingInformationV2 { unsigned horizontalScaled, verticalScaled, horizontalActive, verticalActive, pixelClock, scalerFlags, dynamicRange, detailedTimingModeID; };
+struct IODetailedTimingInformationV2 { unsigned horizontalScaled, verticalScaled, horizontalActive, verticalActive, pixelClock, scalerFlags, dynamicRange, detailedTimingModeID;
+    unsigned horizontalBlanking, verticalBlanking, signalConfig, pixelEncoding, bitsPerColorComponent, colorimetry; };
+enum { kIOColorimetryBT2100 = 512, kIOBitsPerColorComponent10 = 4, kIOInterlacedCEATiming = 1, kIOPixelEncodingRGB444 = 1, kIODynamicRangeSDR = 1 };
+#include "nvrm-hdr-desktop.h"
 struct NvKmsKapiDisplayMode { int x; };
 static const IODisplayModeID kModeId = 1;
 static void nvu_zero(void *p, size_t n) { memset(p, 0, n); }
 struct FB {
     unsigned fIndex = 0, fBootW = 2560, fBootH = 1440, fBootPitch = 10240, fW = 2560, fH = 1440, fPitch = 10240, fPitchAlign = 256;
+    bool fDesktopExperiment = false, connected = true;
+    bool desktopSink() const { return connected; }
     bool fSdrRgbLimited = false;
     bool fTenBitEnabled = true, fDviModeValidation = false, fHdrFrameReady = true, fHdrModeDeferred = false, fModeSet = true, fConsoleCopied = false, fHidden = false;
     bool fStandby = false;
@@ -109,6 +116,26 @@ int main()
       assert(f.maxDepth() == 0 && f.getPixelInformation(7, 1, 0, &p) && f.setDisplayMode(7, 1) && !f.switches);
       f.fSdrRgbLimited = false; assert(f.maxDepth() == 1); }
     { FB f; f.fDviModeValidation = true; assert(f.maxDepth() == 0 && f.setDisplayMode(7, 1)); }
+    { FB f; f.fDesktopExperiment = true;
+      auto &timing = f.fDT[0];
+      timing = {0, 0, 3840, 2160, 1267200000, 0, kIODynamicRangeHDR10, 0x51300, 160, 40, 0, 1, 4, 512};
+      assert(f.desktopLimit(&timing) == 1 && f.desktopLimit(nullptr) == 0);
+      for (int index = 0; index <= 1; ++index) {
+          assert(!f.getPixelInformation(7, index, 0, &p) && p.bitsPerComponent == 10);
+          assert(p.componentMasks[0] == 0x3ff00000 && p.componentMasks[2] == 0x3ff && p.bytesPerRow == 15360);
+          assert(!f.setDisplayMode(7, index) && f.fModeDepth == index);
+      }
+      assert(f.setDisplayMode(1, 1) && f.getPixelInformation(1, 1, 0, &p));
+      f.connected = false;
+      assert(f.setDisplayMode(7, 1) && !f.desktopRgb10(timing));
+      f.connected = true;
+      timing.horizontalScaled = 1920;
+      assert(f.setDisplayMode(7, 1) && f.getPixelInformation(7, 1, 0, &p));
+      timing.horizontalScaled = 0; timing.dynamicRange = kIODynamicRangeSDR;
+      assert(!f.getPixelInformation(7, 0, 0, &p) && p.bitsPerComponent == 8);
+      timing.detailedTimingModeID = 0x41100;
+      assert(f.desktopLimit(&timing) == 0);
+    }
     puts("PASS: depth 1 is 30-bit colour, opt-in, and a real mode set");
 }
 '''
