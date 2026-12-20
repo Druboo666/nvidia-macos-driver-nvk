@@ -2015,10 +2015,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
                 const volatile unsigned int *sp = src + (unsigned long)y * spr;
                 volatile unsigned int *dp = d + (unsigned long)y * dpr;
                 if (dst30) {
-                    if (from10) for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_l10r_to_x2b10g10r10(sp[x]);
-                    else        for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_bgra_to_x2b10g10r10(sp[x]);
+                    nv_iop_convert_row30(dp, sp, w, from10 ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA);
                 } else if (from10) {
-                    for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);
+                    nv_iop_narrow_row(dp, sp, w);
                 } else {
                     for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
                 }
@@ -3981,7 +3980,6 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
         return nvAccelIopFlipNo(2);
     // If the producer table lost this surface's pending state, keep the managed copy path.
     if (l10r && (!gSurfGpuOn || !nvSurfTraceIdentitySafe(s->getSurfaceID()))) return nvAccelIopFlipNo(2);
-    // A 30-bit head still needs the copy path for BGRA.
     if (l10r || (gIopAsync && pipe && fb->getProperty("NVRMManagedScanoutCopy") == kOSBooleanTrue)) {
         NVRMVramRequest scanout = {};
         scanout.version = NVRM_VRAM_ABI_VERSION;

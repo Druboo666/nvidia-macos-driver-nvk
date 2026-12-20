@@ -513,7 +513,7 @@ def main():
         assert 'l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) : (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY)' in flip
         controls = (
             ("refuse-l10r", "from10 = (fmt == NV_IOP_FMT_L10R);", "from10 = false;", "l10r"),
-            ("raw-l10r", "dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);", "dp[x] = sp[x];", "l10r"),
+            ("raw-l10r", "nv_iop_narrow_row(dp, sp, w);", "for (unsigned x = 0; x < w; ++x) dp[x] = sp[x];", "l10r"),
             ("intel-raw-copy", "if (intelFrame.active() && !from10)", "if (intelFrame.active())", "intel"),
         )
         for name, old, new, case in controls:

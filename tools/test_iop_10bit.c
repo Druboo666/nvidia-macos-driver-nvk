@@ -74,6 +74,26 @@ int main(void)
         ARM("an unknown source format is refused", nv_iop_convert_row(d, s, 1, 0x52474241u, 1) == -1);
         ARM("bytes per pixel: RGhA 8, others 4", NV_IOP_BYTES_PER_PIXEL(NV_IOP_FMT_RGHA) == 8 && NV_IOP_BYTES_PER_PIXEL(NV_IOP_FMT_L10R) == 4);
     }
+    {
+        static unsigned input[4100], output[4100];
+        unsigned mismatch = 0, seed = 13;
+        for (unsigned i = 0; i < 4100; ++i) input[i] = seed = 1664525u * seed + 1013904223u;
+        for (unsigned test = 0; test < 3; ++test)
+        for (unsigned alignment = 0; alignment < 4; ++alignment) {
+            unsigned *src = input + (alignment & 1u), *dst = output + 1 + (alignment >> 1);
+            for (unsigned width = 0; width <= 4096; ++width) {
+                dst[-1] = dst[width] = 0x13579bdfu;
+                mismatch += nv_iop_convert_row(dst, src, width, test == 2 ? NV_IOP_FMT_BGRA : NV_IOP_FMT_L10R, test != 0) != 0;
+                mismatch += dst[-1] != 0x13579bdfu || dst[width] != 0x13579bdfu;
+                for (unsigned i = 0; i < width; ++i) {
+                    const unsigned pixel = test == 0 ? nv_iop_l10r_to_x8r8g8b8(src[i]) :
+                        test == 1 ? nv_iop_l10r_to_x2b10g10r10(src[i]) : nv_iop_bgra_to_x2b10g10r10(src[i]);
+                    mismatch += dst[i] != pixel;
+                }
+            }
+        }
+        ARM("all three display conversions, widths 0..4096, both word offsets and row guards", mismatch == 0);
+    }
 #endif
     printf("%d failed\n", fails);
     return fails != 0;

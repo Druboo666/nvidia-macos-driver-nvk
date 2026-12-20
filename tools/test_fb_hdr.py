@@ -63,7 +63,7 @@ assert fblog_outside_members(fb.replace('void NVRMNVDAFramebuffer::wakeRetry()',
 # the EDID may arrive after the first publish: the range is published again then, since the HDR offer needs fHdrCapable
 take = fb[fb.index('void NVRMNVDAFramebuffer::takeEdid('):]
 assert 'if (fTimingCapsPublished) publishTimingCaps();' in take[:take.index('\n}\n')], 'takeEdid must republish the timing range'
-for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_l10r_to_x2b10g10r10(sp[x])', 'nv_iop_bgra_to_x2b10g10r10(sp[x])']:
+for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_convert_row30(dp, sp, w, from10 ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA)', 'nv_iop_narrow_row(dp, sp, w)']:
     assert need in acc, 'missing in NVAccel: ' + need
 for a in ['NVRMFB', 'NVRM']:
     assert 'NVRM_VRAM_SCANOUT_30BIT 0x1u' in (root / f'kexts/{a}/nvrm_vram_abi.h').read_text(), a

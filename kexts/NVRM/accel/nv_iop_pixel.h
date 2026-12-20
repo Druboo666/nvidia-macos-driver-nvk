@@ -87,6 +87,18 @@ static inline void nv_iop_convert_row30(volatile unsigned *dp, const volatile un
     }
 }
 
+static inline void nv_iop_narrow_row(volatile unsigned *dst, const volatile unsigned *src, unsigned width)
+{
+    const volatile nv_iop_pixel_pair *in = (const volatile nv_iop_pixel_pair *)src;
+    volatile nv_iop_pixel_pair *out = (volatile nv_iop_pixel_pair *)dst;
+    for (unsigned n = 0; n < width / 2; ++n) {
+        const nv_iop_pixel_pair pair = in[n];
+        out[n] = 0xff000000ff000000ull | ((pair >> 2) & 0x000000ff000000ffull) |
+                 ((pair >> 4) & 0x0000ff000000ff00ull) | ((pair >> 6) & 0x00ff000000ff0000ull);
+    }
+    if (width & 1) dst[width - 1] = nv_iop_l10r_to_x8r8g8b8(src[width - 1]);
+}
+
 /*
  * One row of pixels from a source format into the scanout: `dst30` selects X2B10G10R10 (1) or X8R8G8B8 (0). `px` is the
  * pixel count. BGRA = 4 bytes per source pixel, l10r = 4, RGhA = 8. Returns 0, or -1 for a format it does not know.
@@ -99,7 +111,7 @@ static inline int nv_iop_convert_row(volatile unsigned *dp, const volatile unsig
         else       for (i = 0; i < px; i++) dp[i] = sp[i];
     } else if (srcFmt == NV_IOP_FMT_L10R) {
         if (dst30) nv_iop_convert_row30(dp, sp, px, srcFmt);
-        else       for (i = 0; i < px; i++) dp[i] = nv_iop_l10r_to_x8r8g8b8(sp[i]);
+        else       nv_iop_narrow_row(dp, sp, px);
     } else if (srcFmt == NV_IOP_FMT_RGHA) {
         const volatile unsigned short *h = (const volatile unsigned short *)sp;
         for (i = 0; i < px; i++) {
