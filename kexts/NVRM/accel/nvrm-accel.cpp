@@ -1655,6 +1655,7 @@ static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSur
 static SInt64 gCntIopOkHead[kNvMaxFB];
 static SInt64 gCntIopCopyContended;
 static SInt64 gCntIopL10rFlip;
+static SInt64 gCntIop30;
 static SInt64 gCntIopL10r;                 // login/lock frames narrowed to the existing 8-bit scanout
 // Optional Intel-panel copies, adapted from kitsuneislife/nmx-intel. All knobs
 // default off and the fast path requires the matched frame-lease ABI.
@@ -2047,6 +2048,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
              head, copyKmsHead, mappedKmsHead, copyHeadSource, copyFbIndex, copyOperation,
              s ? "iosurface" : "resource", copySid && copyWriter ? "writer" : "unknown");
     }
+    if (dst30) OSAddAtomic64(1, &gCntIop30);
     if (from10) OSAddAtomic64(1, &gCntIopL10r);
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
@@ -2145,7 +2147,8 @@ NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with
 NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
 NVACCEL_CNT(nvaccel_iop_src_surf,     gCntIopSrcSurf,     "K3: frames sourced from the IOSurface memory");
 NVACCEL_CNT(nvaccel_iop_l10r_flips,   gCntIopL10rFlip,    "completed direct l10r scanout flips");
-NVACCEL_CNT(nvaccel_iop_l10r,         gCntIopL10r,        "frames narrowed from 10-bit l10r to the 8-bit scanout");
+NVACCEL_CNT(nvaccel_iop_30bit,        gCntIop30,          "successful aperture copies targeting a 30-bit scanout");
+NVACCEL_CNT(nvaccel_iop_l10r,         gCntIopL10r,        "copied frames with a 10-bit l10r source");
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
 static SInt64 gCntIopCopySkip;
 #if defined(NM_TAHOE) && !defined(NMX_ACCEL) && defined(NVACCEL_BUFFERED_RETRY_DEFAULT)
@@ -3135,6 +3138,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok);         sysctl_register_oid(&sysctl__debug_nvaccel_iop_fail);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_empty);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_30bit);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);

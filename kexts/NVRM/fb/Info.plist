@@ -28,6 +28,13 @@
 			<key>IOProviderClass</key><string>NVRMDisplay</string>
 			<key>IOProbeScore</key><integer>1000</integer>
 		</dict>
+		<key>NVRMFBDesktop</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMFB</string>
+			<key>IOClass</key><string>NVRMAMDCompatFramebuffer</string>
+			<key>IOProviderClass</key><string>NVRMDisplay</string>
+			<key>IOProbeScore</key><integer>1100</integer>
+		</dict>
 		<!-- Retires Apple's IONDRVFramebuffer (.Display_boot, probe 20000) so only ONE
 		     framebuffer publishes BAR1+0. With two of them the blank extended desktop
 		     overwrote the real one in the same physical memory.

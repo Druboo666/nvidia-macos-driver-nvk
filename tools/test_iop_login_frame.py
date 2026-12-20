@@ -47,7 +47,7 @@ static std::string copyLog;
 #define NVIOPLOG(...) ((void)0)
 #define NVIOP_FAIL(rc, ...) do { ++gCntIopFail; return (rc); } while (0)
 static SInt64 gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf,
-    gCntIopOk, gCntIopOkHead[kNvMaxFB], gCntIopBlank, gCntIopCopyUs, gCntIopL10r;
+    gCntIopOk, gCntIopOkHead[kNvMaxFB], gCntIopBlank, gCntIopCopyUs, gCntIopL10r, gCntIop30;
 static int gNvIop = 1, gIopMemcpy, gIopDirect;
 static SInt64 OSAddAtomic64(SInt64 n, SInt64 *p) { const auto old = *p; *p += n; return old; }
 static void OSIncrementAtomic(SInt32 *p) { ++*p; }
@@ -330,6 +330,8 @@ int main(int argc, char **argv) {
     NVAccel a; a.fb = &fb;
     a.scanout.kva = dst.data() + 1; a.scanout.width = s.width;
     a.scanout.height = s.height; a.scanout.pitch = dpitch;
+    const bool rgb10 = test == "l10r-30" || test == "bgra-30";
+    if (rgb10) a.scanout.flags = NVRM_VRAM_SCANOUT_30BIT;
     if (test == "hdr-copy" || test == "hdr-copy-wrong-dimensions")
         a.scanout.flags = NVRM_VRAM_SCANOUT_REPORT_FRAME;
     if (managed) {
@@ -418,16 +420,20 @@ int main(int argc, char **argv) {
     CHECK(src == original);
     CHECK(dst.front() == guard && dst.back() == guard);
     if (copied) {
-        const unsigned words = bgra && !gop ? std::min(spr, dpr) : s.width;
+        const unsigned words = bgra && !gop && !rgb10 ? std::min(spr, dpr) : s.width;
         for (unsigned y = 0; y < s.height; ++y) for (unsigned x = 0; x < dpr; ++x) {
             const unsigned v = x < words ? original[1 + y * spr + x] : padding;
             // Expected channel values, independent of the production conversion helper.
-            const unsigned pixel = !bgra && x < words ?
+            auto widen = [](unsigned n) { return (n & 255u) * 4 + ((n >> 6) & 3u); };
+            const unsigned ten = bgra ? (widen(v) << 20) | (widen(v >> 8) << 10) | widen(v >> 16)
+                : ((v & 1023) << 20) | (v & 0xffc00) | ((v >> 20) & 1023);
+            const unsigned pixel = rgb10 && x < words ? (ten | 0xc0000000) : !bgra && x < words ?
                 0xff000000u | (((v >> 22) & 255u) << 16) | (((v >> 12) & 255u) << 8) | ((v >> 2) & 255u) : v;
             CHECK(dst[1 + y * dpr + x] == pixel);
         }
     } else CHECK(std::all_of(dst.begin() + 1, dst.end() - 1, [](unsigned v) { return v == padding; }));
     const bool completed = copied && fb.endResult == kIOReturnSuccess;
+    CHECK(gCntIop30 == (rgb10 && completed ? 1 : 0));
     CHECK(gCntIopL10r == (!bgra && completed ? 1 : 0));
     if (intel && !fb.blocked && !fb.legacy) {
         CHECK(fb.begins == 1 && fb.ends == 1 && !fb.leased);
@@ -450,7 +456,7 @@ CASES = (
     "retry-bgra-pending", "retry-bgra-contended", "retry-bgra-not-ready", "retry-bgra-busy",
     "trace-copy", "trace-copy-rewritten", "buffered-bgra-route", "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
     "hdr-copy", "hdr-copy-wrong-dimensions",
-    "managed-copy", "managed-stale",
+    "l10r-30", "bgra-30", "managed-copy", "managed-stale",
     "bgra", "bgra-flip", "resource", "intel-bgra", "intel-bgra-direct",
     "intel", "intel-memcpy", "intel-direct", "intel-legacy", "intel-finish-refused",
     "unknown-format", "short-source", "unaligned-source", "zero-width", "oversized-width",

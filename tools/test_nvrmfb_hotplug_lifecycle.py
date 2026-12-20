@@ -48,7 +48,7 @@ kConnectionColorModesSupported=3,kConnectionColorDepthsSupported=4,kConnectionCo
 kConnectionControllerDepthsSupported=6,kConnectionColorMode=7,kConnectionCheckEnable=8,kConnectionDisplayFlags=9,
 kConnectionSupportsHLDDCSense=10,kConnectionSupportsAppleSense=11,kConnectionSupportsLLDDCSense=12,
 kConnectionDisplayParameterCount=13,kConnectionDisplayParameters=14,kIOConnectionBuiltIn=1,kIODDCBlockTypeEDID=1 };
-enum { kIOBitsPerColorComponent8=2,kIOBitsPerColorComponent10=4 };
+enum { kIODisplayRGBColorComponentBits8=2, kIODisplayRGBColorComponentBits10=4, kIOBitsPerColorComponent8=2,kIOBitsPerColorComponent10=4 };
 #define FBSEL(a) char _s[5]={(char)((a)>>24),(char)((a)>>16),(char)((a)>>8),(char)(a),0}
 #define FBLOG(...) ((void)0)
 static void nvu_copy(void*d,const void*s,size_t n){std::memcpy(d,s,n);}
@@ -77,6 +77,8 @@ bool fHotplugBorn=false,fHotplugStarted=false; std::uint64_t fEnableAbs=0;
 unsigned openCalls=0; unsigned fEdidSize=0,fIndex=0; UInt8 fEdid[256]={};
 volatile int fStopping=0; thread_call_t fConnectNotify=reinterpret_cast<void*>(1);
 bool fScan30=false, tenBit=false, hdr=false;
+bool fDesktopExperiment=false, fModeSet=true, fHeadSlept=false, fHdrActive=false, fCurDT=false;
+bool desktopRgb10(bool active) const { return active && !fDpyLost; }
 int maxDepth() const { return tenBit ? 1 : 0; }
 bool hdrAllowed() const { return hdr; }
 struct{void(*proc)(void*,void*);void*target;void*ref;}fConnect{}; unsigned scheduled=0;std::uint64_t deadline=0;
@@ -104,6 +106,22 @@ assert(f.getAttributeForConnection(0,kConnectionControllerDepthsSupported,&v)==k
 assert(f.getAttributeForConnection(0,kConnectionControllerColorDepth,&v)==kIOReturnSuccess&&v==kIOBitsPerColorComponent8);
 f.fScan30=true;
 assert(f.getAttributeForConnection(0,kConnectionControllerColorDepth,&v)==kIOReturnSuccess&&v==kIOBitsPerColorComponent10);
+f.fDesktopExperiment=true;
+auto depth = [&](unsigned index=0) {
+    assert(f.getAttributeForConnection(index,kConnectionControllerColorDepth,&v)==kIOReturnSuccess);
+    return v;
+};
+assert(depth()==2);
+f.fHdrActive=true;
+assert(depth()==2);
+f.fCurDT=true;
+assert(depth()==4 && depth(1)==2);
+f.fHeadSlept=true;
+assert(depth()==2);
+f.fHeadSlept=false; f.fDpyLost=true;
+assert(depth()==2);
+f.fDpyLost=false; f.fDesktopExperiment=false;
+
 assert(f.getAttributeForConnection(0,99,&v)==77);f.fDpyLost=true;f.fEdidSize=0;
 assert(f.getAttributeForConnection(0,kConnectionEnable,&v)==kIOReturnSuccess&&v==0);
 assert(f.getAttributeForConnection(0,kConnectionCheckEnable,&v)==kIOReturnSuccess&&v==0);
