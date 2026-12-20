@@ -32,6 +32,9 @@ model = model.replace("    int dtIndex(unsigned m) const { return m==2?0:-1; }",
     unsigned fNDT = 54;
     IODetailedTimingInformationV2 fCurDT = {};
     int dtIndex(IODisplayModeID) const;
+    bool desktopRgb10(const IODetailedTimingInformationV2 &timing) const {
+        return timing.dynamicRange == kIODynamicRangeHDR10 && timing.detailedTimingModeID == 0x50000;
+    }
     bool dtIsBootRaster(const IODetailedTimingInformationV2 &) const;
     void dtSurfaceSize(const IODetailedTimingInformationV2 *, NvU32 *, NvU32 *) const;
     bool dtIsCurrent(const IODetailedTimingInformationV2 &) const;
@@ -72,6 +75,12 @@ int main() {
         if (test == 16) fb.fCurDT.pixelClock = 533250000;
         if (test == 17) t.minPixelClock--;
         if (test == 18) t.minPixelClock = t.maxPixelClock = 533279000;
+        if (test == 11) {
+            auto hdr = fb;
+            hdr.fDT[slot].detailedTimingModeID = 0x50000;
+            hdr.adopt();
+            assert(hdr.fCurId == kModeId && !hdr.fBootInDT);
+        }
         const auto original = fb;
         fb.adopt();
         assert(!std::memcmp(&fb.fMode, &original.fMode, sizeof fb.fMode));

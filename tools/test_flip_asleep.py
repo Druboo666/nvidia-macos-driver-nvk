@@ -144,8 +144,10 @@ public:
     bool fScan30 = false, fScanWant30 = false, fScanConsole = false;
     bool fSurActive = false, fHidden = false, fConsoleAperture = false;
     bool fHdrEnabled = false, fHdrFrameReady = false;
-    bool requiresScanoutCopy() const { return false; }
-    bool canFlipL10r() const { return false; }
+    bool managed = false, experiment = false;
+    bool requiresScanoutCopy() const { return managed; }
+    bool directDesktop() const { return experiment && !fHeadSlept && fScan30 && !fScanWant30; }
+    bool canFlipL10r() const { return directDesktop(); }
     int fStopping = 0;
     UInt64 fScanoutGeneration = 1;
     bool managesScanoutCopy() const { return fHdrEnabled; }
@@ -236,6 +238,18 @@ static void test_scanout_asleep_flag_preserves_mapping_and_format() {
     fb.fHdrEnabled = false;
 
     fb.fHeadSlept = false;
+    fb.managed = true;
+    for (unsigned i = 0; i < 4; ++i) {
+        fb.experiment = i != 0;
+        fb.fScanWant30 = i == 2;
+        fb.fHeadSlept = i == 3;
+        NVRMVramRequest test = {};
+        test.version = NVRM_VRAM_ABI_VERSION;
+        assert(fb.scanout(&scanoutSelector, &test) == kIOReturnSuccess);
+        assert(!!(test.flags & NVRM_VRAM_SCANOUT_COPY_ONLY) == (i != 1));
+        assert(!!(test.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) == (i == 1));
+    }
+    fb.fHeadSlept = fb.managed = fb.experiment = false;
     fb.fScan30 = false;
     NVRMVramRequest ordinary = {};
     ordinary.version = NVRM_VRAM_ABI_VERSION;
