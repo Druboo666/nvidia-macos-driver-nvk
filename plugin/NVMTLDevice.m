@@ -693,6 +693,16 @@ static NSDictionary *nvmtl_encoder_registration_info(NSString *ident, NSString *
 }
 static bool nvmtl_loadable_root_only(const char *path);
 
+// NVControl looks for this string before it offers the setting on a TU104 card: earlier plugins refuse that chip.
+__attribute__((used)) static const char nvmtl_nvenc_boost_tu104[] = "NVMTL_NVENC_DYNAMIC_BOOST_TU104_V1";
+// The chips the boost companion is paired with, each with its own native encoder library.
+static bool nvmtl_nvenc_boost_chip(const char *gpuName, const char *lib, bool hevc)
+{
+    if (strstr(gpuName, "GA102")) return !strcmp(lib, hevc ? "libnvenc_hevc_ga10x.dylib" : "libnvenc_h264_ga10x.dylib");
+    if (strstr(gpuName, "TU104")) return !strcmp(lib, hevc ? "libnvenc_hevc_tu10x.dylib" : "libnvenc_h264_tu10x.dylib");
+    return false;
+}
+
 static void *nvmtl_nvenc_dynamic_factory(const char *path, const char *lib, void *module,
                                          void *factory, bool hevc)
 {
@@ -701,8 +711,7 @@ static void *nvmtl_nvenc_dynamic_factory(const char *path, const char *lib, void
     const char *gpuName = nvmtl_vk_device_name();
     if (!dynamic || strcmp(dynamic, "1") || !graphicsBoost ||
         (strcmp(graphicsBoost, "0") && strcmp(graphicsBoost, "apps")) || !gpuName ||
-        !strstr(gpuName, "GA102") ||
-        strcmp(lib, hevc ? "libnvenc_hevc_ga10x.dylib" : "libnvenc_h264_ga10x.dylib")) return factory;
+        !nvmtl_nvenc_boost_chip(gpuName, lib, hevc)) return factory;
     char companion[1200], companionDir[1200];
     strlcpy(companionDir, path, sizeof companionDir);
     snprintf(companion, sizeof companion, "%s/libnvenc_dynamic_boost.dylib", dirname(companionDir));

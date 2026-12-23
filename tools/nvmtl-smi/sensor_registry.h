@@ -20,6 +20,19 @@ static inline bool sensor_property(io_registry_entry_t entry, CFStringRef key, u
     return valid;
 }
 
+/* PCI ID properties are little-endian data, not numbers. */
+static inline unsigned sensor_pci_id(io_registry_entry_t entry, CFStringRef key)
+{
+    unsigned id = 0;
+    CFTypeRef value = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (value && CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength(value) >= 2) {
+        const UInt8 *bytes = CFDataGetBytePtr(value);
+        id = bytes[0] | bytes[1] << 8;
+    }
+    if (value) CFRelease(value);
+    return id;
+}
+
 static inline bool sensor_displays(io_registry_entry_t rm, struct sensor_device *device)
 {
     io_iterator_t children = IO_OBJECT_NULL;
@@ -58,6 +71,9 @@ static inline bool sensor_lookup(uint64_t id, struct sensor_device *device)
         if (!valid) goto done;
     }
     if (!IOIteratorIsValid(children) || !device->found) goto done;
+    device->vendor = sensor_pci_id(pci, CFSTR("vendor-id"));
+    device->device = sensor_pci_id(pci, CFSTR("device-id"));
+    device->subvendor = sensor_pci_id(pci, CFSTR("subsystem-vendor-id"));
     device->haveLink = sensor_property(pci, CFSTR("IOPCIExpressLinkStatus"), &device->link);
     device->haveCapabilities = sensor_property(pci, CFSTR("IOPCIExpressLinkCapabilities"), &device->capabilities);
     device->haveTotal = sensor_property(pci, CFSTR("VRAM,totalsize"), &device->total) && device->total;

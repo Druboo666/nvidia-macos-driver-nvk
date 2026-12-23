@@ -8,6 +8,7 @@
 struct sensor_device {
     uint64_t accelerator, pci, total, active, link, capabilities;
     uint32_t gpu;
+    unsigned vendor, device, subvendor, boardMemory;   /* PCI IDs; EVGA iCX2 memory reading in Celsius, 0 = none */
     bool found, haveTotal, haveActive, haveLink, haveCapabilities;
 };
 
@@ -93,6 +94,8 @@ static inline void sensor_report(const struct sensor_device *device, const NV00D
         RUSD_TEMPERATURE t;
         if (SENSOR_SAMPLE(d->temperatures[types[i]], t) && t.temperature > 0 && t.temperature < 150 * 256)
             fprintf(out, "%s %.2f\n", names[i], (double)t.temperature / 256.0);
+        else if (i == 1 && device->boardMemory)
+            fprintf(out, "vram_temperature_c %u.00\nvram_temperature_source evga-icx2-board\n", device->boardMemory);
     }
     RUSD_INST_POWER_USAGE instant;
     if (SENSOR_SAMPLE(d->instPowerUsage, instant) && instant.info.instGpuPower != UINT32_MAX)

@@ -21,9 +21,9 @@ The four video commits, the utilization fix and the scanout-after-wake fix of th
 | VBL phase and pre-zero pool counters | `debug.nvrmfb_vbl_phase_*`, `nvrmfb_vram_prezero_*` | no card check |
 | BAR1 address, ReBAR and Above 4G | `nvrm-bar1-*`, `nvrm-rebar*`, `nvrm-above-4g` | no card check |
 | S3 wake recovery | `nvrms3fix=1` | no card check; written for eDP laptops |
-| AppleVTD group | `NVMTL_P010_LINEAR_VRAM`, `NVMTL_SURFIN_LINEAR_VRAM`, `NVMTL_WS_AHEAD_THREAD`, `_FOLLOWUP_SUBMIT`, `_READY_BATCH`, `_PEER_SCHEDULED`, `_RESERVED_TAIL`, `NVRM_EVENT_FENCE_SLEEP` | automatic only while macOS runs AppleVTD |
-| Dynamic encode boost | `NVMTL_NVENC_DYNAMIC_BOOST` | no: GA102 only |
-| VRAM temperature from NVAccel | | no: RTX 3080 `10de:2206` only |
+| AppleVTD group | `NVMTL_P010_LINEAR_VRAM`, `NVMTL_SURFIN_LINEAR_VRAM`, `NVMTL_WS_AHEAD_THREAD`, `_FOLLOWUP_SUBMIT`, `_READY_BATCH`, `_PEER_SCHEDULED`, `_RESERVED_TAIL`, `NVRM_EVENT_FENCE_SLEEP` | automatic only while macOS runs AppleVTD. Turn VT-d on only with this driver: 3.4 has no DMA remapping |
+| Dynamic encode boost | `NVMTL_NVENC_DYNAMIC_BOOST`, `NVMTL_NVENC_HEVC_DYNAMIC_BOOST` | added here for TU104 with the Turing encoder libraries; not yet tried with a real encode |
+| VRAM temperature | `nvmtl-smi --sensors` | added here for EVGA iCX2 cards: the hottest of the three thermistors beside the memory, not a sensor inside the chips. TU10x reports no memory temperature of its own, and NVAccel's register reading stays `10de:2206` only |
 
 None of this has been booted on the RTX 2080 yet.
 
@@ -38,8 +38,20 @@ Still taken unchanged from HighDelay's official 3.4 package:
 - `libnvenc_h264*`, `libnvenc_hevc*`, `libnvdec_h264*`, `libnvdec_hevc`: this tree has no build script for them
 - `air-runtime` (LLVM 21.1.8 and zstd)
 - the Windows DLLs of DXVK, vkd3d-proton and DXVK-NVAPI
-- `nullmoth-runtime-check`, and the optional NMIntelFB, NMGopFB, NMXAudio and NVWebKitFixup kexts. NMXAudio is therefore
-  the 3.4 version, without this branch's display audio changes
+- `nullmoth-runtime-check` and the optional NVWebKitFixup kext
+
+The optional NMXAudio 1.0.2, NMIntelFB and NMGopFB are built from this branch.
+
+### Same files as NullMoth's release
+
+`build/match_release_layout.py` adds every file of `nullmoth-nvidia-3.4.1.tar.gz` that was missing, at the same path, and
+stops the build if one is absent. They are built from source except `NMTrust.kext` and `NMTrustList.plist`, which have no
+public source and are copied from that release. `install.sh` activates none of the added kexts. Differences that remain:
+
+- `ai/Hackintosh-cuda-v3.3.0.zip` is left out: it is a prebuilt GeekAudio package without RTX 20 support, and
+  `check_package.sh` refuses it. `ai_install.sh` downloads it on request
+- the Vulkan loader's file name carries the version built here
+- `SHA256SUMS`, `BASELINE-IDENTITY.json` and the scripts are this fork's; NullMoth's `.sig` files cannot be made here
 
 `nvrm610.conf` gets the WindowServer and 10-bit video defaults of `build/geekaudio-341-r9.json`. A user's own settings
 come after them in the file and are kept by the installer.

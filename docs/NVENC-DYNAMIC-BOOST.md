@@ -43,6 +43,12 @@ if needed). Set `NVRM_610_BOOST=0` or `apps`; continuous and all-process
 boost are incompatible. Relaunch the encoding app. Remove the HEVC key or set
 it to `0` to revert. NVControl v2.1.11 continues to show only the H.264 toggle.
 
+## TU104 (RTX 2080)
+
+Both options also pair with the Turing encoder libraries on TU104. The plugin carries the marker
+`NVMTL_NVENC_DYNAMIC_BOOST_TU104_V1` so NVControl can tell it from older plugins, which refuse that chip. The burst
+thresholds are the ones measured on GA102. No encode on a TU104 has been measured yet.
+
 ## Submission accounting in revision 12
 
 Both encoders require five successful native frame submissions in the current

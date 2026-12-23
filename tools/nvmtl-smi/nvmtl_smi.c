@@ -15,6 +15,7 @@
 #include "rusd_format.h"
 #include "tgp_format.h"
 #include "sensor_registry.h"
+#include "evga_icx.h"
 #include <stddef.h>
 
 _Static_assert(sizeof(NV00DE_SHARED_DATA) == 3184 &&
@@ -32,6 +33,23 @@ static void release_sample(struct NvRmApi *rm, NvHandle device, NvHandle subdevi
     nvRmApiFree(rm, device);
     nvRmApiFree(rm, rm->hClient);
     NVRM_CLOSE(rm->fd);
+}
+
+struct icx_client { struct NvRmApi *rm; NvHandle i2c; };
+
+static NvU32 icx_control(void *context, NvU32 command, void *params, NvU32 size)
+{
+    struct icx_client *client = context;
+    return nvRmApiControl(client->rm, client->i2c, command, params, size);
+}
+
+static unsigned board_memory_celsius(struct NvRmApi *rm, NvHandle subdevice)
+{
+    struct icx_client client = { .rm = rm };
+    if (nvRmApiAlloc(rm, subdevice, &client.i2c, NV40_I2C, NULL) != NV_OK) return 0;
+    unsigned celsius = evga_icx_memory_celsius(icx_control, &client);
+    nvRmApiFree(rm, client.i2c);
+    return celsius;
 }
 
 int main(int argc, char **argv)
@@ -79,6 +97,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "nvmtl-smi: the selected device changed during sampling\n");
             return 3;
         }
+        if (evga_icx_card(current.vendor, current.device, current.subvendor))
+            current.boardMemory = board_memory_celsius(&rm, hSub);
         sensor_report(&current, map.address, stdout);
         release_sample(&rm, hDevice, hSub, hRusd, &map);
         return ferror(stdout) ? 3 : 0;
