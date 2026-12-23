@@ -6,7 +6,7 @@ GeekAudio commits, with their history and authors) and the commits below. It rep
 | Commit | What it does |
 |---|---|
 | NVRM: wait for the GPU's own firmware boot before resuming after S3 | after sleep, waits up to 5 s for GFW_BOOT before RM resumes. It runs after GeekAudio's PCIe link retry (`nvrms3fix=1`) and before the panel state is restored |
-| build: build_fork_package.sh | puts this branch's NVRM into the r13 package |
+| build: build_fork_package.sh | compiles the driver from this branch and puts it into HighDelay's 3.4 package |
 | tools/fork | 10-bit desktop and NVDEC app-list helpers |
 
 The four video commits, the utilization fix and the scanout-after-wake fix of the 3.2 branch are already in r13.
@@ -29,6 +29,17 @@ None of this has been booted on the RTX 2080 yet.
 
 ## Build
 
-`build/build_fork_package.sh` describes its three arguments. NVRMFB and NVAccel (15 and 26) built from this branch with
-the r13 definitions have the same SHA-256 as the inputs recorded in `build/package_geekaudio_r13.py`, so the package
-keeps GeekAudio's binaries for everything except NVRM.
+`build/build_fork_package.sh` describes its arguments and the source trees it needs. It uses no GeekAudio binary. NVRMFB
+and NVAccel (15 and 26) come out with the same SHA-256 as the inputs recorded in `build/package_geekaudio_r13.py`.
+
+Still taken unchanged from HighDelay's official 3.4 package:
+
+- NVIDIA's GPU firmware (`Users/Shared/nvfw`) and the NVIDIA NGX files for Wine; there is no source for these
+- `libnvenc_h264*`, `libnvenc_hevc*`, `libnvdec_h264*`, `libnvdec_hevc`: this tree has no build script for them
+- `air-runtime` (LLVM 21.1.8 and zstd)
+- the Windows DLLs of DXVK, vkd3d-proton and DXVK-NVAPI
+- `nullmoth-runtime-check`, and the optional NMIntelFB, NMGopFB, NMXAudio and NVWebKitFixup kexts. NMXAudio is therefore
+  the 3.4 version, without this branch's display audio changes
+
+`nvrm610.conf` gets the WindowServer and 10-bit video defaults of `build/geekaudio-341-r9.json`. A user's own settings
+come after them in the file and are kept by the installer.

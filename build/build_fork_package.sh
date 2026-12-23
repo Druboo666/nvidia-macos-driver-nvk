@@ -1,95 +1,171 @@
 #!/bin/bash
-# build_fork_package.sh <base pkgroot> <clean ogkm-620.70.06> <out dir>
+# build_fork_package.sh <base pkgroot> <deps dir> <out dir>
 #
-# Builds this fork's driver package on one Intel Mac, from this checkout's HEAD:
-#   NVRM.kext   build_rm620.sh + build_kms620.sh + build_nvrm.sh (NVIDIA 620.70.06 + kexts/NVRM)
-# and puts it into GeekAudio's v3.4.1-geekaudio.13-stable package. NVRM is the only shipped component whose source this
-# branch changes relative to that release (see docs/FORK-3.4.1.md), so every other part stays exactly as released.
-# The result installs like the original package.
+# Builds this fork's driver package on one Intel Mac from this checkout's committed HEAD. No GeekAudio binary is used:
+# the base is HighDelay's official 3.4 package, and these parts are compiled here and replace the ones in it:
+#   NVRM, NVRMFB, NVAccel (15 and 26), NVRMAGDC, the Metal plugin, the shader translator, nvmtl-air-dis, the video codec
+#   library and its encode companion, NVK with the Minecraft and Wine frontends, Zink/CGL/GLD with their probes, the
+#   Vulkan loader, nvmtl-smi, nvmtl-boost and the DLSS cache tools.
+# docs/FORK-3.4.1.md lists what is still taken from the base. Nothing is installed.
 #
-# <base pkgroot>   nvidia-macos-driver-3.4.1-nvk.tar.gz from that release, extracted (its pkgroot/).
-#                  Tarball sha256: 02b3ae4048d15a7f53fed190fce948b575a77bedc6f304475a0a571bb246b030
-# <clean ogkm>     git clone https://github.com/NVIDIA/open-gpu-kernel-modules at e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
-#                  (tag 620.70.06), with no local changes: build_rm620.sh copies it and applies kexts/NVRM's patches.
-# <out dir>        work files under <out dir>/work, the package in <out dir>/pkgroot (both replaced).
+# <base pkgroot>  pkgroot/ of nvidia-macos-driver-3.4-nvk.tar.gz (HighDelay release v3.4-nvk), extracted
+# <deps dir>      source trees, each at the pinned commit:
+#   ogkm620          NVIDIA/open-gpu-kernel-modules 620.70.06, clean    ogkm610       the same, 610.57.04
+#   mesa, mesa-zink  two Mesa checkouts holding nvk/MESA_BASE           nvenc         see video/nvenc-source.json
+#   Vulkan-Headers   KhronosGroup/Vulkan-Headers                        webkit-spi    CMBaseObjectSPI.h, VTVideoDecoderSPI.h
+# <out dir>       a part that is already there is reused: use a new folder after changing source. The package is
+#                 <out dir>/pkgroot and <out dir>/nvidia-macos-driver-3.4.1-fork.tar.gz (both replaced).
 #
-# Needs Xcode or the Command Line Tools, git and python3. FORK_SKIP_RM=1 reuses the RM objects in <out dir>/work.
-# A changed NVRMFB or NVAccel must be built with the r13 definitions, or the release's display defaults are lost:
-#   FB_DEFS="-DNVRM_COPY_GPU_DEFAULT=1 -DNVRMFB_VBL_REQUESTS=3 -DNVRMFB_PREZERO_DISPLAY_RESERVE=2"
-#   NVACCEL_BUFFERED_RETRY_DEFAULT=5 NVACCEL_SURFACE_WAKE_DEFAULT=1
+# Tools: the Command Line Tools, plus the environment build_nvk.sh describes (NVK_PATH, PKG_CONFIG_PATH, NVK_SYSROOT,
+# LIBCLANG_PATH, SDKROOT); NVK_PATH also needs cargo (Rust 1.98.1), cmake, ninja and python3 3.11 or later.
 set -euo pipefail
-BASE=$(cd "${1:?base pkgroot}" && pwd); OGKM_CLEAN=$(cd "${2:?clean open-gpu-kernel-modules 620.70.06}" && pwd)
-mkdir -p "${3:?out dir}"; OUT=$(cd "$3" && pwd)
-HERE=$(cd "$(dirname "$0")/.." && pwd); W=$OUT/work; PKG=$OUT/pkgroot
-REV=$(git -C "$HERE" rev-parse --short HEAD)
+BASE=$(cd "${1:?base pkgroot}" && pwd); DEPS=$(cd "${2:?deps dir}" && pwd); mkdir -p "${3:?out dir}"; OUT=$(cd "$3" && pwd)
+HERE=$(cd "$(dirname "$0")/.." && pwd); cd "$HERE"
+export PATH="${NVK_PATH:?see the header of build/build_nvk.sh}:$PATH" VULKAN_HEADERS=$DEPS/Vulkan-Headers/include
+export ZINK_BUILD_JOBS=${ZINK_BUILD_JOBS:-${NVK_JOBS:-4}}
+BUNDLES=Library/GPUBundles
 die() { echo "STOP: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }
+have() { [ -e "$1" ] && { echo "reused: ${1#"$OUT"/}"; return 0; }; return 1; }
+sign() { codesign --force --sign - --timestamp=none "$1" 2>/dev/null; codesign --verify --strict "$1"; }
 
-[ -f "$BASE/install.sh" ] && [ -f "$BASE/SHA256SUMS" ] && [ -d "$BASE/Library/Extensions/NVRM.kext" ] \
-  || die "$BASE is not an extracted driver package (no install.sh, SHA256SUMS or NVRM.kext)"
-grep -q '"release_tag": "v3.4.1-geekaudio.13-stable"' "$BASE/PACKAGE-IDENTITY.json" \
-  || die "$BASE is not GeekAudio's v3.4.1-geekaudio.13-stable package"
-[ -z "$(git -C "$HERE" diff --name-only 28037681 HEAD -- kexts/NVRMFB kexts/NVRM/accel plugin nvk vendor translator video package)" ] \
-  || die "this branch changes more than NVRM; those parts must be rebuilt and staged too"
-[ "$(git -C "$OGKM_CLEAN" rev-parse HEAD)" = e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9 ] \
-  || die "$OGKM_CLEAN is not open-gpu-kernel-modules 620.70.06 (e6a2e015)"
-[ -z "$(git -C "$OGKM_CLEAN" status --porcelain)" ] || die "$OGKM_CLEAN has local changes; build_rm620.sh needs a clean tree"
-[ -z "$(git -C "$HERE" status --porcelain -- kexts vendor build package)" ] || echo "note: building with uncommitted changes in this checkout"
+grep -q '"release_tag": "v3.4-nvk"' "$BASE/PACKAGE-IDENTITY.json" \
+  && grep -q '"repository": "https://github.com/HighDelay/' "$BASE/PACKAGE-IDENTITY.json" \
+  || die "$BASE is not HighDelay's official v3.4-nvk package"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || die "commit your changes first; the package records HEAD"
+REV=$(git rev-parse HEAD)
+OGKM=$OUT/kernel/ogkm-620.70.06
 
-# The kexts are built from a copy of HEAD, so stray files in the checkout cannot leak in.
-SRC=$W/src; mkdir -p "$W"
-for d in src nvrm; do [ ! -e "$W/$d" ] || /bin/rm -rf "${W:?}/$d"; done   # outputs of an earlier run
-mkdir -p "$SRC"
-git -C "$HERE" archive HEAD kexts | tar x -C "$SRC"
-
-step "NVRM.kext (NVIDIA RM + NVKMS 620.70.06 and kexts/NVRM)"
-if [ "${FORK_SKIP_RM:-0}" != 1 ]; then
-  bash "$HERE/build/build_rm620.sh" "$W" "$OGKM_CLEAN"
-  bash "$HERE/build/build_kms620.sh" "$W"
+step "kernel extensions"
+if ! have "$OUT/kernel/nvrm/NVRM.kext"; then
+  mkdir -p "$OUT/kernel"
+  bash build/build_rm620.sh "$OUT/kernel" "$DEPS/ogkm620"
+  bash build/build_kms620.sh "$OUT/kernel"
+  bash build/build_nvrm.sh kexts/NVRM "$OGKM" "$OUT/kernel/nvrm"
 fi
-OGKM=$W/ogkm-620.70.06; [ -f "$OGKM/.nm-source.json" ] || die "no patched NVIDIA tree in $OGKM (run without FORK_SKIP_RM)"
-bash "$HERE/build/build_nvrm.sh" "$SRC/kexts/NVRM" "$OGKM" "$W/nvrm"
+# The compile-time defaults of GeekAudio's v3.4.1-geekaudio.13-stable; without them its display defaults are lost.
+have "$OUT/kernel/fb/NVRMFB.kext" || OGKM=$OGKM \
+  FB_DEFS="-DNVRM_COPY_GPU_DEFAULT=1 -DNVRMFB_VBL_REQUESTS=3 -DNVRMFB_PREZERO_DISPLAY_RESERVE=2" \
+  bash build/fb_build.sh kexts "$OUT/kernel/fb"
+have "$OUT/kernel/acc/26/NVAccel.kext" || NVACCEL_BUFFERED_RETRY_DEFAULT=5 NVACCEL_SURFACE_WAKE_DEFAULT=1 OGKM=$OGKM \
+  bash build/accel_build_all.sh kexts/NVRM "$OUT/kernel/acc"
+have "$OUT/agdc/NVRMAGDC.kext" || bash build/build_agdc.sh "$HERE/kexts/NVRMAGDC" "$OUT/agdc"
 
-step "package: the r13 package with NVRM.kext replaced"
-[ ! -e "$PKG" ] || /bin/rm -rf "${PKG:?}"
-ditto "$BASE" "$PKG"
-put() { # put <built file> <path in the package>: the binary only; the package's Info.plist stays
-  [ -f "$PKG/$2" ] || die "the base package has no $2"; cp "$1" "$PKG/$2"; }
-put "$W/nvrm/NVRM.kext/Contents/MacOS/NVRM"           Library/Extensions/NVRM.kext/Contents/MacOS/NVRM
-codesign --force -s - "$PKG/Library/Extensions/NVRM.kext" >/dev/null 2>&1 \
-  && codesign --verify --strict "$PKG/Library/Extensions/NVRM.kext" || die "cannot sign NVRM.kext"
+step "Metal plugin, translator and video codecs"
+if ! have "$OUT/plugin/NVMTLDriver"; then
+  mkdir -p "$OUT/plugin"
+  (cd plugin && xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O2 -DNVMTL_RELEASE=1 \
+    -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new -I"$VULKAN_HEADERS" \
+    -o "$OUT/plugin/NVMTLDriver" NVMTLDevice.m nvmtl_dlss.c dlss/elfhost.c dlss/lnxlibc.c -framework Foundation \
+    -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework MetalFX -liconv) \
+    2> "$OUT/plugin/build.err" || { grep ' error:' "$OUT/plugin/build.err" | head -20; exit 1; }
+  bash build/warn_ceiling.sh plugin "$(grep -c ': warning:' "$OUT/plugin/build.err" || true)" "$OUT/plugin/build.err"
+fi
+strings -a "$OUT/plugin/NVMTLDriver" > "$OUT/plugin/strings.txt"
+grep -q 'NVMTL_FLAVOR=release' "$OUT/plugin/strings.txt" && ! grep -qE 'NVMTL_FLAVOR=dev|nvmtl-(dump|trace|passtime)-request' \
+  "$OUT/plugin/strings.txt" || die "the plugin is not a release build"
+if ! have "$OUT/xlate/libnvmtl_translate.dylib"; then
+  X=$OUT/xlate; mkdir -p "$X/src"; git archive HEAD translator | tar x -C "$X/src"
+  (cd "$X/src/translator" && RUSTFLAGS="--remap-path-prefix=$X/src/translator=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/build" \
+    cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml --target-dir "$X/target")
+  L=$X/libnvmtl_translate.dylib; cp "$X/target/x86_64-apple-darwin/release/libnvmtl_translate.dylib" "$L.tmp"
+  strip -S "$L.tmp"; install_name_tool -id @rpath/libnvmtl_translate.dylib "$L.tmp"; sign "$L.tmp"; mv "$L.tmp" "$L"
+fi
+have "$OUT/codec/NVENC-BUILD.json" || python3 build/build_nvenc.py "$DEPS/nvenc" "$OUT/codec" --fetch
+mkdir -p "$OUT/small"
+have "$OUT/small/nvmtl-air-dis" || bash build/build_air_dis.sh "$OUT/small"
+have "$OUT/small/libnvenc_dynamic_boost.dylib" || bash tools/nvmtl-boost/build_encode_dynamic.sh "$DEPS/ogkm610" \
+  "$DEPS/webkit-spi" "$OUT/small/libnvenc_dynamic_boost.dylib"
 
-# SHA256SUMS: every listed file gets its current hash; PACKAGE-IDENTITY.json: every file hash it names, then its own line
-python3 - "$PKG" <<'EOF'
-import hashlib, json, os, sys
-P = sys.argv[1]
-h = lambda r: hashlib.sha256(open(os.path.join(P, r), 'rb').read()).hexdigest()
-pid = os.path.join(P, 'PACKAGE-IDENTITY.json'); j = json.load(open(pid)); fixed = []
-def walk(o):
-    if isinstance(o, dict):
-        for k, v in o.items():
-            if isinstance(v, str) and len(v) == 64 and os.path.isfile(os.path.join(P, k)):
-                if h(k) != v: o[k] = h(k); fixed.append(k)
-            else: walk(v)
-    elif isinstance(o, list):
-        for x in o: walk(x)
-walk(j)
-with open(pid, 'w') as f: json.dump(j, f, indent=2); f.write('\n')
-out = []
-for line in open(os.path.join(P, 'SHA256SUMS'), encoding='utf-8'):
-    line = line.rstrip('\n')
-    if len(line) > 66 and not line.startswith('\\') and not line.startswith('#'):
-        name = line[66:]; rel = name[2:] if name.startswith('./') else name
-        if os.path.isfile(os.path.join(P, rel)): line = h(rel) + line[64:]
-    out.append(line)
-open(os.path.join(P, 'SHA256SUMS'), 'w', encoding='utf-8').write('\n'.join(out) + '\n')
-print('identity entries updated:', len(fixed))
-EOF
-(cd "$PKG" && shasum -a 256 --strict -c SHA256SUMS >/dev/null) || die "SHA256SUMS does not verify"
-bash "$HERE/package/sums_complete.sh" "$PKG" || die "SHA256SUMS does not cover every file"
-step "package check"
-bash "$HERE/package/check_package.sh" "$PKG" --nvk 2>&1 | grep -E "STOP|FAIL" || true
+step "NVK and what is built on it"
+N=$OUT/nvk/libvulkan_nouveau.dylib
+have "$N" || bash build/build_nvk.sh "$DEPS/mesa" "$DEPS/ogkm610" "$OUT/nvk" 3.1
+# Signed before anything copies it: the packages below record its hash.
+codesign --verify --strict "$N" 2>/dev/null || sign "$N"
+have "$OUT/small/nvmtl-smi" || { OGKM=$OGKM bash tools/nvmtl-smi/build.sh "$OUT/nvk/mesa" "$OUT/small/nvmtl-smi"; sign "$OUT/small/nvmtl-smi"; }
+have "$OUT/small/nvmtl-boost" || { bash tools/nvmtl-boost/build.sh "$OUT/nvk/mesa" "$OUT/small/nvmtl-boost"; sign "$OUT/small/nvmtl-boost"; }
+have "$OUT/loader/libvulkan.1.dylib" || bash build/build_vulkan_loader.sh "$OUT/loader"
+have "$OUT/minecraft" || python3 nvk/native-macos/build.py --output "$OUT/minecraft" --renderer "$N" --headers "$VULKAN_HEADERS" >/dev/null
+have "$OUT/wine-frontend" || python3 nvk/wine-macos/build.py --output "$OUT/wine-frontend" \
+  --renderer "$OUT/minecraft/lib/libnvk_renderer.dylib" --headers "$VULKAN_HEADERS" >/dev/null
+have "$OUT/wine-provider" || python3 nvk/wine-macos/provider.py --base "$BASE/$BUNDLES/nvmtl/wine" --frontend "$OUT/wine-frontend" \
+  --renderer-source "$N" --output "$OUT/wine-provider"
+have "$OUT/zink/libnvk_zink.dylib" || bash build/build_zink.sh "$DEPS/mesa-zink" "$OUT/zink-build" "$OUT/zink"
+if ! have "$OUT/zink/NVKZinkGLDriver.bundle"; then
+  python3 build/build_zink_vulkan.py "$OUT/zink" --renderer "$N" --headers "$VULKAN_HEADERS" >/dev/null
+  bash build/build_cgl_zink.sh "$OUT/zink" "$OUT/cgl-build"
+  bash build/build_gld_bridge.sh "$OUT/zink" "$OUT/gld-build"
+fi
 
-step "built from $REV: NVRM $(dwarfdump --uuid "$PKG/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM" | awk '{print $2; exit}')"
-echo "package: $PKG"
-echo "install: cd \"$PKG\" && sudo ./install.sh --dlss=yes --webkit-fixup=auto --efi-target disk0s1"
+step "package"
+for d in input staged pkgroot pkgroot-build-records; do [ ! -e "$OUT/$d" ] || /bin/rm -rf "${OUT:?}/$d"; done
+cp -cR "$BASE" "$OUT/input"
+python3 - "$HERE" "$OUT/input" <<'PY'
+# The base with this branch's installer files, version and runtime defaults.
+import json, shutil, sys
+from pathlib import Path
+here, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(here / 'build'))
+import stage_package as stage
+stage.verify_manifest(root)
+for name in ('install.sh', 'uninstall.sh', 'Install.command', 'Uninstall.command', 'Verify.command', 'ai_install.sh',
+             'dlss_fetch.sh', 'sums_complete.sh', 'verify_webkit_runtime.sh', 'lang/en.sh', 'lang/zh.sh', 'lang/vi.sh'):
+    (root / name).parent.mkdir(exist_ok=True)
+    stage.replace_file(here / 'package' / name, root / name)
+    (root / name).chmod(0o644 if name.startswith('lang/') else 0o755)
+(root / 'VERSION').write_text('3.4.1\n')
+conf = root / 'Library/GPUBundles/nvmtl/nvrm610.conf'
+defaults = json.loads((here / 'build/geekaudio-341-r9.json').read_text())['defaults']
+text = conf.read_text()
+stage.require(not any(key + '=' in text for key in defaults), 'the base already sets a WindowServer or 10-bit default')
+conf.write_text(text.rstrip('\n') + "\n\n# WindowServer submission and 10-bit video defaults of GeekAudio's 3.4.1 release.\n"
+                + ''.join(f'{k}={v}\n' for k, v in defaults.items()))
+stage.write_manifest(root)
+PY
+K=$OUT/kernel
+python3 build/stage_package.py "$OUT/input" "$OUT/staged" --plugin "$OUT/plugin/NVMTLDriver" \
+  --translator "$OUT/xlate/libnvmtl_translate.dylib" --air-dis "$OUT/small/nvmtl-air-dis" --nvrm "$K/nvrm/NVRM.kext" \
+  --framebuffer "$K/fb/NVRMFB.kext" --agdc "$OUT/agdc/NVRMAGDC.kext" --accel-26 "$K/acc/26/NVAccel.kext" \
+  --accel-15 "$K/acc/15/NVAccel.kext" --minecraft-runtime "$OUT/minecraft" --wine-runtime "$OUT/wine-provider" \
+  --encode-boost "$OUT/small/libnvenc_dynamic_boost.dylib" --video-runtime "$OUT/codec" --nvk "$N" \
+  --vulkan-loader "$OUT/loader/libvulkan.1.dylib" --nvmtl-smi "$OUT/small/nvmtl-smi" --boost "$OUT/small/nvmtl-boost"
+python3 - "$HERE" "$OUT" "$REV" <<'PY'
+import json, plistlib, sys
+from pathlib import Path
+here, out, rev = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+sys.path.insert(0, str(here / 'build'))
+import package_zink, stage_package as stage
+root = package_zink.stage(out / 'staged', out / 'zink', out / 'pkgroot', native_gld=True, records=out / 'pkgroot-build-records')
+# r13's fallback personality for the desktop framebuffer (build/package_geekaudio_r13.py).
+fb = root / stage.FRAMEBUFFER
+plist = fb / 'Contents/Info.plist'
+info = plistlib.loads(plist.read_bytes())
+people = info['IOKitPersonalities']
+people['NVRMFBDesktop'] = dict(people['NVRMFB'], IOClass='NVRMAMDCompatFramebuffer', IOProbeScore=1100)
+plist.write_bytes(plistlib.dumps(info, sort_keys=False))
+for kext in (fb, root / stage.NVRM, root / stage.AGDC):
+    stage.run('codesign', '--force', '--sign', '-', '--timestamp=none', kext)
+    stage.run('codesign', '--verify', '--strict', kext)
+path = root / 'PACKAGE-IDENTITY.json'
+identity = json.loads(path.read_text())
+identity.update(repository='https://github.com/Druboo666/nvidia-macos-driver-nvk', release_tag='fork/3.4.1-geekaudio',
+                source_commit=rev)
+identity['components_sha256'] = {name: stage.digest(root / name) for name in identity['components_sha256']}
+path.write_text(json.dumps(identity, indent=2) + '\n')
+stage.write_manifest(root)
+stage.validate_links(root); stage.validate_modeset_abi(root); stage.validate_native_gld(root)
+stage.validate_video_runtime(root, inherited=True); stage.verify_manifest(root / stage.WINE)
+PY
+
+step "checks"
+PKG=$OUT/pkgroot
+(cd "$PKG" && shasum -a 256 --strict -c SHA256SUMS --quiet) || die "SHA256SUMS does not verify"
+bash "$PKG/sums_complete.sh" "$PKG"
+# HighDelay's packages leave out the Ryzen power parts, so that one line of check_package.sh is expected.
+bash package/check_package.sh "$PKG" > "$OUT/check.log" 2>&1 || true
+if grep -E 'STOP|FAIL' "$OUT/check.log" | grep -v 'Ryzen power parts are missing'; then die "package check failed"; fi
+if LC_ALL=C grep -rlF "$HOME" "$PKG"; then die "the files above hold a path of this Mac"; fi
+T=$OUT/nvidia-macos-driver-3.4.1-fork.tar.gz
+COPYFILE_DISABLE=1 tar -czf "$T.tmp" --uid 0 --gid 0 --uname root --gname wheel -C "$OUT" pkgroot && mv "$T.tmp" "$T"
+echo "built from $REV"; shasum -a 256 "$T"
+echo "install: cd \"$PKG\" && sudo ./install.sh"
