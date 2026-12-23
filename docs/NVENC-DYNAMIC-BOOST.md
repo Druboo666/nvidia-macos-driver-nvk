@@ -47,7 +47,20 @@ it to `0` to revert. NVControl v2.1.11 continues to show only the H.264 toggle.
 
 Both options also pair with the Turing encoder libraries on TU104. The plugin carries the marker
 `NVMTL_NVENC_DYNAMIC_BOOST_TU104_V1` so NVControl can tell it from older plugins, which refuse that chip. The burst
-thresholds are the ones measured on GA102. No encode on a TU104 has been measured yet.
+thresholds are the ones measured on GA102.
+
+Measured on an RTX 2080 (Tahoe 26.7.3, AppleVTD on, 5-second runs, 8 frames in flight, not real-time): the resource
+manager accepted every boost request (5 per run), no frame failed, and decoded quality matched the runs without boost.
+It was not reliably faster, because the card raises its clocks by itself during an encode. Frames per second:
+
+| Encode | Off | On |
+|---|---|---|
+| H.264 1920x1080 | 221 (first run, clocks still low), 385, 391 | 387, 400, 398 |
+| H.264 3840x2160 | 122, 107 | 108, 115 |
+| HEVC 1920x1080 | 300, 325 | 327, 306 |
+| HEVC 3840x2160 | 83, 78 | 76, 73 |
+
+Idle power afterwards, cancellation and process failure have not been measured.
 
 ## Submission accounting in revision 12
 

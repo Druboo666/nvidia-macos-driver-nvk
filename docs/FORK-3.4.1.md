@@ -22,10 +22,10 @@ The four video commits, the utilization fix and the scanout-after-wake fix of th
 | BAR1 address, ReBAR and Above 4G | `nvrm-bar1-*`, `nvrm-rebar*`, `nvrm-above-4g` | no card check |
 | S3 wake recovery | `nvrms3fix=1` | no card check; written for eDP laptops |
 | AppleVTD group | `NVMTL_P010_LINEAR_VRAM`, `NVMTL_SURFIN_LINEAR_VRAM`, `NVMTL_WS_AHEAD_THREAD`, `_FOLLOWUP_SUBMIT`, `_READY_BATCH`, `_PEER_SCHEDULED`, `_RESERVED_TAIL`, `NVRM_EVENT_FENCE_SLEEP` | automatic only while macOS runs AppleVTD. Turn VT-d on only with this driver: 3.4 has no DMA remapping |
-| Dynamic encode boost | `NVMTL_NVENC_DYNAMIC_BOOST`, `NVMTL_NVENC_HEVC_DYNAMIC_BOOST` | added here for TU104 with the Turing encoder libraries; not yet tried with a real encode |
+| Dynamic encode boost | `NVMTL_NVENC_DYNAMIC_BOOST`, `NVMTL_NVENC_HEVC_DYNAMIC_BOOST` | added here for TU104 with the Turing encoder libraries; works on the RTX 2080 but was not reliably faster, see NVENC-DYNAMIC-BOOST.md |
 | VRAM temperature | `nvmtl-smi --sensors` | added here for EVGA iCX2 cards: the hottest of the three thermistors beside the memory, not a sensor inside the chips. TU10x reports no memory temperature of its own, and NVAccel's register reading stays `10de:2206` only |
 
-None of this has been booted on the RTX 2080 yet.
+The driver runs on the RTX 2080 with and without AppleVTD. Sleep and wake have not been tried with this build.
 
 ## Build
 
