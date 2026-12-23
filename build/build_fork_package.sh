@@ -115,7 +115,7 @@ fi
 step "package"
 for d in input staged pkgroot pkgroot-build-records; do [ ! -e "$OUT/$d" ] || /bin/rm -rf "${OUT:?}/$d"; done
 cp -cR "$BASE" "$OUT/input"
-export OGKM   # for NMIntelFB, which package_zink.stage builds
+export OGKM=$(cd "$DEPS/ogkm620" && pwd -P)   # package_zink.stage builds NMIntelFB, which insists on the unpatched tree
 python3 - "$HERE" "$OUT/input" <<'PY'
 # The base with this branch's installer files, version and runtime defaults.
 import json, shutil, sys
