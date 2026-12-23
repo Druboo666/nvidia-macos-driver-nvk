@@ -29,7 +29,7 @@ None of this has been booted on the RTX 2080 yet.
 
 ## Build
 
-`build/build_fork_package.sh` describes its arguments and the source trees it needs. It uses no GeekAudio binary. NVRMFB
+`build/build_fork_package.sh` describes its arguments and the source trees it needs. The only GeekAudio binary in it is the CUDA archive described below. NVRMFB
 and NVAccel (15 and 26) come out with the same SHA-256 as the inputs recorded in `build/package_geekaudio_r13.py`.
 
 Still taken unchanged from HighDelay's official 3.4 package:
@@ -45,11 +45,10 @@ The optional NMXAudio 1.0.2, NMIntelFB and NMGopFB are built from this branch.
 ### Same files as NullMoth's release
 
 `build/match_release_layout.py` adds every file of `nullmoth-nvidia-3.4.1.tar.gz` that was missing, at the same path, and
-stops the build if one is absent. They are built from source except `NMTrust.kext` and `NMTrustList.plist`, which have no
-public source and are copied from that release. `install.sh` activates none of the added kexts. Differences that remain:
+stops the build if one is absent. They are built from source except three copied from that release, pinned by hash:
+`NMTrust.kext` and `NMTrustList.plist`, which have no public source, and `ai/Hackintosh-cuda-v3.3.0.zip`, GeekAudio's
+prebuilt local AI package (RTX 30, 40 and 50 only; this fork's `ai_install.sh` downloads its own copy and ignores it). `install.sh` activates none of the added kexts. Differences that remain:
 
-- `ai/Hackintosh-cuda-v3.3.0.zip` is left out: it is a prebuilt GeekAudio package without RTX 20 support, and
-  `check_package.sh` refuses it. `ai_install.sh` downloads it on request
 - the Vulkan loader's file name carries the version built here
 - `SHA256SUMS`, `BASELINE-IDENTITY.json` and the scripts are this fork's; NullMoth's `.sig` files cannot be made here
 

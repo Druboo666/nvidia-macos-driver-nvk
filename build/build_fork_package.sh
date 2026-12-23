@@ -1,7 +1,7 @@
 #!/bin/bash
 # build_fork_package.sh <base pkgroot> <deps dir> <out dir>
 #
-# Builds this fork's driver package on one Intel Mac from this checkout's committed HEAD. No GeekAudio binary is used:
+# Builds this fork's driver package on one Intel Mac from this checkout's committed HEAD. The only GeekAudio binary is the CUDA archive below:
 # the base is HighDelay's official 3.4 package, and these parts are compiled here and replace the ones in it:
 #   NVRM, NVRMFB, NVAccel (15 and 26), NVRMAGDC, the Metal plugin, the shader translator, nvmtl-air-dis, the video codec
 #   library and its encode companion, NVK with the Minecraft and Wine frontends, Zink/CGL/GLD with their probes, the
@@ -183,10 +183,11 @@ step "checks"
 PKG=$OUT/pkgroot
 (cd "$PKG" && shasum -a 256 --strict -c SHA256SUMS --quiet) || die "SHA256SUMS does not verify"
 bash "$PKG/sums_complete.sh" "$PKG"
-# check_package.sh refuses ELF files; HighDelay's base ships NVIDIA's GSP firmware, which must be byte for byte the base's.
+# check_package.sh refuses two things this package carries on purpose: ELF files (NVIDIA's GSP firmware, which must be byte
+# for byte the base's) and a bundled Hackintosh-cuda (match_release_layout.py pins its hash).
 diff -r "$BASE/Users/Shared/nvfw" "$PKG/Users/Shared/nvfw" || die "the firmware differs from the base package"
 bash package/check_package.sh "$PKG" > "$OUT/check.log" 2>&1 || true
-if grep -E 'STOP|FAIL' "$OUT/check.log" | grep -vE 'STOP: Users/Shared/nvfw/nvidia/[0-9.]+/gsp_[a-z0-9]+\.bin is a Linux ELF'; then die "package check failed"; fi
+if grep -E 'STOP|FAIL' "$OUT/check.log" | grep -vE 'STOP: Users/Shared/nvfw/nvidia/[0-9.]+/gsp_[a-z0-9]+\.bin is a Linux ELF|bundled Hackintosh-cuda files'; then die "package check failed"; fi
 if LC_ALL=C grep -rlF "$HOME" "$PKG"; then die "the files above hold a path of this Mac"; fi
 T=$OUT/nvidia-macos-driver-3.4.1-fork.tar.gz
 COPYFILE_DISABLE=1 tar -czf "$T.tmp" --uid 0 --gid 0 --uname root --gname wheel -C "$OUT" pkgroot && mv "$T.tmp" "$T"

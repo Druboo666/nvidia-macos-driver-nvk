@@ -3,11 +3,9 @@
 
 match_release_layout.py <pkgroot> <official pkgroot> <parts dir> <NMXAudio build> <Vulkan loader version>
 
-The files are this checkout's scripts and what build_fork_package.sh compiled into <parts dir>. Two are copied from the
-official release because they have no public source: NMTrust.kext and NMTrustList.plist. install.sh activates none of
-the kexts added here. Left out on purpose: ai/Hackintosh-cuda-*.zip (prebuilt, no RTX 20 support, refused by
-package/check_package.sh; ai_install.sh downloads it on request) and the shader binaries under Resources/sass, which
-the base package carries itself. The caller writes SHA256SUMS afterwards.
+The files are this checkout's scripts and what build_fork_package.sh compiled into <parts dir>. Copied from the official
+release, each pinned by hash: NMTrust.kext and NMTrustList.plist, which have no public source, and GeekAudio's prebuilt
+Hackintosh-cuda archive. install.sh activates none of the kexts added here. The caller writes SHA256SUMS afterwards.
 """
 import json
 import shutil
@@ -19,9 +17,10 @@ import stage_package as stage
 
 HERE = Path(__file__).resolve().parents[1]
 KEXTS = Path('Library/NullMoth/kexts')
-NOT_CARRIED = 'ai/Hackintosh-cuda-'
 LOADER = 'Library/GPUBundles/nvmtl/libvulkan.1.'
-TRUST_SHA256 = {
+COPIED_SHA256 = {
+    'ai/Hackintosh-cuda-v3.3.0.zip':
+        'dcf05e9c68f7848bee363fc1ac44ddb7114a03e00bbab2cc2cd2f56a7e155300',
     'Library/NullMoth/kexts/NMTrust.kext/Contents/MacOS/NMTrust':
         '2b7f9bd7e72fafbb5b209be0983c29853fd8548e5928c7a48bfa1ea46e694195',
     'Library/NullMoth/kexts/NMTrust.kext/Contents/Info.plist':
@@ -51,7 +50,7 @@ def put_kext(source, target):
 def missing(root, official):
     """Official files with no counterpart here. The Vulkan loader's name carries its own version."""
     return sorted(name for name in (str(p.relative_to(official)) for p in official.rglob('*') if not p.is_dir())
-                  if not (root / name).exists() and not name.startswith(NOT_CARRIED)
+                  if not (root / name).exists()
                   and not (name.startswith(LOADER) and list(root.glob(LOADER + '[0-9]*.dylib'))))
 
 
@@ -64,7 +63,7 @@ def add(root, official, parts, audio, loader_version):
         put_kext(parts / name / (name + '.kext'), root / KEXTS / (name + '.kext'))
     for name in ('NMGopFB', 'NMIntelFB'):
         put_kext(root / 'Optional' / (name + '.kext'), root / KEXTS / (name + '.kext'))
-    for name, expected in TRUST_SHA256.items():
+    for name, expected in COPIED_SHA256.items():
         stage.require(stage.digest(official / name) == expected, 'unexpected ' + name)
         put(official / name, root / name, 0o755 if '/MacOS/' in name else 0o644)
     for name in ('boost_daemon.sh', 'fw_fetch.sh', 'safari_gpu_copy.sh'):
