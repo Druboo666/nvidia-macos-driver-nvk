@@ -115,9 +115,7 @@ fi
 step "package"
 for d in input staged pkgroot pkgroot-build-records; do [ ! -e "$OUT/$d" ] || /bin/rm -rf "${OUT:?}/$d"; done
 cp -cR "$BASE" "$OUT/input"
-# Without the base's copies, package_zink.stage compiles both panel kexts from this checkout.
-/bin/rm -rf "$OUT/input/Optional/NMIntelFB.kext" "$OUT/input/Optional/NMGopFB.kext"
-export OGKM
+export OGKM   # for NMIntelFB, which package_zink.stage builds
 python3 - "$HERE" "$OUT/input" <<'PY'
 # The base with this branch's installer files, version and runtime defaults.
 import json, shutil, sys
@@ -126,6 +124,9 @@ here, root = Path(sys.argv[1]), Path(sys.argv[2])
 sys.path.insert(0, str(here / 'build'))
 import stage_package as stage
 stage.verify_manifest(root)
+# Without the base's copies, package_zink.stage compiles both panel kexts from this checkout.
+for name in ('NMIntelFB', 'NMGopFB'):
+    shutil.rmtree(root / 'Optional' / (name + '.kext'))
 for name in ('install.sh', 'uninstall.sh', 'Install.command', 'Uninstall.command', 'Verify.command', 'ai_install.sh',
              'dlss_fetch.sh', 'sums_complete.sh', 'verify_webkit_runtime.sh', 'lang/en.sh', 'lang/zh.sh', 'lang/vi.sh'):
     (root / name).parent.mkdir(exist_ok=True)
