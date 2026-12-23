@@ -161,9 +161,11 @@ step "checks"
 PKG=$OUT/pkgroot
 (cd "$PKG" && shasum -a 256 --strict -c SHA256SUMS --quiet) || die "SHA256SUMS does not verify"
 bash "$PKG/sums_complete.sh" "$PKG"
-# HighDelay's packages leave out the Ryzen power parts, so that one line of check_package.sh is expected.
+# Two kinds of line from check_package.sh are expected with this base: HighDelay leaves out the Ryzen power parts, and it
+# ships NVIDIA's GSP firmware (ELF files), which must be byte for byte the base's.
+diff -r "$BASE/Users/Shared/nvfw" "$PKG/Users/Shared/nvfw" || die "the firmware differs from the base package"
 bash package/check_package.sh "$PKG" > "$OUT/check.log" 2>&1 || true
-if grep -E 'STOP|FAIL' "$OUT/check.log" | grep -v 'Ryzen power parts are missing'; then die "package check failed"; fi
+if grep -E 'STOP|FAIL' "$OUT/check.log" | grep -vE 'Ryzen power parts are missing|STOP: Users/Shared/nvfw/nvidia/[0-9.]+/gsp_[a-z0-9]+\.bin is a Linux ELF'; then die "package check failed"; fi
 if LC_ALL=C grep -rlF "$HOME" "$PKG"; then die "the files above hold a path of this Mac"; fi
 T=$OUT/nvidia-macos-driver-3.4.1-fork.tar.gz
 COPYFILE_DISABLE=1 tar -czf "$T.tmp" --uid 0 --gid 0 --uname root --gname wheel -C "$OUT" pkgroot && mv "$T.tmp" "$T"
