@@ -1,8 +1,9 @@
 #pragma once
-/* Memory temperature of EVGA GeForce RTX 20 cards with iCX2. TU10x has no memory temperature of its own: RM's shared data
+/* Memory temperature and the second and third fan of EVGA GeForce RTX 20 cards with iCX2. TU10x has no memory temperature of its own: RM's shared data
  * reports none, and the GA102 register NVAccel reads is specific to that chip. These cards carry a microcontroller on a GPU
  * I2C port (address 0x2B, identity registers 0x02/0x03 = 0x74/0xF9) with thermistors on the board; 0x32 to 0x34 are the
- * three beside the memory. Register map: SMCNvidiaGPU tools/icx2. Only SMBus reads are issued, on ports that are not a
+ * three beside the memory. It also drives fans 2 and 3, measured in units of 30 RPM in 0x54 and 0x49; RM only knows fan 1.
+ * Register map: SMCNvidiaGPU tools/icx2. Only SMBus reads are issued, on ports that are not a
  * display's, and only on a card whose PCI IDs say EVGA and Turing. */
 #include <stdbool.h>
 #include <string.h>
@@ -32,12 +33,18 @@ static inline bool icx_read(icx_control_fn control, void *context, unsigned port
     return true;
 }
 
-/* The hottest of the three memory thermistors in whole degrees, or 0 when there is no complete, plausible reading. */
-static inline unsigned evga_icx_memory_celsius(icx_control_fn control, void *context)
+struct evga_icx_reading {
+    unsigned memoryCelsius;   /* the hottest of the three memory thermistors; 0 without a complete, plausible reading */
+    bool haveFans;
+    unsigned fanRpm[2];       /* fans 2 and 3; 0 = stopped */
+};
+
+static inline struct evga_icx_reading evga_icx_read(icx_control_fn control, void *context)
 {
+    struct evga_icx_reading out = {0};
     NV402C_CTRL_I2C_GET_PORT_INFO_PARAMS info;
     memset(&info, 0, sizeof info);
-    if (control(context, NV402C_CTRL_CMD_I2C_GET_PORT_INFO, &info, sizeof info)) return 0;
+    if (control(context, NV402C_CTRL_CMD_I2C_GET_PORT_INFO, &info, sizeof info)) return out;
     for (unsigned port = 0; port < NV402C_CTRL_NUM_I2C_PORTS; ++port) {
         unsigned a = 0, b = 0, hottest = 0;
         if (!(info.info[port] & 0x10) || (info.info[port] & 0x04)) continue;   /* VALID, and not DDC_CHANNEL */
@@ -45,10 +52,14 @@ static inline unsigned evga_icx_memory_celsius(icx_control_fn control, void *con
             !icx_read(control, context, port, 0x03, &b) || b != 0xF9) continue;
         for (unsigned reg = 0x32; reg <= 0x34; ++reg) {
             unsigned c = 0;
-            if (!icx_read(control, context, port, reg, &c) || c < 1 || c > 125) return 0;
+            if (!icx_read(control, context, port, reg, &c) || c < 1 || c > 125) { hottest = 0; break; }
             if (c > hottest) hottest = c;
         }
-        return hottest;
+        out.memoryCelsius = hottest;
+        out.haveFans = icx_read(control, context, port, 0x54, &a) && icx_read(control, context, port, 0x49, &b) &&
+                       a != 0xFF && b != 0xFF;
+        if (out.haveFans) { out.fanRpm[0] = a * 30; out.fanRpm[1] = b * 30; }
+        break;
     }
-    return 0;
+    return out;
 }

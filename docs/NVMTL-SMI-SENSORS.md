@@ -22,6 +22,7 @@ Each line starts with a field name followed by a space and its value. Values are
 | --- | --- |
 | nvaccel_registry_id, pci_registry_id, nvrm_gpu_id | Current boot accelerator, PCI parent and RM GPU ID. Keep these identifiers distinct. |
 | temperature_c, vram_temperature_c | GPU and memory sensor in degrees Celsius from the corresponding RUSD slots, in units of 1/256 degree before conversion. Never synthesize one from another. |
+| icx_fan_2_rpm, icx_fan_3_rpm | EVGA RTX 20 cards with iCX2 only: the two fans the card's own controller drives, which RM does not report. 0 means stopped. Fan 1 is `fan_slot_0`. |
 | vram_temperature_source | Present only when `vram_temperature_c` is not from RUSD. `evga-icx2-board`: the hottest of the three board thermistors beside the memory on an EVGA RTX 20 card with iCX2, read over the GPU's I2C bus. |
 | clock_mhz_graphics, clock_mhz_memory, clock_mhz_video, clock_mhz_sm | Actual kHz divided by 1,000. Zero or invalid clocks are omitted. |
 | power_w, average_power_w | Instantaneous and average GPU power in watts. Excludes module and CPU power. |

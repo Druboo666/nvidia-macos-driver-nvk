@@ -97,14 +97,19 @@ int main(void)
     assert(!strstr(text, "fan_") && !strstr(text, "clock_") && !strstr(text, "power_w"));
     assert(!strstr(text, "vram_temperature_c") && !strstr(text, "vram_active_bytes"));
     assert(!strstr(text, "pma_") && !strstr(text, "pcie_"));
+    assert(!strstr(text, "icx_fan"));
     device.boardMemory = 49;
+    device.haveBoardFans = true;
+    device.boardFans[1] = 540;
     read_snapshot(&device);
+    assert(strstr(text, "icx_fan_2_rpm 0\nicx_fan_3_rpm 540\n"));
     assert(strstr(text, "vram_temperature_c 49.00\nvram_temperature_source evga-icx2-board\n"));
     block.temperatures[1].temperature = 70 * 256;   /* the GPU's own sensor always wins */
     read_snapshot(&device);
     assert(strstr(text, "vram_temperature_c 70.00\n") && !strstr(text, "evga"));
     block.temperatures[1].temperature = 0;
     device.boardMemory = 0;
+    device.haveBoardFans = false;
     device.haveTotal = false;
     block.temperatures[0].temperature = 150 * 256;
     block.pmaMemoryInfo.lastModifiedTimestamp = 0;

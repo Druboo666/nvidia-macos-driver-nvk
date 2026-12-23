@@ -9,6 +9,8 @@ struct sensor_device {
     uint64_t accelerator, pci, total, active, link, capabilities;
     uint32_t gpu;
     unsigned vendor, device, subvendor, boardMemory;   /* PCI IDs; EVGA iCX2 memory reading in Celsius, 0 = none */
+    bool haveBoardFans;
+    unsigned boardFans[2];   /* fans 2 and 3 of an EVGA iCX2 card, RPM */
     bool found, haveTotal, haveActive, haveLink, haveCapabilities;
 };
 
@@ -132,6 +134,8 @@ static inline void sensor_report(const struct sensor_device *device, const NV00D
             if (khz && khz != UINT32_MAX) fprintf(out, "clock_mhz_%s %.3f\n", domains[i], khz / 1000.0);
         }
     }
+    if (device->haveBoardFans)
+        fprintf(out, "icx_fan_2_rpm %u\nicx_fan_3_rpm %u\n", device->boardFans[0], device->boardFans[1]);
     RUSD_FAN_COOLER_STATUS fans;
     if (SENSOR_SAMPLE(d->fanCoolerStatus, fans)) {
         fprintf(out, "fan_sample %llu\n", (unsigned long long)fans.lastModifiedTimestamp);

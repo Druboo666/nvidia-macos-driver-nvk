@@ -31,6 +31,7 @@ static struct card evga(void)
     struct card c = { .port = 1, .failReg = ~0u, .info = { 0x14, 0x10, 0x10, 0x00 } };
     c.regs[0x02] = 0x74; c.regs[0x03] = 0xF9;
     c.regs[0x31] = 90; c.regs[0x32] = 47; c.regs[0x33] = 49; c.regs[0x34] = 48; c.regs[0x35] = 91;
+    c.regs[0x54] = 23; c.regs[0x49] = 18;
     return c;
 }
 
@@ -39,15 +40,21 @@ int main(void)
     assert(evga_icx_card(0x10de, 0x1e87, 0x3842));
     assert(!evga_icx_card(0x10de, 0x1e87, 0x1458) && !evga_icx_card(0x10de, 0x2206, 0x3842) && !evga_icx_card(0x1002, 0x1e87, 0x3842));
     struct card c = evga();
-    assert(evga_icx_memory_celsius(control, &c) == 49 && c.transactions == 5);
-    c = evga(); c.regs[0x03] = 0; assert(!evga_icx_memory_celsius(control, &c));
-    c = evga(); c.info[1] = 0x14; assert(!evga_icx_memory_celsius(control, &c));
-    c = evga(); c.noInfo = true; assert(!evga_icx_memory_celsius(control, &c) && !c.transactions);
+    struct evga_icx_reading got = evga_icx_read(control, &c);
+    assert(got.memoryCelsius == 49 && got.haveFans && got.fanRpm[0] == 690 && got.fanRpm[1] == 540 && c.transactions == 7);
+    c = evga(); c.regs[0x54] = c.regs[0x49] = 0; got = evga_icx_read(control, &c);
+    assert(got.haveFans && !got.fanRpm[0] && !got.fanRpm[1]);   /* stopped, not missing */
+    c = evga(); c.failReg = 0x49; got = evga_icx_read(control, &c); assert(got.memoryCelsius == 49 && !got.haveFans);
+    c = evga(); c.regs[0x54] = 255; assert(!evga_icx_read(control, &c).haveFans);
+    c = evga(); c.regs[0x02] = 0; assert(!evga_icx_read(control, &c).haveFans);
+    c = evga(); c.regs[0x03] = 0; assert(!evga_icx_read(control, &c).memoryCelsius);
+    c = evga(); c.info[1] = 0x14; assert(!evga_icx_read(control, &c).memoryCelsius);
+    c = evga(); c.noInfo = true; assert(!evga_icx_read(control, &c).memoryCelsius && !c.transactions);
     for (unsigned reg = 0x32; reg <= 0x34; ++reg) {
-        c = evga(); c.failReg = reg; assert(!evga_icx_memory_celsius(control, &c));
-        c = evga(); c.regs[reg] = 0; assert(!evga_icx_memory_celsius(control, &c));
-        c = evga(); c.regs[reg] = 255; assert(!evga_icx_memory_celsius(control, &c));
+        c = evga(); c.failReg = reg; assert(!evga_icx_read(control, &c).memoryCelsius);
+        c = evga(); c.regs[reg] = 0; assert(!evga_icx_read(control, &c).memoryCelsius);
+        c = evga(); c.regs[reg] = 255; assert(!evga_icx_read(control, &c).memoryCelsius);
     }
-    puts("PASS iCX2 card gate, identity, monitor ports, read failures, implausible values");
+    puts("PASS iCX2 card gate, identity, monitor ports, fans, read failures, implausible values");
     return 0;
 }
