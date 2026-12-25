@@ -19,6 +19,10 @@ SOURCES = ["kexts/NVRM/NVRM.cpp", "kexts/NVRM/os-xnu2.cpp", "kexts/NVRM/os-nvkms
 # Writable sysctls: root-only (no CTLFLAG_ANYBODY), each a display or WindowServer-path switch support asks users to
 # set with sudo. Reviewed 2.6.6.
 DISPLAY_CONTROL_REVIEW = {
+    "nvaccel_vrr_hold": "Privileged pacing switch for variable-refresh frames. The wait is bounded at 21 ms. Disabled at boot.",
+    "nvrmfb_rgb10_swap": "Privileged choice between flipping to and copying a 30-bit frame. Every flip still passes the allocation, size and head-state checks. Copies at boot unless nvfbvrr=1.",
+    "nvrmfb_vrr_pace": "Privileged frame-grid divider while a head runs at a variable rate. Clamped to 8. Disabled at boot unless nvfbvrr=1.",
+    "nvrmfb_vrr": "Privileged variable-refresh policy, only effective with boot-arg nvfbvrr=1. Unknown values mean a fixed refresh.",
     "nvaccel_iop_copy_retry": "Privileged bounded retry selector. Unknown values disable deferral.",
     "nvaccel_surface_wake_scope": "Privileged wake grouping. Only 1 selects keyed waits. Both wait sets can be woken.",
     "nvrmfb_vbl_queue_mask": "Privileged deferral filter for requested VBL heads only. Disabled at boot, invalid masks preserve normal delivery.",

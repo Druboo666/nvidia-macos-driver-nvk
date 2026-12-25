@@ -34,6 +34,7 @@ struct IOTimingInformation {
 static void nvu_zero(void *v, size_t n) { memset(v,0,n); }
 static void nvu_copy(void *d,const void *s,size_t n) { memcpy(d,s,n); }
 static unsigned nvrmVrrBlankExtension(unsigned,unsigned,unsigned,unsigned) { return 4; }
+static bool nvrmVrrListed(unsigned,unsigned) { return true; }
 static constexpr Mode mode = {{60000,533278000,3840,3888,3920,4000,0,2160,2163,2168,2222,{0,0,1,0,0,1}}};
 static constexpr IODetailedTimingInformationV2 exact = {533278000,533278000,533278000,3840,160,48,32,2160,62,3,5,1,0,1,2,0,0,0};
 struct NVRMNVDAFramebuffer {
@@ -42,6 +43,7 @@ struct NVRMNVDAFramebuffer {
     bool fConsoleAperture = false, fSurActive = false, fSurBuilding = false, fVrrOn = false;
     bool fHdrActive = false, fSubmissionFaulted = false, fVrrSupported = false;
     unsigned fHead = 0, fIndex = 0, fTransform = 0, fVrrMinHz = 0, fVrrMaxHz = 0;
+    unsigned vrrHdrRate(const IODetailedTimingInformationV2 &) const { return 0; }
     unsigned fCurId = kModeId, fBootW = 3840;
     Mode fMode=mode, fBootMode=mode;
     IODetailedTimingInformationV2 fDT[1]={exact}, fSurTiming=exact;

@@ -10,6 +10,7 @@
 #define detailedTimingModeID __reservedA[0]
 #endif
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/i2c/IOI2CInterface.h>
 #include "../nvrm_ddc_abi.h"
@@ -119,6 +120,7 @@ extern "C" {
 #include <libkern/OSAtomic.h>
 #include "nvrm_vram_abi.h"
 #include "../../NVRM/nvrm_copy_present.h"
+#include "../../NVRM/nvrm_vrr_present.h"
 #define NVRM_SS_KERNEL_ABI 1
 #include "../../NVRM/nvrm_surfshare_abi.h"
 #ifndef NVRM_COPY_GPU_DEFAULT
@@ -747,6 +749,7 @@ static void nvrmFrameTraceLatch(NVRMFrameTraceSlot *slots, unsigned head, UInt64
     nvrmFrameTraceEmit("latch", t, sid, writer, head, pipe, flip);
 }
 
+static int gRgb10Swap = 0;   // debug.nvrmfb_rgb10_swap
 class NVRMNVDAFramebuffer : public IOFramebuffer {
     friend class NVRMExternalBrightness;
     OSDeclareDefaultStructors(NVRMNVDAFramebuffer)
@@ -764,9 +767,19 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fHdrActive = false, fScan30 = false;
     bool fHdrFrameReady = false, fHdrModeDeferred = false;
     bool fL10rFlipEnabled = false, fDesktopExperiment = false, fSwapChannels = false;
+    bool fRgb10Swap = false;   // the primary layer takes X2B10G10R10; with red and blue exchanged by its input matrix that is l10r
     bool desktopSink() const;
+    // Any 30-bit head, HDR10 or not: the frame's own 10-bit surface is flipped to, as an 8-bit head does, instead of being
+    // copied into the one on screen. A copy never flips, so nothing can start the next refresh of a variable-rate head.
+    bool directRgb10() const
+    {
+        return fRgb10Swap && __atomic_load_n(&gRgb10Swap, __ATOMIC_RELAXED) == 1 && fModeSet && fScan30 && !fScanWant30 &&
+               !fScanConsole && !fConsoleAperture && !fHeadSlept && !fSubmissionFaulted && !fDpyLost && !fCurTransform &&
+               !fSurActive && !fSurBuilding && !fHidden;
+    }
     bool directDesktop() const
     {
+        if (directRgb10()) return true;
         return fDesktopExperiment && desktopSink() && fModeSet && fScan30 && !fScanWant30 &&
                !fScanConsole && !fConsoleAperture && !fHeadSlept && !fSubmissionFaulted &&
                (fHdrActive ? nvrmTwinSurface(fCurDT) : fModeDepth && nvrmDesktopRaster(fCurDT));
@@ -783,11 +796,14 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     }
     bool canFlipL10r() const
     {
+        if (directRgb10()) return true;
         if (fDesktopExperiment) return fL10rFlipEnabled && directDesktop();
         return fL10rFlipEnabled && fModeSet && fScan30 && !fScanWant30 && !fScanConsole &&
                fModeDepth && !fHdrActive && !fCurTransform && !fHeadSlept && !fDpyLost &&
                !fConsoleAperture && !fSurActive && !fSurBuilding && !fHidden;
     }
+    // Fixed for the life of the head, so a cached l10r surface always has the format its flip expects.
+    bool l10rSwapsInput() const { return fDesktopExperiment || !fL10rFlipEnabled; }
     NvU32 fOutputBpc = 0, fOutputFormat = 3, fOutputRange = 0;
     bool hdrAllowed() const { return fHdrEnabled && fHdrCapable && !fDviModeValidation && (!fDesktopExperiment || desktopSink()); }
     IOReturn admitHdrMode();
@@ -795,7 +811,18 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fVrrSupported = false, fVrrOn = false;
     unsigned fVrrMinHz = 0, fVrrMaxHz = 0;
     static bool vrrAllowed();
+    static void vrrBootDefaults();
+    unsigned vrrHdrRate(const IODetailedTimingInformationV2 &timing) const;
     IOReturn setVrr(bool on);
+    unsigned long long fVrrAsked = 0;
+    unsigned long long fVrrOwnInterval = 0, fVrrWrittenInterval = 0;   // vblFire only
+    void paceVrr();
+    NVRMVrrReport fVrrReport = nullptr;
+    unsigned fVrrPipe = 0;
+    unsigned vrrModeExtension() const;
+    uint64_t vrrLongestPeriodAbs();
+    IOReturn noteVrrFrame(NVRMVrrFrame *frame);
+    void reportVrrFrame(uint64_t vblank);
     void publishBacklight();
     struct NvKmsKapiDisplayMode fMode = {};
     // the mode NVKMS validated for this display, kept when the boot pair takes the firmware's timing instead (applyMode)
@@ -866,6 +893,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     UInt32 fTransform = 0;
     volatile UInt32 fServerFresh = 0;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+    IOReturn setProperties(OSObject *properties) override;
     void publishStartupTiming();
 #if defined(NVRMFB_T2751U_60) && NVRMFB_T2751U_60
     bool fT2751UAttempted = false;
@@ -1784,7 +1812,10 @@ bool NVRMNVDAFramebuffer::kapiInit()
             PE_parse_boot_argn("nvfbl10rflip", &l10rFlip, sizeof l10rFlip) && l10rFlip == 1;
         if (fDesktopExperiment)
             fL10rFlipEnabled = (fmts & (1ull << NvKmsSurfaceMemoryFormatX2B10G10R10)) != 0;
-        if (fL10rFlipEnabled) setProperty("NVRML10rFlipEnabled", kOSBooleanTrue);
+        fRgb10Swap = (fmts & (1ull << NvKmsSurfaceMemoryFormatX2B10G10R10)) != 0;
+        vrrBootDefaults();
+        if (vrrAllowed()) setProperty(NVRM_VRR_POLICY_KEY, kOSBooleanTrue);
+        if (fL10rFlipEnabled || fRgb10Swap) setProperty("NVRML10rFlipEnabled", kOSBooleanTrue);
         NvU64 want = ((NvU64)1) << (NvU64)NvKmsSurfaceMemoryFormatX8R8G8B8;
         FBLOG("primary layer: formats 0x%llx X8R8G8B8 %s | compModes 0x%x OPAQUE %s | contiguousPhysMappings %u",
               fmts, (fmts & want) ? "SUPPORTED" : "*** NOT SUPPORTED ***",
@@ -2590,6 +2621,7 @@ void NVRMNVDAFramebuffer::adoptSwappedDisplay()
     const struct nvrm_dpy_rec *r = &gDpy[fIndex];
     fVrrSupported = r->vrr && vrrAllowed();
     fVrrOn = false;
+    fVrrAsked = 0;
     takeEdid(r->edid, r->edidSize);
     publishDisplayAudioProperties();
     const NvU64 keepAlloc = fAllocSize;
@@ -3031,6 +3063,13 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
 static int gFlipLatch = 1;
 // 1 = at 143 Hz and above a latch setting of 1 is run as 2 (see nvrmFlipLatchMode); 0 keeps the synchronous wait at any rate.
 static int gFlipLatchAuto = 1;
+// Variable refresh, once boot-arg nvfbvrr=1 offers it to macOS: 0 off, 1 as WindowServer asks per frame, 2 every frame (test).
+static int gVrrPolicy = kNvrmVrrFollow;
+static int gVrrPace = 0;
+static int gVrrIntervalUs = 0;
+static int gVrrBlocked = 0;
+static int gVrrActive = 0;
+static SInt32 gVrrSwitches = 0;
 static int gFlipLatchWaits = 0, gFlipLatchTimeouts = 0, gFlipLatchMaxUs = 0, gFlipLatchLate = 0;
 // gFlipLatch == 2 (opt in): priorFlipState() at the head of the next submit verifies the flip instead of this submit
 // waiting for it. The wait costs half a refresh period on the present path (2.08 ms of a 4.17 ms 240 Hz frame, #300).
@@ -4082,6 +4121,7 @@ void NVRMNVDAFramebuffer::hwVblDeliver(thread_call_param_t p0, thread_call_param
                                  me->fHead, traceCount, me->fHwVblTraceEpoch,
                                  "hw", "interrupt_callback");
     if (!me->fHwVblCb) return;
+    me->reportVrrFrame(me->fHwVblLast);
 #if defined(NVRMFB_VBL_REQUESTS)
     me->deliverRequestedVbl(true);
 #else
@@ -4106,6 +4146,7 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     // still settling on the free-running timer for the whole session, its frames beating against the real scan-out.
     // A new mode set starts the tries over.
     me->fVblTicks++;
+    me->paceVrr();
     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
     if (me->fOwnsHead && me->fModeSet && !me->fDpyLost &&
         me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
@@ -4117,7 +4158,7 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
               me->fHwVblCb ? "REGISTERED" : hwVblRetryDue(me->fHwVblTries, kHwVblRetryTicks) ? "REFUSED by NVKMS - timer stays, trying again" : "REFUSED by NVKMS - timer stays",
               (int)sFlipLatched[me->fHead], me->fModeSetTicks, me->fHwVblTries);
     }
-    {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
+    {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->fVrrOn ? me->vrrLongestPeriodAbs() : me->vblPeriodAbs();
         const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
 #if defined(NVRMFB_VBL_REQUESTS)
         const uint64_t stablePeriod = hwLive && me->fHwVblCb && me->fOwnsHead && !me->fVrrOn &&
@@ -6030,6 +6071,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             const UInt64 total = ((UInt64)d.horizontalActive + d.horizontalBlanking) * vTotal;
             const unsigned hz = total ? (unsigned)((d.pixelClock + total / 2) / total) : 0;
             d.verticalBlankingExtension = nvrmVrrBlankExtension((unsigned)vTotal, hz, fVrrMinHz, fVrrMaxHz);
+            if (!nvrmVrrListed(hz, vrrHdrRate(d))) d.verticalBlankingExtension = 0;
         }
         if (!grouped && rotated && !(d.detailedTimingModeID & 0x80000000u) && !d.horizontalScaled && !d.verticalScaled) {
             d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive;
@@ -6308,6 +6350,13 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vramtest_mode, CTLFLAG_RW | CTLFLAG_LOCKED, 
 static int gFlipInterval = 1;
 // gFlipLatch and the counters are defined above submitConfig, where the completion wait drives them.
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatch, 0, "1 = a committed flip waits for its completion before a surface retires (0 = debug bypass, 2 = deferred: the next submit verifies it)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrPolicy, 0, "variable refresh with nvfbvrr=1: 0 off, 1 only when WindowServer asks, 2 every frame (default)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_rgb10_swap, CTLFLAG_RW | CTLFLAG_LOCKED, &gRgb10Swap, 0, "1 = a 30-bit head (HDR10 or 10-bit colour) flips to the frame's own surface; 0 = copy each frame into the scanout. Starts at 1 with nvfbvrr=1, else 0");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_pace, CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrPace, 0, "while the head runs at a variable rate, WindowServer places frames on 1/N of the refresh interval: 2 to 8, 0 = the whole interval (default)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_interval_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrIntervalUs, 0, "the vblank interval last published for nvrmfb_vrr_pace, microseconds");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_blocked, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrBlocked, 0, "why the last frame could not run at a variable rate: 1 no mode, 2 surround, 4 hidden, 8 asleep, 16 disconnected, 32 standby, 64 the mode cannot stretch, 128 10-bit frames are copied (nvrmfb_rgb10_swap)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_active, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrActive, 0, "1 = the last frame ran at a variable rate");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vrr_switches, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrSwitches, 0, "times variable refresh went on or off");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_auto, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatchAuto, 0, "1 = at 143 Hz and above latch mode 1 runs as 2 (deferred); 0 = always wait");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchDeferred, 0, "flips verified by the next submit instead of waited for");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchWaits, 0, "flips that waited for completion");
@@ -6439,6 +6488,13 @@ static void nvrmfbInstallSysctl(void)
 #undef COPY_HEAD_OIDS
     for (auto *oid : headCounters) sysctl_register_oid(oid);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_active);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_blocked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_pace);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_rgb10_swap);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_interval_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr_switches);
 }
 
 static inline void prezeroUpdateMax(SInt64 *slot, SInt64 val)
@@ -7216,6 +7272,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
     if (functionName && functionName->isEqualTo(NVRM_GPUVA_FN_MAP_SCANOUT))
         return mapScanoutGpuVa(static_cast<struct NVRMScanoutGpuVaRequest *>(param1));
+    if (functionName && functionName->isEqualTo(NVRM_VRR_FN))
+        return noteVrrFrame(static_cast<NVRMVrrFrame *>(param1));
     if (functionName && functionName->isEqualTo(NVRM_COPY_PRESENT_FN)) {
         const auto *request = static_cast<const NVRMCopyPresentRequest *>(param1);
         if (!request || request->version != NVRM_COPY_PRESENT_ABI_VERSION) return kIOReturnBadArgument;
@@ -7908,7 +7966,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         sp.planes[0].memory = pin; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
         sp.width = w; sp.height = h;
         sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
-        if (l10r) sp.format = fDesktopExperiment ? NvKmsSurfaceMemoryFormatX2B10G10R10
+        if (l10r) sp.format = l10rSwapsInput() ? NvKmsSurfaceMemoryFormatX2B10G10R10
                                                : NvKmsSurfaceMemoryFormatA2R10G10B10;
         surf = fKms->createSurface(fDev, &sp);
         if (!surf) { fKms->freeMemory(fDev, pin); return false; }
@@ -7935,7 +7993,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         hr->modeSetConfig.colorBpc = fOutputBpc ? fOutputBpc : (NvU32)scanoutBpc;
         hr->flags.colorBpcChanged = NV_TRUE;
     }
-    const bool swapInputs = l10r && fDesktopExperiment;
+    const bool swapInputs = l10r && l10rSwapsInput();
     if (swapInputs) nvrmL10rInput(hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.csc);
     const bool lean = pure && !transition && gFlipLean && swapInputs == fSwapChannels;
     if (lean) {
@@ -8010,6 +8068,20 @@ IOReturn NVRMNVDAFramebuffer::newUserClient(task_t owningTask, void *securityID,
         restorePromotion();
     }
     return rc;
+}
+
+// The VRR setting without root, for the user logged in at this Mac. Everything else is IOGraphics' own answer.
+IOReturn NVRMNVDAFramebuffer::setProperties(OSObject *properties)
+{
+    auto *request = OSDynamicCast(OSDictionary, properties);
+    OSObject *value = request ? request->getObject(NVRM_VRR_POLICY_KEY) : nullptr;
+    if (!value) return super::setProperties(properties);
+    auto *policy = OSDynamicCast(OSNumber, value);
+    if (!policy || request->getCount() != 1 || !nvrmVrrPolicyValid(policy->unsigned64BitValue())) return kIOReturnBadArgument;
+    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeLocalUser) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    if (!vrrAllowed()) return kIOReturnUnsupported;
+    __atomic_store_n(&gVrrPolicy, (int)policy->unsigned32BitValue(), __ATOMIC_RELAXED);   // the next frame runs with it
+    return kIOReturnSuccess;
 }
 
 // IOFramebufferSharedUserClient hands getVRAMRange() to any process of the console user (kIOFBVRAMMemory, checked
@@ -8117,6 +8189,109 @@ bool NVRMNVDAFramebuffer::vrrAllowed()
     return PE_parse_boot_argn("nvfbvrr", &enabled, sizeof enabled) && enabled == 1;
 }
 
+// nvfbvrr=1 is all it takes: no macOS release seen so far asks for a variable rate per frame, so the driver runs it itself,
+// and flips 10-bit frames, which a variable rate needs. The sysctls still change each of these while running.
+void NVRMNVDAFramebuffer::vrrBootDefaults()
+{
+    static volatile SInt32 once;
+    if (!vrrAllowed() || !OSCompareAndSwap(0, 1, &once)) return;
+    gVrrPolicy = kNvrmVrrForce;
+    gVrrPace = kNvrmVrrBootPace;
+    gRgb10Swap = 1;
+}
+
+// The fastest rate at which this raster has an HDR10 timing that can also run at a variable rate.
+unsigned NVRMNVDAFramebuffer::vrrHdrRate(const IODetailedTimingInformationV2 &timing) const
+{
+    if (!hdrAllowed()) return 0;
+    unsigned best = 0;
+    for (unsigned i = 0; i < fNDT; i++) {
+        const auto &d = fDT[i];
+        if (d.dynamicRange != kIODynamicRangeHDR10 || d.horizontalActive != timing.horizontalActive ||
+            d.verticalActive != timing.verticalActive) continue;
+        const UInt64 vTotal = (UInt64)d.verticalActive + d.verticalBlanking;
+        const UInt64 total = ((UInt64)d.horizontalActive + d.horizontalBlanking) * vTotal;
+        const unsigned hz = total ? (unsigned)((d.pixelClock + total / 2) / total) : 0;
+        if (hz > best && nvrmVrrBlankExtension((unsigned)vTotal, hz, fVrrMinHz, fVrrMaxHz)) best = hz;
+    }
+    return best;
+}
+
+unsigned NVRMNVDAFramebuffer::vrrModeExtension() const
+{
+    const auto &t = fMode.timings;
+    if (!fVrrSupported || !fVrrMinHz || fDviModeValidation || !t.hTotal || !t.vTotal) return 0;
+    const uint64_t pixels = (uint64_t)t.hTotal * t.vTotal;
+    return nvrmVrrBlankExtension(t.vTotal, (unsigned)((t.pixelClockHz + pixels / 2) / pixels), fVrrMinHz, fVrrMaxHz);
+}
+
+uint64_t NVRMNVDAFramebuffer::vrrLongestPeriodAbs()
+{
+    uint64_t abs = 0;
+    if (fVrrMinHz) nanoseconds_to_absolutetime(1000000000ull / fVrrMinHz, &abs);
+    const uint64_t fixed = vblPeriodAbs();
+    return abs > fixed ? abs : fixed;
+}
+
+// What WindowServer asked for with the frame about to be presented. Only the state changes here; the flip that carries the
+// frame carries vrrEnabled with it (submitConfig), which is where NVKMS starts or stops the variable rate.
+IOReturn NVRMNVDAFramebuffer::noteVrrFrame(NVRMVrrFrame *frame)
+{
+    if (!frame || frame->version != NVRM_VRR_ABI_VERSION) return kIOReturnBadArgument;
+    // The hardware vblank is not needed: NVKMS has none for Turing, and WindowServer schedules from IOGraphics' interval.
+    const int blocked = (fModeSet ? 0 : 1) | (fSurActive || fSurBuilding ? 2 : 0) | (fHidden ? 4 : 0) | (fHeadSlept ? 8 : 0) |
+                        (fDpyLost ? 16 : 0) | (fStandby ? 32 : 0) | (vrrModeExtension() ? 0 : 64) |
+                        (requiresScanoutCopy() && (fScan30 || fScanWant30) && !directDesktop() ? 128 : 0);   // a copy never flips
+    gVrrBlocked = blocked;
+    if (frame->hasExtension) fVrrAsked = frame->maxExtension;
+    const bool on = nvrmVrrWanted(__atomic_load_n(&gVrrPolicy, __ATOMIC_RELAXED), blocked ? 0 : vrrModeExtension(), fVrrAsked);
+    frame->variable = on;
+    fVrrPipe = frame->head;
+    __atomic_store_n(&fVrrReport, on ? frame->report : nullptr, __ATOMIC_RELEASE);
+    if (on != fVrrOn) {
+        fVrrOn = on;
+        gVrrActive = on;
+        const SInt32 n = OSIncrementAtomic(&gVrrSwitches);
+        if (n < 20 || (n % 100) == 0)
+            FBLOG("variable refresh %s on head %u (#%d): asked for up to %llu extra lines, range %u-%u Hz, policy %d",
+                  on ? "ON" : "off", fHead, (int)n + 1, fVrrAsked, fVrrMinHz, fVrrMaxHz, gVrrPolicy);
+    }
+    return kIOReturnSuccess;
+}
+
+// Runs on every tick of the vblank timer, the only writer besides IOGraphics' own mode set.
+void NVRMNVDAFramebuffer::paceVrr()
+{
+    static_assert(offsetof(StdFBShmem_t, vblDelta) == 0x48, "IOGraphics keeps the vblank interval here");
+    StdFBShmem_t *shared = priv;
+    if (!shared) return;
+    const int divider = fVrrOn && fOwnsHead ? __atomic_load_n(&gVrrPace, __ATOMIC_RELAXED) : 0;
+    if (divider < 2 && !fVrrWrittenInterval) return;
+    auto *interval = reinterpret_cast<unsigned long long *>(&shared->vblDelta);
+    const unsigned long long current = __atomic_load_n(interval, __ATOMIC_RELAXED);
+    const unsigned long long next = nvrmVrrInterval(current, divider, &fVrrOwnInterval, &fVrrWrittenInterval);
+    if (next != current) __atomic_store_n(interval, next, __ATOMIC_RELAXED);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(next, &ns);
+    gVrrIntervalUs = (int)(ns / 1000);
+}
+
+void NVRMNVDAFramebuffer::reportVrrFrame(uint64_t vblank)
+{
+    const NVRMVrrReport report = __atomic_load_n(&fVrrReport, __ATOMIC_ACQUIRE);
+    if (!report || !fVrrOn || !vblank) return;
+    const auto &t = fMode.timings;
+    unsigned long long activeNs = 0, shortNs = 0, longNs = 0;
+    if (!nvrmVrrWindow(t.pixelClockHz, t.hTotal, t.vTotal, t.vVisible, fVrrMinHz, &activeNs, &shortNs, &longNs)) return;
+    uint64_t active = 0, shortest = 0, longest = 0;
+    nanoseconds_to_absolutetime(activeNs, &active);
+    nanoseconds_to_absolutetime(shortNs, &shortest);
+    nanoseconds_to_absolutetime(longNs, &longest);
+    if (vblank <= active) return;
+    const NVRMVrrStamp stamp = {vblank - active, vblank - active + shortest, vblank - active + longest, 0, 0};
+    report(fVrrPipe, &stamp);
+}
+
 IOReturn NVRMNVDAFramebuffer::setVrr(bool on)
 {
     NVRMDisplayGate display;
@@ -8124,6 +8299,7 @@ IOReturn NVRMNVDAFramebuffer::setVrr(bool on)
     NVRMHeadGate primary(startLock(), primaryGate(), true);
     if (!primary.valid() || OSAddAtomic(0, &fStopping)) return kIOReturnNotReady;
     if (!fVrrSupported || !fVrrMinHz || fDviModeValidation || fDpyLost) return kIOReturnUnsupported;
+    fVrrAsked = on ? vrrModeExtension() : 0;   // the next frame must not undo it
     if (on == fVrrOn) return kIOReturnSuccess;
     if (!rmGpuReady() || fHeadSlept || !fModeSet || !fSurf || fConsoleAperture) {
         fVrrOn = on;

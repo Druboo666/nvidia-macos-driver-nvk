@@ -22,6 +22,8 @@ CHECKS = (
     "test_fb_hotplug_poll.py",
     "test_fb_timing_budget.py",
     "test_fb_vrr.py",
+    "test_vrr_present.py",
+    "test_fb_rgb10_swap.py",
     "test_fb_rot_scale.py",
     "test_fb_scaler_limit.py",
     "test_fb_hdr.py",
@@ -51,8 +53,8 @@ WITH_TREE = {"test_dvi_modes.py", "test_modeset_vblank_restore.py"}
 
 
 def preflight(tools, tree):
-    if len(CHECKS) != 37 or len(set(CHECKS)) != len(CHECKS):
-        raise ValueError("Expected 37 distinct display checks")
+    if len(CHECKS) != 39 or len(set(CHECKS)) != len(CHECKS):
+        raise ValueError("Expected 39 distinct display checks")
     absent = [name for name in CHECKS if not (tools / name).is_file()]
     if absent:
         raise ValueError("Missing display checks " + ", ".join(absent))
@@ -70,7 +72,7 @@ def preflight(tools, tree):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run all 37 offline NVRMFB display checks with no exclusions.")
+    parser = argparse.ArgumentParser(description="Run all 39 offline NVRMFB display checks with no exclusions.")
     parser.add_argument("--ogkm", type=Path, required=True, help="Pristine open-gpu-kernel-modules 620.70.06 tree")
     tree = parser.parse_args().ogkm.resolve()
     preflight(TOOLS, tree)
