@@ -109,6 +109,153 @@
              zink_bo_unlock_mem(real);
              p_atomic_dec(&real->u.real.map_count);
              return NULL;
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -5986,7 +5986,84 @@
+    free(shader->precompile.bindings);
+    ralloc_free(shader);
+ }
++
++static simple_mtx_t shader_release_lock = SIMPLE_MTX_INITIALIZER;
++
++static const mesa_shader_stage shader_release_order[] = {
++   MESA_SHADER_GEOMETRY,
++   MESA_SHADER_TESS_CTRL,
++   MESA_SHADER_FRAGMENT,
++   MESA_SHADER_TESS_EVAL,
++   MESA_SHADER_VERTEX,
++   MESA_SHADER_TASK,
++   MESA_SHADER_MESH,
++};
+ 
++static unsigned
++release_program_shaders(struct zink_gfx_program *prog)
++{
++   unsigned released = 0;
++   simple_mtx_assert_locked(&shader_release_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(shader_release_order); i++) {
++      mesa_shader_stage stage = shader_release_order[i];
++      struct zink_shader *shader = prog->shaders[stage];
++      if (!shader)
++         continue;
++      simple_mtx_lock(&shader->lock);
++      struct set_entry *entry = _mesa_set_search(shader->programs, prog);
++      if (entry)
++         _mesa_set_remove(shader->programs, entry);
++      simple_mtx_unlock(&shader->lock);
++      if (!entry)
++         continue;
++      prog->shaders[stage] = NULL;
++      prog->stages_remaining &= ~BITFIELD_BIT(stage);
++      released++;
++   }
++   return released;
++}
++
++static struct zink_gfx_lib_cache *
++pop_pipeline_libs(struct zink_shader *shader)
++{
++   struct zink_gfx_lib_cache *libs = NULL;
++   simple_mtx_lock(&shader->lock);
++   if (util_dynarray_contains(&shader->pipeline_libs, struct zink_gfx_lib_cache*))
++      libs = util_dynarray_pop(&shader->pipeline_libs, struct zink_gfx_lib_cache*);
++   simple_mtx_unlock(&shader->lock);
++   return libs;
++}
++
++static unsigned
++release_lib_cache_shaders(struct zink_gfx_lib_cache *libs, struct zink_shader *freed)
++{
++   unsigned released = 0;
++   simple_mtx_lock(&shader_release_lock);
++   libs->stages_released |= BITFIELD_BIT(freed->info.stage);
++   for (unsigned i = 0; i < ARRAY_SIZE(shader_release_order); i++) {
++      mesa_shader_stage stage = shader_release_order[i];
++      if (!(libs->stages_present & ~libs->stages_released & BITFIELD_BIT(stage)))
++         continue;
++      struct zink_shader *shader = libs->shaders[stage];
++      bool found = false;
++      simple_mtx_lock(&shader->lock);
++      util_dynarray_foreach(&shader->pipeline_libs, struct zink_gfx_lib_cache*, entry) {
++         if (*entry == libs) {
++            *entry = util_dynarray_pop(&shader->pipeline_libs, struct zink_gfx_lib_cache*);
++            found = true;
++            break;
++         }
++      }
++      simple_mtx_unlock(&shader->lock);
++      if (!found)
++         continue;
++      libs->stages_released |= BITFIELD_BIT(stage);
++      released++;
++   }
++   simple_mtx_unlock(&shader_release_lock);
++   return released;
++}
++
+ static bool
+ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
+ {
+@@ -6020,18 +6097,20 @@
+       _mesa_hash_table_remove(ht, he);
+       prog->base.removed = true;
+       simple_mtx_unlock(lock);
++   }
++   for (int i = 0; i < ARRAY_SIZE(prog->pipelines); ++i) {
++      hash_table_foreach(&prog->pipelines[i], table_entry) {
++         struct zink_gfx_pipeline_cache_entry *pc_entry = table_entry->data;
+ 
+-      for (int i = 0; i < ARRAY_SIZE(prog->pipelines); ++i) {
+-         hash_table_foreach(&prog->pipelines[i], table_entry) {
+-            struct zink_gfx_pipeline_cache_entry *pc_entry = table_entry->data;
+-
+-            util_queue_fence_wait(&pc_entry->fence);
+-         }
++         util_queue_fence_wait(&pc_entry->fence);
+       }
+    }
++   unsigned released = 0;
++   simple_mtx_lock(&shader_release_lock);
+    if (stage == MESA_SHADER_FRAGMENT || !shader->non_fs.is_generated) {
+       prog->shaders[stage] = NULL;
+       prog->stages_remaining &= ~BITFIELD_BIT(stage);
++      released = release_program_shaders(prog);
+    }
+    /* only remove generated tcs during parent tes destruction */
+    if (stage == MESA_SHADER_TESS_EVAL && shader->non_fs.generated_tcs)
+@@ -6041,6 +6120,11 @@
+       prog->shaders[MESA_SHADER_GEOMETRY]->non_fs.parent == shader) {
+       prog->shaders[MESA_SHADER_GEOMETRY] = NULL;
+    }
++   simple_mtx_unlock(&shader_release_lock);
++   while (released--) {
++      struct zink_gfx_program *extra = prog;
++      zink_gfx_program_reference(screen, &extra, NULL);
++   }
+    zink_gfx_program_reference(screen, &prog, NULL);
+    return true;
+ }
+@@ -6054,8 +6138,8 @@
+    /* if the shader is still precompiling, the program set must be pruned under lock */
+    while (gfx_shader_prune(screen, shader));
+ 
+-   while (util_dynarray_contains(&shader->pipeline_libs, struct zink_gfx_lib_cache*)) {
+-      struct zink_gfx_lib_cache *libs = util_dynarray_pop(&shader->pipeline_libs, struct zink_gfx_lib_cache*);
++   struct zink_gfx_lib_cache *libs;
++   while ((libs = pop_pipeline_libs(shader))) {
+       if (!libs->removed) {
+          libs->removed = true;
+          if (libs->stages_present & BITFIELD_BIT(MESA_SHADER_MESH)) {
+@@ -6070,6 +6154,9 @@
+             simple_mtx_unlock(&screen->pipeline_libs_lock[idx]);
+          }
+       }
++      unsigned released = release_lib_cache_shaders(libs, shader);
++      while (released--)
++         zink_gfx_lib_cache_unref(screen, libs);
+       zink_gfx_lib_cache_unref(screen, libs);
+    }
+    if (shader->info.stage == MESA_SHADER_TESS_EVAL &&
 --- a/src/gallium/drivers/zink/zink_context.c
 +++ b/src/gallium/drivers/zink/zink_context.c
 @@ -6335,6 +6335,9 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
@@ -121,6 +268,22 @@
                                                          .parse_renderpass_info = screen->driver_workarounds.track_renderpasses,
                                                          .dsa_parse = zink_tc_parse_dsa,
                                                          .fs_parse = zink_tc_parse_fs,
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -1745,6 +1745,13 @@
+    
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->dd.old_push_dsl); i++)
+       VKSCR(DestroyDescriptorSetLayout)(screen->dev, ctx->dd.old_push_dsl[i], NULL);
++
++   simple_mtx_lock(&screen->ralloc_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->dd.push_dsl); i++) {
++      ralloc_free(ctx->dd.push_dsl[i]);
++      ralloc_free(ctx->dd.push_layout_keys[i]);
++   }
++   simple_mtx_unlock(&screen->ralloc_lock);
+ }
+ 
+ /* called on screen creation */
 --- a/src/gallium/drivers/zink/zink_instance.py
 +++ b/src/gallium/drivers/zink/zink_instance.py
 @@ -81,7 +81,7 @@ header_code = """
@@ -141,6 +304,43 @@
     ici.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
  #endif
     ici.pApplicationInfo = &ai;
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -2010,6 +2010,17 @@
+       ctx->is_generated_gs_bound = false;
+    }
+ 
++   if (stage < MESA_SHADER_COMPUTE && ctx->gfx_stages[stage] != shader) {
++      if (ctx->curr_program)
++         ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
++      ctx->curr_program = NULL;
++   }
++   if ((stage == MESA_SHADER_FRAGMENT || stage > MESA_SHADER_COMPUTE) && ctx->gfx_stages[stage] != shader) {
++      if (ctx->mesh_program)
++         ctx->gfx_pipeline_state.mesh_final_hash ^= ctx->mesh_program->last_variant_hash;
++      ctx->mesh_program = NULL;
++   }
++
+    ctx->gfx_stages[stage] = shader;
+    if (stage < MESA_SHADER_COMPUTE)
+       ctx->gfx_dirty = ctx->gfx_stages[MESA_SHADER_FRAGMENT] && ctx->gfx_stages[MESA_SHADER_VERTEX];
+@@ -2028,16 +2039,6 @@
+       if (shader->info.uses_bindless)
+          zink_descriptors_init_bindless(ctx);
+    } else {
+-      if (stage < MESA_SHADER_COMPUTE) {
+-         if (ctx->curr_program)
+-            ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
+-         ctx->curr_program = NULL;
+-      }
+-      if (stage == MESA_SHADER_FRAGMENT || stage > MESA_SHADER_COMPUTE) {
+-         if (ctx->mesh_program)
+-            ctx->gfx_pipeline_state.mesh_final_hash ^= ctx->mesh_program->last_variant_hash;
+-         ctx->mesh_program = NULL;
+-      }
+       ctx->shader_stages &= ~BITFIELD_BIT(stage);
+    }
+    /* avoid potential overdraw conflicts */
 --- a/src/gallium/drivers/zink/zink_resource.c
 +++ b/src/gallium/drivers/zink/zink_resource.c
 @@ -60,7 +60,7 @@
@@ -278,7 +478,15 @@
        /* db descriptor mode is known to be broken on IMG proprietary drivers */
 --- a/src/gallium/drivers/zink/zink_types.h
 +++ b/src/gallium/drivers/zink/zink_types.h
-@@ -1328,6 +1328,11 @@ struct zink_resource_object {
+@@ -1163,6 +1163,7 @@
+    unsigned refcount;
+    bool removed; //once removed from cache
+    uint8_t stages_present;
++   uint8_t stages_released;
+ 
+    simple_mtx_t lock;
+    struct set libs; //zink_gfx_library_key -> VkPipeline
+@@ -1328,6 +1329,11 @@
  /* "gfx" includes mesh here */
  struct zink_resource {
     struct threaded_resource base;
