@@ -40,8 +40,27 @@ static NVMTLCommandBuffer *nvmtl_dlss_recording_cb(id commandBuffer) {
     }
     return nil;
 }
+@interface NVMTLDLSSFeatureOwner : NSObject { @package void *_feature; } @end
+@implementation NVMTLDLSSFeatureOwner
+- (void)dealloc {
+    void *feature = _feature;
+    if (!feature) return;
+    static dispatch_queue_t releases; static dispatch_once_t once;
+    dispatch_once(&once, ^{ releases = dispatch_queue_create("com.nullmoth.dlss-release", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(releases, ^{ nvmtl_dlss_feature_release(feature); });
+}
+@end
+static void nvmtl_dlss_own_feature(NVMTLCommandBuffer *cb, NVMTLDLSSFeatureOwner *__strong *owner, void *feature) {
+    if (!feature) return;
+    if (!*owner || (*owner)->_feature != feature) {
+        NVMTLDLSSFeatureOwner *made = [NVMTLDLSSFeatureOwner new];
+        made->_feature = feature;
+        *owner = made;
+    }
+    nvmtl_retain_resource(cb, *owner);
+}
 @interface NVMTLDLSSScaler : NSObject <MTLFXTemporalScaler> {
-    void *_feature;   // nvmtl_dlss_feature, made on the first encode
+    NVMTLDLSSFeatureOwner *_featureOwner;
     BOOL _hdr, _mvLowRes, _mvJittered, _autoExposure;
     NSUInteger _inW, _inH, _outW, _outH;
     MTLPixelFormat _fmtColor, _fmtDepth, _fmtMotion, _fmtReactive, _fmtOutput;
@@ -139,7 +158,11 @@ static NVMTLTexture *nvmtl_dlss_tex(id<MTLTexture> t) { return [(id)t isKindOfCl
     a.depth_x = (uint32_t)_depthContentOffsetX; a.depth_y = (uint32_t)_depthContentOffsetY;
     a.motion_x = (uint32_t)_motionContentOffsetX; a.motion_y = (uint32_t)_motionContentOffsetY;
     int rc;
-    @synchronized (self) { rc = nvmtl_vk_cmd_dlss(&cb->_c, &_feature, &a); }
+    @synchronized (self) {
+        void *feature = _featureOwner ? _featureOwner->_feature : NULL;
+        rc = nvmtl_vk_cmd_dlss(&cb->_c, &feature, &a);
+        nvmtl_dlss_own_feature(cb, &_featureOwner, feature);
+    }
     if (rc) { nvlog("dlss: upscale was not recorded (output left as it was)"); return; }
     nvmtl_retain_resource(cb, color); nvmtl_retain_resource(cb, depth); nvmtl_retain_resource(cb, motion); nvmtl_retain_resource(cb, out);
     if (expo && !_autoExposure) nvmtl_retain_resource(cb, expo);
@@ -184,7 +207,7 @@ static id nvmtl_mfx_dlss_make(id descriptor, id device) {
 // Not mapped (logged once): denoiseStrengthMaskTexture and transparencyOverlayTexture (NGX takes a transparency layer as
 // separate colour, opacity and motion textures), the fence, and motion vectors that include jitter.
 @interface NVMTLDLSSDenoisedScaler : NSObject <MTLFXTemporalDenoisedScaler> {
-    void *_feature;   // nvmtl_dlss_rr_feature, made on the first encode
+    NVMTLDLSSFeatureOwner *_featureOwner;
     BOOL _hdr, _autoExposure, _reactiveEnabled, _hitEnabled, _notedUnmapped;
     NSUInteger _inW, _inH, _outW, _outH;
     MTLPixelFormat _fmt[12];
@@ -289,7 +312,11 @@ static void nvmtl_rr_matrix(float out[16], simd_float4x4 m) {
     a.jitter_x = _jitterOffsetX; a.jitter_y = _jitterOffsetY; a.mv_scale_x = _motionVectorScaleX; a.mv_scale_y = _motionVectorScaleY;
     a.pre_exposure = _preExposure; a.reset = _shouldResetHistory;
     int rc;
-    @synchronized (self) { rc = nvmtl_vk_cmd_dlss_rr(&cb->_c, &_feature, &a); }
+    @synchronized (self) {
+        void *feature = _featureOwner ? _featureOwner->_feature : NULL;
+        rc = nvmtl_vk_cmd_dlss_rr(&cb->_c, &feature, &a);
+        nvmtl_dlss_own_feature(cb, &_featureOwner, feature);
+    }
     if (rc) { nvlog("dlss: RR: denoise was not recorded (output left as it was)"); return; }
     NVMTLTexture *all[] = { color, depth, motion, out, diff, spec, nrm, rgh };
     for (size_t k = 0; k < sizeof all / sizeof all[0]; k++) nvmtl_retain_resource(cb, all[k]);
@@ -337,7 +364,7 @@ static id nvmtl_mfx_dlss_rr_make(id descriptor, id device) {
 // descriptor leaves at 0 is read from the scaler, and when the interpolator's motionTexture is missing or is the depth
 // texture, the scaler's own motionTexture and motionVectorScale (the ones it was last encoded with) are used instead.
 @interface NVMTLDLSSFrameInterpolator : NSObject <MTLFXFrameInterpolator> {
-    void *_feature;
+    NVMTLDLSSFeatureOwner *_featureOwner;
     id<MTLFXFrameInterpolatableScaler> _scaler;
     NSUInteger _inW, _inH, _outW, _outH;
     MTLPixelFormat _fmtColor, _fmtDepth, _fmtMotion, _fmtOutput, _fmtUI;
@@ -407,7 +434,11 @@ static void nvmtl_fg_copy(float out[16], simd_float4x4 m) { for (int c = 0; c < 
 - (int)evaluate:(NVMTLCommandBuffer *)cb args:(nvmtl_vk_dlss_fg_args)a color:(NVMTLTexture *)color reset:(BOOL)reset {
     a.color = [color nvi]; a.color_view = [color nvview]; a.reset = reset;
     int rc;
-    @synchronized (self) { rc = nvmtl_vk_cmd_dlss_fg(&cb->_c, &_feature, &a); }
+    @synchronized (self) {
+        void *feature = _featureOwner ? _featureOwner->_feature : NULL;
+        rc = nvmtl_vk_cmd_dlss_fg(&cb->_c, &feature, &a);
+        nvmtl_dlss_own_feature(cb, &_featureOwner, feature);
+    }
     return rc;
 }
 

@@ -85,14 +85,18 @@ typedef unsigned (*alloc_fn)(ngxp **);
 typedef unsigned (*create_fn)(void *dev, void *cmd, int node, ngxp *params, void **handle);
 typedef unsigned (*eval_fn)(void *cmd, void *handle, ngxp *params, void *cb);
 static alloc_fn g_alloc; static create_fn g_create; static eval_fn g_eval;
+typedef unsigned (*release_fn)(void *handle);
+typedef unsigned (*destroy_fn)(ngxp *params);
+static release_fn g_release; static destroy_fn g_destroy;
 
 /* NVSDK_NGX_Resource_VK: view, image, subresource range, format, size, then type (0 = image view) and read-write. */
 typedef struct { VkImageView view; VkImage image; VkImageSubresourceRange range; VkFormat format; unsigned w, h; } ngx_image_vk;
 typedef struct { ngx_image_vk image; int type; bool rw; } ngx_res_vk;
 
-struct nvmtl_dlss_feature { void *handle; ngxp *eval; nvmtl_dlss_cfg cfg; };
-struct nvmtl_dlss_fg_feature { void *handle; ngxp *eval; nvmtl_dlss_fg_cfg cfg; float clip_to_prev[16], prev_to_clip[16], view_to_clip[16]; };
-struct nvmtl_dlss_rr_feature { void *handle; ngxp *eval; nvmtl_dlss_rr_cfg cfg; float world_to_view[16], view_to_clip[16]; };
+typedef struct { void *handle; ngxp *eval, *create; } feature_objects;
+struct nvmtl_dlss_feature { feature_objects core; nvmtl_dlss_cfg cfg; };
+struct nvmtl_dlss_fg_feature { feature_objects core; nvmtl_dlss_fg_cfg cfg; float clip_to_prev[16], prev_to_clip[16], view_to_clip[16]; };
+struct nvmtl_dlss_rr_feature { feature_objects core; nvmtl_dlss_rr_cfg cfg; float world_to_view[16], view_to_clip[16]; };
 
 /* ---- the files ---------------------------------------------------------------------------------------------- */
 static int is_dir(const char *p) { struct stat s; return stat(p, &s) == 0 && S_ISDIR(s.st_mode); }
@@ -341,6 +345,9 @@ static int init_locked(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_v
     g_alloc = elfhost_sym(g_core, "NVSDK_NGX_VULKAN_AllocateParameters");
     g_create = elfhost_sym(g_core, "NVSDK_NGX_VULKAN_CreateFeature1");
     g_eval = elfhost_sym(g_core, "NVSDK_NGX_VULKAN_EvaluateFeature");
+    g_release = elfhost_sym(g_core, "NVSDK_NGX_VULKAN_ReleaseFeature");
+    g_destroy = elfhost_sym(g_core, "NVSDK_NGX_VULKAN_DestroyParameters");
+    if (!g_release || !g_destroy) nvlog("dlss: the NGX core has no release entry points - features are kept until the process ends");
     if (!init2 || !caps_fn || !g_alloc || !g_create || !g_eval) return fail("NGX core lacks an expected entry point");
     static wchar_t wpath[1024]; mbstowcs(wpath, NVMTL_DLSS_SNIPPET_DIR, 1023); static const wchar_t *paths[1] = { wpath };
     struct { const wchar_t *const *p; unsigned n; void *in; void (*cb)(const char *, int, int); int lvl; bool off; } info = { paths, 1, NULL, ngx_log, 1, 0 };
@@ -423,15 +430,16 @@ static nvmtl_dlss_feature *create_impl(VkCommandBuffer cmd, const nvmtl_dlss_cfg
     if (rc != 1 || !handle) { nvlog("dlss: CreateFeature1 returned 0x%08x", rc); goto bad; }
     g_alloc(&ev);
     if (!ev) { nvlog("dlss: AllocateParameters (evaluate) gave nothing"); goto bad; }
-    f->handle = handle; f->eval = ev; f->cfg = *cfg;
+    f->core = (feature_objects){ handle, ev, prm }; f->cfg = *cfg;
     pthread_mutex_unlock(&g_lock);
     nvlog("dlss: feature %ux%u -> %ux%u, quality %d, hdr %d, mv %s%s, depth %s, exposure %s", cfg->in_w, cfg->in_h, cfg->out_w, cfg->out_h,
           quality, cfg->hdr, cfg->mv_lowres ? "input-res" : "output-res", cfg->mv_jittered ? "+jitter" : "",
           cfg->depth_inverted ? "inverted" : "normal", cfg->auto_exposure ? "auto" : "texture");
     return f;
 bad:
+    if (prm && !handle && g_destroy) g_destroy(prm);
     pthread_mutex_unlock(&g_lock);
-    free(f);   /* the parameter objects and any half-made feature belong to the core and are not released here */
+    free(f);   /* a half-made feature belongs to the core and is not released here */
     return NULL;
 }
 const nvmtl_dlss_cfg *nvmtl_dlss_feature_cfg(const nvmtl_dlss_feature *f) { return &f->cfg; }
@@ -446,7 +454,7 @@ static int eval_impl(VkCommandBuffer cmd, nvmtl_dlss_feature *f, const nvmtl_dls
     if (g_state != 1 || !f || !cmd || !e) return -1;
     ngx_res_vk color, depth, motion, out, expo, react;
     fill(&color, &e->color, false); fill(&depth, &e->depth, false); fill(&motion, &e->motion, false); fill(&out, &e->output, true);
-    ngxp *p = f->eval;
+    ngxp *p = f->core.eval;
     pthread_mutex_lock(&g_lock);
     P_SETP(p, "Color", &color); P_SETP(p, "Output", &out); P_SETP(p, "Depth", &depth); P_SETP(p, "MotionVectors", &motion);
     if (e->exposure) { fill(&expo, e->exposure, false); P_SETP(p, "ExposureTexture", &expo); } else P_SETP(p, "ExposureTexture", NULL);
@@ -459,7 +467,7 @@ static int eval_impl(VkCommandBuffer cmd, nvmtl_dlss_feature *f, const nvmtl_dls
     P_SETUI(p, "DLSS.Input.Color.Subrect.Base.X", e->color_x); P_SETUI(p, "DLSS.Input.Color.Subrect.Base.Y", e->color_y);
     P_SETUI(p, "DLSS.Input.Depth.Subrect.Base.X", e->depth_x); P_SETUI(p, "DLSS.Input.Depth.Subrect.Base.Y", e->depth_y);
     P_SETUI(p, "DLSS.Input.MV.Subrect.Base.X", e->motion_x); P_SETUI(p, "DLSS.Input.MV.Subrect.Base.Y", e->motion_y);
-    unsigned rc = g_eval(cmd, f->handle, p, NULL);
+    unsigned rc = g_eval(cmd, f->core.handle, p, NULL);
     pthread_mutex_unlock(&g_lock);
     if (rc != 1) { nvlog("dlss: EvaluateFeature returned 0x%08x", rc); return -1; }
     return 0;
@@ -513,12 +521,13 @@ static nvmtl_dlss_rr_feature *rr_create_impl(VkCommandBuffer cmd, const nvmtl_dl
     if (rc != 1 || !handle) { nvlog("dlss: RR CreateFeature1 returned 0x%08x (feature id %d)", rc, rr_feature_id()); goto bad; }
     g_alloc(&ev);
     if (!ev) { nvlog("dlss: RR AllocateParameters (evaluate) gave nothing"); goto bad; }
-    f->handle = handle; f->eval = ev; f->cfg = *cfg;
+    f->core = (feature_objects){ handle, ev, prm }; f->cfg = *cfg;
     pthread_mutex_unlock(&g_lock);
     nvlog("dlss: RR feature %ux%u -> %ux%u, quality %d, hdr %d, depth %s, exposure %s", cfg->in_w, cfg->in_h, cfg->out_w, cfg->out_h,
           quality, cfg->hdr, cfg->depth_inverted ? "inverted" : "normal", cfg->auto_exposure ? "auto" : "texture");
     return f;
 bad:
+    if (prm && !handle && g_destroy) g_destroy(prm);
     pthread_mutex_unlock(&g_lock);
     free(f);
     return NULL;
@@ -531,7 +540,7 @@ static int rr_eval_impl(VkCommandBuffer cmd, nvmtl_dlss_rr_feature *f, const nvm
     fill(&color, &e->color, false); fill(&depth, &e->depth, false); fill(&motion, &e->motion, false); fill(&out, &e->output, true);
     fill(&diff, &e->diffuse_albedo, false); fill(&spec, &e->specular_albedo, false); fill(&nrm, &e->normals, false);
     fill(&rgh, &e->roughness, false);
-    ngxp *p = f->eval;
+    ngxp *p = f->core.eval;
     pthread_mutex_lock(&g_lock);
     P_SETP(p, "Color", &color); P_SETP(p, "Output", &out); P_SETP(p, "Depth", &depth); P_SETP(p, "MotionVectors", &motion);
     P_SETP(p, "DLSS.Input.DiffuseAlbedo", &diff); P_SETP(p, "DLSS.Input.SpecularAlbedo", &spec);
@@ -548,7 +557,7 @@ static int rr_eval_impl(VkCommandBuffer cmd, nvmtl_dlss_rr_feature *f, const nvm
     P_SETF(p, "DLSS.Pre.Exposure", e->pre_exposure > 0 ? e->pre_exposure : 1.0f); P_SETF(p, "DLSS.Exposure.Scale", 1.0f);
     P_SETI(p, "Reset", e->reset ? 1 : 0);
     P_SETUI(p, "DLSS.Render.Subrect.Dimensions.Width", e->render_w); P_SETUI(p, "DLSS.Render.Subrect.Dimensions.Height", e->render_h);
-    const unsigned rc = g_eval(cmd, f->handle, p, NULL);
+    const unsigned rc = g_eval(cmd, f->core.handle, p, NULL);
     pthread_mutex_unlock(&g_lock);
     if (rc != 1) { nvlog("dlss: RR EvaluateFeature returned 0x%08x", rc); return -1; }
     return 0;
@@ -593,12 +602,13 @@ static nvmtl_dlss_fg_feature *fg_create_impl(VkCommandBuffer cmd, const nvmtl_dl
     }
     g_alloc(&ev);
     if (!ev) { nvlog("dlss: FG AllocateParameters (evaluate) gave nothing"); goto bad; }
-    f->handle = handle; f->eval = ev; f->cfg = *cfg;
+    f->core = (feature_objects){ handle, ev, prm }; f->cfg = *cfg;
     pthread_mutex_unlock(&g_lock);
     nvlog("dlss: FG feature %ux%u (depth/motion %ux%u), format %u, hdr %d, depth %s", cfg->out_w, cfg->out_h, cfg->in_w, cfg->in_h,
           cfg->color_format, cfg->hdr, cfg->depth_inverted ? "inverted" : "normal");
     return f;
 bad:
+    if (prm && !handle && g_destroy) g_destroy(prm);
     pthread_mutex_unlock(&g_lock);
     free(f);
     return NULL;
@@ -609,7 +619,7 @@ static int fg_eval_impl(VkCommandBuffer cmd, nvmtl_dlss_fg_feature *f, const nvm
     if (!nvmtl_dlss_fg_ready() || !f || !cmd || !e) return -1;
     ngx_res_vk color, depth, motion, out, ui;
     fill(&color, &e->color, false); fill(&depth, &e->depth, false); fill(&motion, &e->motion, false); fill(&out, &e->output, true);
-    ngxp *p = f->eval;
+    ngxp *p = f->core.eval;
     pthread_mutex_lock(&g_lock);
     P_SETP(p, "DLSSG.Backbuffer", &color); P_SETP(p, "DLSSG.Depth", &depth); P_SETP(p, "DLSSG.MVecs", &motion);
     P_SETP(p, "DLSSG.OutputInterpolated", &out);
@@ -634,10 +644,21 @@ static int fg_eval_impl(VkCommandBuffer cmd, nvmtl_dlss_fg_feature *f, const nvm
     P_SETI(p, "DLSSG.OrthoProjection", 0); P_SETI(p, "DLSSG.MvecJittered", 0); P_SETI(p, "DLSSG.MvecDilated", 0);
     P_SETUI(p, "DLSSG.BackbufferFrameID", e->frame_id);
     P_SETUI(p, "DLSSG.MultiFrameIndex", e->multi_index); P_SETUI(p, "DLSSG.MultiFrameCount", e->multi_count);
-    const unsigned rc = g_eval(cmd, f->handle, p, NULL);
+    const unsigned rc = g_eval(cmd, f->core.handle, p, NULL);
     pthread_mutex_unlock(&g_lock);
     if (rc != 1) { nvlog("dlss: FG EvaluateFeature returned 0x%08x", rc); return -1; }
     return 0;
+}
+
+static void release_impl(feature_objects *core)
+{
+    if (!g_release || !g_destroy) return;
+    pthread_mutex_lock(&g_lock);
+    const unsigned rc = g_release(core->handle);
+    if (rc == 1) { g_destroy(core->eval); g_destroy(core->create); }
+    pthread_mutex_unlock(&g_lock);
+    if (rc != 1) { nvlog("dlss: ReleaseFeature returned 0x%08x - the feature is kept", rc); return; }
+    free(core);
 }
 
 /* ---- the worker thread -------------------------------------------------------------------------------------- */
@@ -718,6 +739,12 @@ int nvmtl_dlss_evaluate(VkCommandBuffer cmd, nvmtl_dlss_feature *f, const nvmtl_
 {
     eval_job j = { cmd, f, e, -1 };
     return run_on_worker(eval_run, &j) ? -1 : j.r;
+}
+
+static void release_run(void *core) { release_impl(core); }
+void nvmtl_dlss_feature_release(void *feature)
+{
+    if (feature) run_on_worker(release_run, feature);
 }
 
 /* Local check of the worker (no NGX needed): a job runs on a different thread, which has far more than the 512 KB an

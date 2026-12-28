@@ -14962,7 +14962,7 @@ int nvmtl_vk_cmd_dlss(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_args *a
                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     nvmtl_dlss_feature *f = (nvmtl_dlss_feature *)*feature;
     if (f && memcmp(nvmtl_dlss_feature_cfg(f), &want, sizeof want)) {
-        nvlog("dlss: scaler settings changed - making a new feature (the old one is kept until the process ends)");
+        nvlog("dlss: scaler settings changed - making a new feature");
         f = NULL;
     }
     if (!f) {
@@ -15020,7 +15020,7 @@ int nvmtl_vk_cmd_dlss_rr(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_rr_a
                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     nvmtl_dlss_rr_feature *f = (nvmtl_dlss_rr_feature *)*feature;
     if (f && memcmp(nvmtl_dlss_rr_feature_cfg(f), &want, sizeof want)) {
-        nvlog("dlss: denoised scaler settings changed - making a new RR feature (the old one is kept until the process ends)");
+        nvlog("dlss: denoised scaler settings changed - making a new RR feature");
         f = NULL;
     }
     if (!f) {
@@ -15071,7 +15071,7 @@ int nvmtl_vk_cmd_dlss_fg(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_fg_a
                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     nvmtl_dlss_fg_feature *f = (nvmtl_dlss_fg_feature *)*feature;
     if (f && memcmp(nvmtl_dlss_fg_feature_cfg(f), &want, sizeof want)) {
-        nvlog("dlss: frame interpolator settings changed - making a new FG feature (the old one is kept until the process ends)");
+        nvlog("dlss: frame interpolator settings changed - making a new FG feature");
         f = NULL;
     }
     if (!f) {

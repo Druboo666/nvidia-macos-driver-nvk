@@ -130,5 +130,7 @@ typedef struct {
 /* Record one evaluation into cmd; images must be in VK_IMAGE_LAYOUT_GENERAL. 0 on success. */
 int nvmtl_dlss_fg_evaluate(VkCommandBuffer cmd, nvmtl_dlss_fg_feature *f, const nvmtl_dlss_fg_eval *e);
 
+void nvmtl_dlss_feature_release(void *feature);
+
 /* Local check of the worker thread every call above runs on (stack size, one thread, environment kept). 0 = pass. */
 int nvmtl_dlss_selftest(void);
