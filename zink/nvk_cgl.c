@@ -26,6 +26,12 @@ struct native_cleanup {
    IOSurfaceRef surfaces[2];
    struct native_cleanup *next;
 };
+struct deferred_delete {
+   struct deferred_delete *next;
+   size_t entry;
+   GLsizei count;
+   GLuint names[];
+};
 struct nvk_cgl_bridge {
    CGLContextObj context;
    void *engine;
@@ -55,6 +61,8 @@ struct nvk_cgl_bridge {
    unsigned pending_width, pending_height;
    GLint native_x, native_y;
    struct native_cleanup *cleanup_reserve;
+   struct deferred_delete *deferred_deletes;
+   atomic_bool deletes_pending;
    void **integer_original, **integer_zink;
    const GLubyte **api_extensions;
    char *api_extension_string;
@@ -121,6 +129,59 @@ static void *original_noncurrent(void *engine, CGLContextObj current, size_t off
       }
    pthread_mutex_unlock(&bridges_lock);
    return proc == (void *)1 ? NULL : proc;
+}
+
+static bool delete_noncurrent(void *engine, CGLContextObj current, size_t entry,
+                              GLsizei count, const GLuint *names)
+{
+   if ((current && *(void **)current == engine) || count <= 0 || !names) return false;
+   struct deferred_delete *item = malloc(sizeof(*item) + (size_t)count * sizeof(*names));
+   if (!item) return false;
+   item->entry = entry; item->count = count;
+   memcpy(item->names, names, (size_t)count * sizeof(*names));
+   pthread_mutex_lock(&bridges_lock);
+   struct nvk_cgl_bridge *b = bridges;
+   while (b && b->engine != engine) b = b->next;
+   bool queued = b && b->zink && b->procs[entry];
+   if (queued) {
+      item->next = b->deferred_deletes; b->deferred_deletes = item;
+      atomic_store_explicit(&b->deletes_pending, true, memory_order_release);
+   }
+   pthread_mutex_unlock(&bridges_lock);
+   if (!queued) free(item);
+   return queued;
+}
+
+static struct deferred_delete *take_deferred_deletes(struct nvk_cgl_bridge *b)
+{
+   pthread_mutex_lock(&bridges_lock);
+   struct deferred_delete *items = b->deferred_deletes;
+   b->deferred_deletes = NULL;
+   atomic_store_explicit(&b->deletes_pending, false, memory_order_relaxed);
+   pthread_mutex_unlock(&bridges_lock);
+   return items;
+}
+
+static void run_deferred_deletes(struct nvk_cgl_bridge *b)
+{
+   struct deferred_delete *item = take_deferred_deletes(b);
+   while (item) {
+      struct deferred_delete *next = item->next;
+      void (*delete_names)(GLsizei, const GLuint *) = (void *)b->procs[item->entry];
+      delete_names(item->count, item->names);
+      free(item);
+      item = next;
+   }
+}
+
+static void discard_deferred_deletes(struct nvk_cgl_bridge *b)
+{
+   struct deferred_delete *item = take_deferred_deletes(b);
+   while (item) {
+      struct deferred_delete *next = item->next;
+      free(item);
+      item = next;
+   }
 }
 
 /* CGL and NSOpenGLContext call the public viewport dispatch during native
@@ -281,6 +342,8 @@ static void flush_front_buffer(struct nvk_cgl_bridge *b)
 
 static inline int prepare_iosurface_flush(struct nvk_cgl_bridge *b)
 {
+   if (__builtin_expect(atomic_load_explicit(&b->deletes_pending, memory_order_acquire), 0))
+      run_deferred_deletes(b);
    if (__builtin_expect(!atomic_load_explicit(&any_iosurfaces, memory_order_relaxed), 1)) return 1;
    return nvk_zink_flush_iosurfaces(b->zink) || fail("IOSurface GPU publication failed");
 }
@@ -634,6 +697,7 @@ EXPORT void nvk_cgl_destroy_gld(void *driver)
    free(b->api_extensions);free(b->api_extension_string);
    free(b->present_pixels);
    free(b->cleanup_reserve);
+   discard_deferred_deletes(b);
    free(b);
 }
 
@@ -1129,6 +1193,7 @@ EXPORT int nvk_cgl_detach(CGLContextObj context)
    free(b->api_extensions);free(b->api_extension_string);
    free(b->present_pixels);
    free(b->cleanup_reserve);
+   discard_deferred_deletes(b);
    free(b);
    CGLUnlockContext(context);
    if (!automatic) CGLReleaseContext(context);

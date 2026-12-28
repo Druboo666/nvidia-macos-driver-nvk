@@ -11,6 +11,8 @@ from opengl_api import supported
 PROTOTYPE = (r'(?:GLAPI|extern)\s+([^;{}]+?)\s+(?:APIENTRY\s+)?(gl\w+)\s*'
              r'\(([^();{}]*?)\)\s*(?:OPENGL_DEPRECATED(?:\([^)]*\))?\s*)?;')
 SDK_HEADERS = ('gl3.h', 'gl3ext.h', 'gl.h', 'glext.h')
+NAME_ARRAY_DELETES = {'glDeleteTextures', 'glDeleteFramebuffers', 'glDeleteRenderbuffers', 'glDeleteBuffers',
+                      'glDeleteVertexArrays', 'glDeleteVertexArraysAPPLE', 'glDeleteQueries', 'glDeleteSamplers'}
 
 
 def collect_prototypes(headers):
@@ -141,8 +143,10 @@ def main():
         wrappers += [f'static {ret} nvk_{name}({with_ctx}) {{']
         if name == 'glViewport':
             wrappers += ['  if (native_viewport(engine, __builtin_return_address(0), x, y, width, height)) return;']
-        wrappers += ['  CGLContextObj nvk_context = CGLGetCurrentContext();',
-                     f'  {ret} (*nvk_apple)({with_ctx}) = original_noncurrent(engine, nvk_context, {slot});',
+        wrappers += ['  CGLContextObj nvk_context = CGLGetCurrentContext();']
+        if set(aliases) & NAME_ARRAY_DELETES:
+            wrappers += [f'  if (delete_noncurrent(engine, nvk_context, {len(rows)}, {names[0]}, {names[1]})) return;']
+        wrappers += [f'  {ret} (*nvk_apple)({with_ctx}) = original_noncurrent(engine, nvk_context, {slot});',
                      f'  if (nvk_apple) {{ {"" if ret == "void" else "return "}nvk_apple(engine{", " if names else ""}{", ".join(names)});' +
                      (' return; }' if ret == 'void' else ' }'),
                      '  struct nvk_cgl_bridge *nvk_bridge = bridge_for_context(engine, nvk_context);',
