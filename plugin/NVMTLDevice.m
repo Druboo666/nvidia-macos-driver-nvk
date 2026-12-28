@@ -1407,11 +1407,14 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     if (swc && b->_b.map) swc = 0;   // VRAM refused and the buffer landed in system memory: it is the plain Shared case
     if (swc) {
         nvmtl_swc *s = (nvmtl_swc *)calloc(1, sizeof *s);
-        if (s && nvmtl_swc_init(s, len) == 0 && nvmtl_vk_buffer_create(len, 1, &b->_shadow) == 0 && b->_shadow.map) b->_swc = s;
+        if (s && nvmtl_swc_init(s, len) == 0 && nvmtl_vk_buffer_create(len, 1, &b->_shadow) == 0 && b->_shadow.map &&
+            nvmtl_vk_buffer_create(len, 1, &b->_swcBase) == 0 && b->_swcBase.map) b->_swc = s;
         else {
             nvlog("newBufferWithLength:%lu shared: VRAM working copy refused - placing it in system memory", (unsigned long)len);
             if (s) { nvmtl_swc_free(s); free(s); }
             if (b->_shadow.buf) nvmtl_vk_buffer_destroy(&b->_shadow);
+            if (b->_swcBase.buf) nvmtl_vk_buffer_destroy(&b->_swcBase);
+            memset(&b->_swcBase, 0, sizeof b->_swcBase);
             memset(&b->_shadow, 0, sizeof b->_shadow); nvmtl_vk_buffer_destroy(&b->_b);
             if (nvmtl_vk_buffer_create(len, 2, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
         }

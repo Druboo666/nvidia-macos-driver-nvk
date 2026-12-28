@@ -8,7 +8,7 @@ objects = (root / 'plugin/NVMTLObjects.m').read_text()
 
 
 def body(name):
-    m = re.search(r'\nstatic void ' + re.escape(name) + r'\([^)]*\)\n\{\n', objects)
+    m = re.search(r'\nstatic (?:void|BOOL) ' + re.escape(name) + r'\([^)]*\)\n\{\n', objects)
     if not m:
         sys.exit(f'FAIL: {name} not found')
     end = objects.index('\n}\n', m.end())
@@ -31,9 +31,7 @@ def locked_spans(text):
 
 failures = []
 for name, needles in (('nvmtl_swc_sync_in', ('nvmtl_swc_diff_locked', 'nvmtl_vk_copy_buffer_batch')),
-                      ('nvmtl_buffers_sync_in', ('nvmtl_swc_diff_locked', 'nvmtl_vk_copy_buffer_batch')),
-                      ('nvmtl_swc_sync_out', ('nvmtl_vk_copy_buffer(', 'nvmtl_swc_after_complete')),
-                      ('nvmtl_buffer_sync_out_batch', ('nvmtl_vk_copy_buffer_batch', 'nvmtl_swc_after_complete'))):
+                      ('nvmtl_swc_sync_out', ('nvmtl_swc_readback_room_locked', 'nvmtl_vk_copy_buffer_batch', 'nvmtl_swc_after_complete'))):
     text = body(name)
     spans = locked_spans(text)
     for needle in needles:

@@ -6,12 +6,13 @@
    That is enough to give the GPU its own copy in VRAM:
 
      - the system-memory side stays what contents returns (the "host side");
-     - before a command buffer that binds the buffer is submitted, the pages of the host side that changed since the
-       last synchronisation are copied to VRAM (the CPU gives no range, unlike a Managed buffer's didModifyRange, so
-       the changed pages are found by comparing a 64-bit hash per page with the one taken at the last synchronisation);
-     - after that command buffer has completed, the VRAM side is copied back to the host side, because the GPU may have
-       written any of it (the plugin does not learn which bindings a kernel writes), and the hashes are retaken so the
-       copy-back is not mistaken for a CPU write at the next submit.
+     - a second system-memory side, the baseline, holds what VRAM held at the last synchronisation;
+     - before a command buffer that binds the buffer is submitted, the words of the host side that differ from the
+       baseline are copied to the baseline and from there to VRAM (the CPU gives no range, unlike a Managed buffer's
+       didModifyRange);
+     - after that command buffer has completed, the VRAM side is read into a scratch buffer and only the bytes that
+       differ from the baseline, which are the GPU's writes, go to the host side. The CPU may already have written
+       other parts of the buffer for a later command buffer, so the rest of the host side is never touched.
 
    Opt-in (NVMTL_SHARED_VRAM=1), bounded by a size window. Pure over its own state (no Vulkan), so
    tools/test_shared_wc.c proves the coherency rules on the host. */
@@ -27,8 +28,11 @@
 
 #define NVMTL_SWC_PAGE 4096u
 
+#define NVMTL_SWC_PAGE_RANGES 256u
+#define NVMTL_SWC_MAX_RANGES 2048u
+#define NVMTL_SWC_CHUNKS 4u
+
 typedef struct nvmtl_swc {
-    uint64_t *hash;        /* one hash per page of the host side at the last synchronisation */
     size_t size, pages;
     int vram_valid;        /* 0 until the first upload: the VRAM side then holds nothing the host side has */
     uint64_t uploads, upload_bytes, downloads, download_bytes, clean_submits;
@@ -36,150 +40,142 @@ typedef struct nvmtl_swc {
 
 /* a byte range of the buffer */
 typedef struct nvmtl_swc_range { size_t lo, hi; } nvmtl_swc_range;
-
-static inline uint64_t nvmtl_swc_hash(const void *p, size_t n)
-{
-    /* 64-bit multiply-xorshift over four interleaved 8-byte lanes, folded, then the remaining 8-byte lanes and the
-       zero-padded tail: not cryptographic, but a changed page leaves the hash unchanged only with probability about
-       2^-64 for data that is not adversarial to this function */
-    const uint8_t *b = (const uint8_t *)p;
-    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
-    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
-    uint64_t h2 = 0x94D049BB133111EBull ^ (uint64_t)n;
-    uint64_t h3 = 0xD6E8FEB86659FD93ull ^ (uint64_t)n;
-    while (n >= 32) {
-        uint64_t v0, v1, v2, v3;
-        memcpy(&v0, b, 8);
-        memcpy(&v1, b + 8, 8);
-        memcpy(&v2, b + 16, 8);
-        memcpy(&v3, b + 24, 8);
-        h0 = (h0 ^ v0) * 0xFF51AFD7ED558CCDull; h0 ^= h0 >> 32;
-        h1 = (h1 ^ v1) * 0xC4CEB9FE1A85EC53ull; h1 ^= h1 >> 32;
-        h2 = (h2 ^ v2) * 0x9E3779B97F4A7C15ull; h2 ^= h2 >> 32;
-        h3 = (h3 ^ v3) * 0xBF58476D1CE4E5B9ull; h3 ^= h3 >> 32;
-        b += 32;
-        n -= 32;
-    }
-    uint64_t h = h0 ^ ((h1 << 13) | (h1 >> 51)) ^ ((h2 << 29) | (h2 >> 35)) ^ ((h3 << 47) | (h3 >> 17));
-    while (n >= 8) {
-        uint64_t v;
-        memcpy(&v, b, 8);
-        h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
-        b += 8;
-        n -= 8;
-    }
-    if (n) {
-        uint64_t v = 0;
-        memcpy(&v, b, n);
-        h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
-    }
-    h *= 0xC4CEB9FE1A85EC53ull; h ^= h >> 29;
-    return h;
-}
+typedef struct nvmtl_swc_ranges { nvmtl_swc_range *v; size_t count, cap; int failed; } nvmtl_swc_ranges;
 
 static inline int nvmtl_swc_init(nvmtl_swc *s, size_t size)
 {
     memset(s, 0, sizeof *s);
     if (!size) return -1;
     s->size = size; s->pages = (size + NVMTL_SWC_PAGE - 1) / NVMTL_SWC_PAGE;
-    s->hash = (uint64_t *)calloc(s->pages, sizeof(uint64_t));
-    return s->hash ? 0 : -1;
+    return 0;
 }
-static inline void nvmtl_swc_free(nvmtl_swc *s) { free(s->hash); memset(s, 0, sizeof *s); }
+static inline void nvmtl_swc_free(nvmtl_swc *s) { memset(s, 0, sizeof *s); }
+static inline void nvmtl_swc_ranges_free(nvmtl_swc_ranges *r) { free(r->v); memset(r, 0, sizeof *r); }
 
 static inline size_t nvmtl_swc_page_end(const nvmtl_swc *s, size_t page)
 {
     size_t e = (page + 1) * (size_t)NVMTL_SWC_PAGE; return e > s->size ? s->size : e;
 }
 
-/* retake every page hash from the host side */
-static inline void nvmtl_swc_retake(nvmtl_swc *s, const void *host)
+static inline void nvmtl_swc_add_range(nvmtl_swc_ranges *r, size_t lo, size_t hi)
 {
+    if (r->count && r->v[r->count - 1].hi == lo) { r->v[r->count - 1].hi = hi; return; }
+    if (r->count == r->cap) {
+        const size_t cap = r->cap ? r->cap * 2 : 32;
+        nvmtl_swc_range *v = (nvmtl_swc_range *)realloc(r->v, cap * sizeof *v);
+        if (!v) { r->failed = 1; return; }
+        r->v = v; r->cap = cap;
+    }
+    r->v[r->count].lo = lo; r->v[r->count].hi = hi; r->count++;
+}
+
+static inline void nvmtl_swc_take_host_page(const uint8_t *host, uint8_t *base, size_t lo, size_t hi, nvmtl_swc_ranges *out)
+{
+    const size_t n = hi - lo;
+    if (!memcmp(host + lo, base + lo, n)) return;
+    uint8_t snapshot[NVMTL_SWC_PAGE];
+    memcpy(snapshot, host + lo, n);
+    nvmtl_swc_range found[NVMTL_SWC_PAGE_RANGES];
+    unsigned count = 0;
+    for (size_t at = 0; at < n; at += 4) {
+        const size_t width = n - at < 4 ? n - at : 4;
+        if (!memcmp(snapshot + at, base + lo + at, width)) continue;
+        if (count && found[count - 1].hi == lo + at) found[count - 1].hi += width;
+        else if (count < NVMTL_SWC_PAGE_RANGES) { found[count].lo = lo + at; found[count].hi = lo + at + width; count++; }
+        else { found[0].lo = lo; found[0].hi = hi; count = 1; break; }
+    }
+    memcpy(base + lo, snapshot, n);
+    for (unsigned i = 0; i < count; i++) nvmtl_swc_add_range(out, found[i].lo, found[i].hi);
+}
+
+static inline void nvmtl_swc_fold_ranges(nvmtl_swc_ranges *r)
+{
+    if (r->count <= NVMTL_SWC_MAX_RANGES) return;
+    size_t kept = 0;
+    for (size_t i = 1; i < r->count; i++) {
+        if (r->v[i].lo - r->v[kept].hi < NVMTL_SWC_PAGE) r->v[kept].hi = r->v[i].hi;
+        else r->v[++kept] = r->v[i];
+    }
+    r->count = kept + 1;
+}
+
+/* Before a submit: brings the baseline up to the host side and returns the ranges of the baseline to copy to VRAM.
+   Before the first upload the whole buffer is one range. Returns the count (0 = the VRAM side is already current), or
+   -1 when there was no memory for the ranges: the next submit then uploads everything. */
+static inline int nvmtl_swc_before_submit(nvmtl_swc *s, const void *host, void *base, nvmtl_swc_ranges *out)
+{
+    const uint8_t *h = (const uint8_t *)host;
+    uint8_t *b = (uint8_t *)base;
+    out->count = 0; out->failed = 0;
+    if (!s->vram_valid) {
+        memcpy(b, h, s->size);
+        nvmtl_swc_add_range(out, 0, s->size);
+        if (out->failed) return -1;
+        s->vram_valid = 1; s->uploads++; s->upload_bytes += s->size;
+        return 1;
+    }
 #ifdef __APPLE__
     if (s->pages >= 512) {
-        const size_t chunks = 4;
-        const size_t per = (s->pages + chunks - 1) / chunks;
-        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
-            const size_t lo = c * per;
-            const size_t hi = lo + per < s->pages ? lo + per : s->pages;
-            for (size_t i = lo; i < hi; i++)
-                s->hash[i] = nvmtl_swc_hash((const uint8_t *)host + i * NVMTL_SWC_PAGE,
-                                            nvmtl_swc_page_end(s, i) - i * NVMTL_SWC_PAGE);
+        const size_t per = (s->pages + NVMTL_SWC_CHUNKS - 1) / NVMTL_SWC_CHUNKS;
+        nvmtl_swc_ranges parts[NVMTL_SWC_CHUNKS];
+        memset(parts, 0, sizeof parts);
+        nvmtl_swc_ranges *const part = parts;
+        dispatch_apply(NVMTL_SWC_CHUNKS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+            const size_t end = (c + 1) * per < s->pages ? (c + 1) * per : s->pages;
+            for (size_t i = c * per; i < end; i++)
+                nvmtl_swc_take_host_page(h, b, i * NVMTL_SWC_PAGE, nvmtl_swc_page_end(s, i), &part[c]);
+        });
+        for (size_t c = 0; c < NVMTL_SWC_CHUNKS; c++) {
+            out->failed |= parts[c].failed;
+            for (size_t i = 0; i < parts[c].count; i++) nvmtl_swc_add_range(out, parts[c].v[i].lo, parts[c].v[i].hi);
+            nvmtl_swc_ranges_free(&parts[c]);
+        }
+    } else
+#endif
+    for (size_t i = 0; i < s->pages; i++)
+        nvmtl_swc_take_host_page(h, b, i * NVMTL_SWC_PAGE, nvmtl_swc_page_end(s, i), out);
+    if (out->failed) { s->vram_valid = 0; return -1; }
+    if (!out->count) { s->clean_submits++; return 0; }
+    nvmtl_swc_fold_ranges(out);
+    s->uploads++;
+    for (size_t i = 0; i < out->count; i++) s->upload_bytes += out->v[i].hi - out->v[i].lo;
+    return (int)out->count;
+}
+
+static inline void nvmtl_swc_take_gpu_page(uint8_t *host, uint8_t *base, const uint8_t *vram, size_t n)
+{
+    if (!memcmp(vram, base, n)) return;
+    for (size_t at = 0; at < n; ) {
+        if (n - at >= 8 && !memcmp(vram + at, base + at, 8)) { at += 8; continue; }
+        const size_t end = n - at >= 8 ? at + 8 : n;
+        for (; at < end; at++)
+            if (vram[at] != base[at]) { host[at] = vram[at]; base[at] = vram[at]; }
+    }
+}
+
+/* After the command buffer completed: vram is what the VRAM side was read into. */
+static inline void nvmtl_swc_after_complete(nvmtl_swc *s, void *host, void *base, const void *vram)
+{
+    uint8_t *h = (uint8_t *)host, *b = (uint8_t *)base;
+    const uint8_t *v = (const uint8_t *)vram;
+    s->downloads++; s->download_bytes += s->size;
+#ifdef __APPLE__
+    if (s->pages >= 512) {
+        const size_t per = (s->pages + NVMTL_SWC_CHUNKS - 1) / NVMTL_SWC_CHUNKS;
+        dispatch_apply(NVMTL_SWC_CHUNKS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+            const size_t end = (c + 1) * per < s->pages ? (c + 1) * per : s->pages;
+            for (size_t i = c * per; i < end; i++) {
+                const size_t lo = i * NVMTL_SWC_PAGE;
+                nvmtl_swc_take_gpu_page(h + lo, b + lo, v + lo, nvmtl_swc_page_end(s, i) - lo);
+            }
         });
         return;
     }
 #endif
-    for (size_t i = 0; i < s->pages; i++)
-        s->hash[i] = nvmtl_swc_hash((const uint8_t *)host + i * NVMTL_SWC_PAGE, nvmtl_swc_page_end(s, i) - i * NVMTL_SWC_PAGE);
-}
-
-/* Before a submit: the ranges of the host side that must be copied to VRAM, adjacent changed pages merged, at most
-   maxr of them (when there are more, the tail is folded into the last range, which then covers some clean pages: that
-   is only extra bytes, never a missing one). Before the first upload the whole buffer is one range. The hashes are
-   updated to what is about to be uploaded. Returns the count (0 = the VRAM side is already current). */
-static inline int nvmtl_swc_before_submit(nvmtl_swc *s, const void *host, nvmtl_swc_range *out, int maxr)
-{
-    int n = 0;
-    if (!s->vram_valid) {
-        nvmtl_swc_retake(s, host); s->vram_valid = 1;
-        out[0].lo = 0; out[0].hi = s->size; s->uploads++; s->upload_bytes += s->size; return 1;
-    }
-#ifdef __APPLE__
-    if (s->pages >= 512 && maxr > 0 && maxr <= 32) {
-        const size_t chunks = 4;
-        const size_t per = (s->pages + chunks - 1) / chunks;
-        nvmtl_swc_range local[4][32];
-        int local_n[4] = { 0, 0, 0, 0 };
-        nvmtl_swc_range (*const localp)[32] = local;
-        int *const localnp = local_n;
-        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
-            const size_t p0 = c * per;
-            const size_t p1 = p0 + per < s->pages ? p0 + per : s->pages;
-            int ln = 0;
-            for (size_t i = p0; i < p1; i++) {
-                const size_t lo = i * NVMTL_SWC_PAGE, hi = nvmtl_swc_page_end(s, i);
-                const uint64_t h = nvmtl_swc_hash((const uint8_t *)host + lo, hi - lo);
-                if (h == s->hash[i]) continue;
-                s->hash[i] = h;
-                if (ln && localp[c][ln - 1].hi == lo) localp[c][ln - 1].hi = hi;
-                else if (ln < maxr) { localp[c][ln].lo = lo; localp[c][ln].hi = hi; ln++; }
-                else localp[c][ln - 1].hi = hi;
-            }
-            localnp[c] = ln;
-        });
-        for (size_t c = 0; c < chunks; c++) {
-            for (int k = 0; k < local_n[c]; k++) {
-                const size_t lo = local[c][k].lo, hi = local[c][k].hi;
-                if (n && out[n - 1].hi == lo) out[n - 1].hi = hi;
-                else if (n < maxr) { out[n].lo = lo; out[n].hi = hi; n++; }
-                else out[n - 1].hi = hi;
-            }
-        }
-        if (!n) { s->clean_submits++; return 0; }
-        s->uploads++;
-        for (int i = 0; i < n; i++) s->upload_bytes += out[i].hi - out[i].lo;
-        return n;
-    }
-#endif
     for (size_t i = 0; i < s->pages; i++) {
-        const size_t lo = i * NVMTL_SWC_PAGE, hi = nvmtl_swc_page_end(s, i);
-        const uint64_t h = nvmtl_swc_hash((const uint8_t *)host + lo, hi - lo);
-        if (h == s->hash[i]) continue;
-        s->hash[i] = h;
-        if (n && out[n - 1].hi == lo) out[n - 1].hi = hi;
-        else if (n < maxr) { out[n].lo = lo; out[n].hi = hi; n++; }
-        else out[n - 1].hi = hi;
+        const size_t lo = i * NVMTL_SWC_PAGE;
+        nvmtl_swc_take_gpu_page(h + lo, b + lo, v + lo, nvmtl_swc_page_end(s, i) - lo);
     }
-    if (!n) { s->clean_submits++; return 0; }
-    s->uploads++;
-    for (int i = 0; i < n; i++) s->upload_bytes += out[i].hi - out[i].lo;
-    return n;
-}
-
-/* After the command buffer completed and the VRAM side was copied back over the whole host side. */
-static inline void nvmtl_swc_after_complete(nvmtl_swc *s, const void *host)
-{
-    nvmtl_swc_retake(s, host); s->downloads++; s->download_bytes += s->size;
 }
 
 /* Which buffers qualify. 0 = no. A size window, because a tiny buffer's copy costs more than its PCIe reads and a

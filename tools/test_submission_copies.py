@@ -38,8 +38,9 @@ fixture = r'''
 #include <os/lock.h>
 #include "nvmtl_shared_wc.h"
 typedef struct { void *map; size_t size; void *buf; } Buffer;
+typedef Buffer nvk_buffer;
 @interface NVMTLBuffer : NSObject { @public
-    void *_hostPtr; size_t _hostLen; NSData *_hostWriteRanges; Buffer _b, _shadow; unsigned _syncOut, _zshadow; int _deferReadback; void *_swc; BOOL _texSeen;
+    void *_hostPtr; size_t _hostLen; NSData *_hostWriteRanges; Buffer _b, _shadow, _swcBase; unsigned _syncOut, _zshadow; int _deferReadback; void *_swc; BOOL _texSeen;
     MTLStorageMode _storage;
 } @end
 @implementation NVMTLBuffer @end
@@ -62,6 +63,8 @@ static void nvmtl_perf_note(int kind, uint64_t time, size_t size) {
     if (kind == NVP_SYNCIN) uploads++; else downloads++;
 }
 static void *nvmtl_device_queue(void) { return NULL; }
+static int nvmtl_vk_buffer_create(size_t size, int host, nvk_buffer *b) { (void)host; void *p = calloc(1, size); *b = (Buffer){p, size, p}; return p ? 0 : -1; }
+static void nvmtl_vk_buffer_destroy(nvk_buffer *b) { free(b->map); memset(b, 0, sizeof *b); }
 static void nvmtl_buf_settle(NVMTLBuffer *b) { (void)b; }
 static int nvmtl_vk_copy_buffer(void *q, Buffer *from, size_t off,
                                Buffer *to, size_t dst, size_t size) {
@@ -125,7 +128,7 @@ int main(void) { @autoreleasepool {
     assert(!nvmtl_submission_copies([NSSet setWithObjects:imported,ordinary,nil],NO));
     assert(!nvmtl_submission_copies([NSSet set],YES));
     // A Shared buffer with a VRAM working copy (NVMTL_SHARED_VRAM=1): the first submit uploads it whole, later submits only
-    // the pages the CPU changed, and the GPU's result comes back into the caller's pages.
+    // the words the CPU changed, and the GPU's result comes back into the caller's pages.
     { enum { N = 3 * 4096 };
       static unsigned char host[N], vram[N], stage[N];
       NVMTLBuffer *w=[NVMTLBuffer new]; nvmtl_swc *sw=(nvmtl_swc *)calloc(1,sizeof *sw);
@@ -135,16 +138,16 @@ int main(void) { @autoreleasepool {
       assert(!memcmp(host,vram,N) && managedCopies>c0 && "the first submit uploads the buffer");
       c0=managedCopies; nvmtl_buffer_sync_in(w); assert(managedCopies==c0 && "an unchanged buffer uploads nothing");
       host[4096+7]=9; c0=managedCopies; nvmtl_buffer_sync_in(w);
-      assert(vram[4096+7]==9 && managedCopies==c0+1 && "one changed page is one copy");
+      assert(vram[4096+7]==9 && managedCopies==c0+1 && "one changed word is one copy");
       memset(vram,77,N); nvmtl_buffer_sync_out(w);
       assert(host[0]==77 && host[N-1]==77 && "the GPU's bytes come back into the caller's pages");
       nvmtl_swc_free(sw); free(sw); }
     // A deferred buffer (NVMTL_DEFER_READBACK=1) keeps the GPU's bytes in VRAM until the CPU first touches it: no copy-back,
     // no page diff, and no re-upload of its stale system side, whatever happens to the buffers it is batched with.
     { enum { N = 3 * 4096 };
-      static unsigned char vramD[N], stageD[N], vramO[N], stageO[N], hostO[N];
+      static unsigned char vramD[N], stageD[N], baseD[N], vramO[N], stageO[N], hostO[N];
       NVMTLBuffer *d=[NVMTLBuffer new]; nvmtl_swc *sd=(nvmtl_swc *)calloc(1,sizeof *sd); assert(nvmtl_swc_init(sd,N)==0);
-      d->_b=(Buffer){vramD,N}; d->_shadow=(Buffer){stageD,N}; d->_swc=sd; d->_deferReadback=1; d->_storage=MTLStorageModeShared;
+      d->_b=(Buffer){vramD,N}; d->_shadow=(Buffer){stageD,N}; d->_swcBase=(Buffer){baseD,N}; d->_swc=sd; d->_deferReadback=1; d->_storage=MTLStorageModeShared;
       NVMTLBuffer *o=[NVMTLBuffer new]; nvmtl_swc *so=(nvmtl_swc *)calloc(1,sizeof *so); assert(nvmtl_swc_init(so,N)==0);
       o->_b=(Buffer){vramO,N}; o->_shadow=(Buffer){stageO,N}; o->_hostPtr=hostO; o->_hostLen=N; o->_swc=so; o->_storage=MTLStorageModeShared;
       memset(stageD,5,N); memset(hostO,9,N);
@@ -166,9 +169,22 @@ int main(void) { @autoreleasepool {
       d->_deferReadback=1; sd->vram_valid=1; memset(vramD,88,N);
       nvmtl_expose_shadow(d);
       assert(!d->_deferReadback && !memcmp(stageD,vramD,N) && "the first CPU access brings the GPU's bytes home");
-      c0=managedCopies; nvmtl_buffers_sync_in(@[d,o]); assert(managedCopies==c0 && "the copy-back retook the page hashes");
+      c0=managedCopies; nvmtl_buffers_sync_in(@[d,o]); assert(managedCopies==c0 && "the first access also brought the baseline up to date");
       memset(vramD,99,N); nvmtl_buffer_sync_out(d); assert(stageD[0]==99 && "after the first access copy-back resumes");
       nvmtl_swc_free(sd); free(sd); nvmtl_swc_free(so); free(so); }
+    { enum { N = 3 * 4096 };
+      static unsigned char host[N], base[N], vram[N], sibling[N], siblingBase[N], siblingVram[N];
+      NVMTLBuffer *ring=[NVMTLBuffer new], *other=[NVMTLBuffer new]; nvmtl_swc a, z;
+      assert(!nvmtl_swc_init(&a,N) && !nvmtl_swc_init(&z,N));
+      ring->_b=(Buffer){vram,N}; ring->_shadow=(Buffer){host,N}; ring->_swcBase=(Buffer){base,N}; ring->_swc=&a; ring->_storage=MTLStorageModeShared;
+      other->_b=(Buffer){siblingVram,N}; other->_shadow=(Buffer){sibling,N}; other->_swcBase=(Buffer){siblingBase,N}; other->_swc=&z; other->_storage=MTLStorageModeShared;
+      memset(host,1,256); nvmtl_buffers_sync_in(@[ring,other]);
+      memset(host+256,2,256); vram[512]=3; siblingVram[N-1]=4;
+      nvmtl_buffer_sync_out_batch(@[ring,other]);
+      assert(host[256]==2 && host[511]==2 && "a finished frame does not undo what the CPU wrote for the next one");
+      assert(host[512]==3 && sibling[N-1]==4 && "the GPU's own writes still arrive");
+      nvmtl_buffers_sync_in(@[ring,other]);
+      assert(vram[256]==2 && vram[512]==3 && !memcmp(host,vram,N) && "the next frame draws with the CPU's new bytes"); }
     puts("PASS: post-creation pixels, texture views, one copy per backing, read-only protection, unknown usage, managed writeback, zero-copy exclusion");
 } }
 '''
