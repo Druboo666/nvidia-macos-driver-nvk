@@ -27,6 +27,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "nvmtl_sample_positions.h"
+#include "nvmtl_owned_calls.h"
 #include "nvmtl_log_failure.h"
 #include "nvmtl_failed_air.h"
 #include "nvmtl_env_knobs.h"
@@ -2447,7 +2448,7 @@ static id nvmtl_fail(NSError **err, NSString *why) {
             nvlog("apple twin: a live Apple library of %s holds other content (Apple's file cache would serve it) - building from the bytes instead", fp.UTF8String);
         else if (ub && class_respondsToSelector(ub, @selector(newLibraryWithURL:error:))) {
             struct objc_super usup = { self, ub }; NSError *ue = nil;
-            id apple = ((id (*)(struct objc_super *, SEL, NSURL *, NSError **))objc_msgSendSuper)(
+            id apple = ((NVMTLOwnedSuperCallObject)objc_msgSendSuper)(
                            &usup, @selector(newLibraryWithURL:error:), [NSURL fileURLWithPath:fp], &ue);
             if (apple) {
                 lib->_appleTwin = apple;
@@ -2476,7 +2477,7 @@ static id nvmtl_fail(NSError **err, NSString *why) {
                                               getenv("NVMTL_NO_NOCOPY") ? DISPATCH_DATA_DESTRUCTOR_DEFAULT : keep);
     struct objc_super sup = { self, base };
     NSError *e = nil;
-    id apple = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
+    id apple = ((NVMTLOwnedSuperCallObject)objc_msgSendSuper)(
                    &sup, @selector(newLibraryWithData:error:), dd, &e);
     if (!apple) {
         nvlog("apple twin: super refused the %lu B container: %s", (unsigned long)raw.length,
@@ -2505,7 +2506,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     NSString *base = [dir stringByAppendingFormat:@"/stitch-%03d", n];
     BOOL ok = [t writeToFile:[base stringByAppendingString:@".txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     SEL s = sel_registerName("libraryDataContents");
-    NSData *c = [apple respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(apple, s) : nil;
+    NSData *c = [apple respondsToSelector:s] ? ((NVMTLOwnedCall)objc_msgSend)(apple, s) : nil;
     BOOL okc = [c isKindOfClass:[NSData class]] && [c writeToFile:[base stringByAppendingString:@".mtlb"] atomically:YES];
     nvlog("stitch dump %d (%s): %s, container %s", n, what, ok ? base.UTF8String : "text FAILED to write", okc ? "written" : "NOT written");
 }
@@ -2562,7 +2563,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
         }
     }
     struct objc_super sup = { self, base };
-    id apple = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(
+    id apple = ((NVMTLOwnedSuperCallObject)objc_msgSendSuper)(
                    &sup, @selector(newLibraryWithStitchedDescriptor:error:), sendDesc, err);
     if (!apple) {
         if (err && *err) { nvlog("newLibraryWithStitchedDescriptor: Apple's stitcher failed: %s",
@@ -2625,7 +2626,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     nvlog("newLibraryWithDAG: %lu B DAG, %lu of %lu function(s) swapped for Apple's own",
           (unsigned long)dag.length, (unsigned long)swapped, (unsigned long)fns.count);
     struct objc_super sup = { self, base };
-    id apple = ((id (*)(struct objc_super *, SEL, id, id, NSError **))objc_msgSendSuper)(
+    id apple = ((NVMTLOwnedSuperCallTwoObjects)objc_msgSendSuper)(
                    &sup, @selector(newLibraryWithDAG:functions:error:), dag, afns, err);
     if (!apple) {
         if (err && *err) { nvlog("newLibraryWithDAG: Apple's stitcher failed: %s",
@@ -2667,7 +2668,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     if (!apple) return nil;
     SEL s = sel_registerName("libraryDataContents");
     if (![apple respondsToSelector:s]) return nvmtl_fail(err, [NSString stringWithFormat:@"%s: Apple's library has no libraryDataContents", what]);
-    NSData *mtlb = ((id (*)(id, SEL))objc_msgSend)(apple, s);
+    NSData *mtlb = ((NVMTLOwnedCall)objc_msgSend)(apple, s);
     if (![mtlb isKindOfClass:[NSData class]] || mtlb.length < 4) return nvmtl_fail(err, [NSString stringWithFormat:@"%s: libraryDataContents is not a container", what]);
     dispatch_data_t dd = dispatch_data_create(mtlb.bytes, mtlb.length, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     id<MTLLibrary> mine = [self newLibraryWithData:dd error:err];
@@ -2676,7 +2677,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
 }
 - (id)nvmtlLinkCI:(SEL)s functions:(id)fns info:(const void *)info error:(NSError **)err {
     struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
-    id apple = ((id (*)(struct objc_super *, SEL, id, const void *, NSError **))objc_msgSendSuper)(&sup, s, fns, info, err);
+    id apple = ((NVMTLOwnedSuperCallObjectInfo)objc_msgSendSuper)(&sup, s, fns, info, err);
     if (!apple) {
         if (err && *err) { nvlog("%s: Apple's linker failed: %s", sel_getName(s), [*err localizedDescription].UTF8String ?: "(no reason)"); return nil; }
         return nvmtl_fail(err, [NSString stringWithFormat:@"%s: Apple's linker returned nothing and said nothing", sel_getName(s)]);
@@ -2692,7 +2693,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
 }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt error:(NSError **)err {
     struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
-    id apple = ((id (*)(struct objc_super *, SEL, id, id, NSError **))objc_msgSendSuper)(&sup, @selector(newLibraryWithSource:options:error:), src, opt, err);
+    id apple = ((NVMTLOwnedSuperCallTwoObjects)objc_msgSendSuper)(&sup, @selector(newLibraryWithSource:options:error:), src, opt, err);
     id<MTLLibrary> mine = [self nvmtlBridgeAppleLibrary:apple what:"newLibraryWithSource" error:err];
     nvmtl_note_compile_dylibs(mine, opt.libraries);
     return mine;

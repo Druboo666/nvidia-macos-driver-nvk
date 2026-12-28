@@ -5139,9 +5139,9 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         return nil; }
     NSArray *vals = nil;
     SEL sel = NSSelectorFromString(@"newIndexedConstantArray");
-    if (cv && [cv respondsToSelector:sel]) vals = ((id (*)(id, SEL))objc_msgSend)(cv, sel);
+    if (cv && [cv respondsToSelector:sel]) vals = ((NVMTLOwnedCall)objc_msgSend)(cv, sel);
     SEL namedSel=NSSelectorFromString(@"newNamedConstantArray");
-    NSArray *named=(cv && [cv respondsToSelector:namedSel]) ? ((id(*)(id,SEL))objc_msgSend)(cv,namedSel) : nil;
+    NSArray *named=(cv && [cv respondsToSelector:namedSel]) ? ((NVMTLOwnedCall)objc_msgSend)(cv,namedSel) : nil;
     if(named.count) {
         NSString *air=_airs[name];
         if(!air){if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"named constants require retained AIR"}];return nil;}
@@ -5168,7 +5168,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
             const uint8_t *base=(const uint8_t *)(__bridge void *)v;
             [merged setConstantValue:*(const void *const *)(base+ivar_getOffset(di)) type:*(const NSUInteger *)(base+ivar_getOffset(ti)) atIndex:*(const NSUInteger *)(base+ivar_getOffset(ii))];
         }
-        vals=((id(*)(id,SEL))objc_msgSend)(merged,sel);
+        vals=((NVMTLOwnedCall)objc_msgSend)(merged,sel);
         nvlog("named constants: %s applied %lu of %lu, merged %lu",name.UTF8String,(unsigned long)applied,(unsigned long)named.count,(unsigned long)vals.count);
     }
     // a constant the function needs (no is_function_constant_defined guards it) and no value given: no function, and an

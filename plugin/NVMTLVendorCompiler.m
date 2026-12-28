@@ -598,7 +598,7 @@ id nvmtl_vendor_apple_pipeline(id device, id function)
     struct objc_super sup = { device, class_getSuperclass(object_getClass(device)) };
     NSError *e = nil;
     nvmtl_set_in_apple(1);
-    id ps = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(&sup, sel, d, &e);
+    id ps = ((NVMTLOwnedSuperCallObject)objc_msgSendSuper)(&sup, sel, d, &e);
     nvmtl_set_in_apple(0);
 
     nvlog("apple pipeline: Apple's own newComputePipelineStateWithDescriptor: for \"%s\" -> %s%s",
