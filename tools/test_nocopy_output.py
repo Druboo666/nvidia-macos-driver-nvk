@@ -12,7 +12,12 @@ def extract(source, name):
     return source[i:source.index("\n}", i) + 2]
 
 
-assert objects.count("nvmtl_host_copy_back(b, b->_shadow.map, b->_shadow.size)") == 2
+# A VRAM working copy stores the GPU's bytes straight into the caller's pages (nvmtl_shared_wc.h), without looking at their
+# protection, so it may only be given to a range that is readable and writable from end to end.
+working = contract.index("b->_hostPtr = a0; b->_hostLen = (size_t)a1; b->_swc = s;")
+gate = contract.rindex("if (sm == MTLStorageModeManaged", 0, working)
+assert "readable == (size_t)a1 && !writeRanges) {" in contract[gate:contract.index("\n", gate)]
+assert contract.count("b->_swc = s;") == 1 and "_hostPtr = " not in objects
 assert objects.count("nvmtl_host_copy_back(b, b->_b.map, b->_b.size)") == 1
 assert "memcpy(b->_hostPtr, b->_" not in objects
 program = r'''
