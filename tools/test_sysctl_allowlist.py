@@ -23,6 +23,7 @@ DISPLAY_CONTROL_REVIEW = {
     "nvrmfb_rgb10_swap": "Privileged choice between flipping to and copying a 30-bit frame. Every flip still passes the allocation, size and head-state checks. Copies at boot unless nvfbvrr=1.",
     "nvrmfb_vrr_pace": "Privileged frame-grid divider while a head runs at a variable rate. Clamped to 8. Disabled at boot unless nvfbvrr=1.",
     "nvrmfb_vrr": "Privileged variable-refresh policy, only effective with boot-arg nvfbvrr=1. Unknown values mean a fixed refresh.",
+    "nvrmfb_vrr_steady": "Privileged switch for the even-frames rule of the variable refresh. Only effective with boot-arg nvfbvrr=1; any value just picks between a fixed and a variable refresh.",
     "nvaccel_iop_copy_retry": "Privileged bounded retry selector. Unknown values disable deferral.",
     "nvaccel_surface_wake_scope": "Privileged wake grouping. Only 1 selects keyed waits. Both wait sets can be woken.",
     "nvrmfb_vbl_queue_mask": "Privileged deferral filter for requested VBL heads only. Disabled at boot, invalid masks preserve normal delivery.",
